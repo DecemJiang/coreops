@@ -143,6 +143,17 @@ func ValidateHostAccount(a HostAccount) error {
 	if strings.TrimSpace(a.Alias) == "" {
 		return fmt.Errorf("%w: 账户别名不能为空", ErrInvalid)
 	}
+	if strings.TrimSpace(a.Username) == "" {
+		return fmt.Errorf("%w: 用户名不能为空", ErrInvalid)
+	}
+	switch a.AuthType {
+	case "password", "key":
+	default:
+		return fmt.Errorf("%w: 认证类型需为 password 或 key", ErrInvalid)
+	}
+	if len(a.CredentialCiphertext) == 0 {
+		return fmt.Errorf("%w: 凭据密文不能为空", ErrInvalid)
+	}
 	return nil
 }
 

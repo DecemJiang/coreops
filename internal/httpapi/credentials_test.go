@@ -183,6 +183,79 @@ func TestCredentialWritesRequireInventoryManage(t *testing.T) {
 	}
 }
 
+// TestAccountBodyRejectsOversizedAndInvalid 集成：
+// 账户写入请求体不得超过 64 KiB（413），空密文/非法认证类型/空用户名返回 400 且不落库
+func TestAccountBodyRejectsOversizedAndInvalid(t *testing.T) {
+	ctx, pool := integrationPool(t)
+	store := inventory.NewPGStore(pool)
+	suffix := fmt.Sprintf("%d", time.Now().UnixNano())
+
+	site, err := store.CreateSite(ctx, "账户校验站点-"+suffix, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	node, err := store.CreateNode(ctx, site.ID, "账户校验节点-"+suffix)
+	if err != nil {
+		t.Fatal(err)
+	}
+	host, err := store.CreateHost(ctx, inventory.Host{
+		NodeID: node.ID, Name: "账户校验主机-" + suffix, Address: "10.14.3.1", Port: 22, OS: "linux",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		b := context.Background()
+		pool.Exec(b, `delete from hosts where id = $1`, host.ID)
+		pool.Exec(b, `delete from nodes where id = $1`, node.ID)
+		pool.Exec(b, `delete from sites where id = $1`, site.ID)
+	})
+
+	sessions := auth.NewSessions(pool, time.Hour)
+	cookie := newTestSession(t, sessions, insertTestUser(t, pool, true))
+	mux := http.NewServeMux()
+	NewInventory(store, audit.New(pool)).Register(mux, sessions)
+
+	putPath := "/api/hosts/" + host.ID.String() + "/accounts/app"
+	postPath := "/api/hosts/" + host.ID.String() + "/accounts"
+	ct := base64.StdEncoding.EncodeToString([]byte("ct"))
+	oversized := strings.Repeat("A", 70<<10)
+	cases := []struct {
+		name   string
+		method string
+		path   string
+		body   string
+		status int
+	}{
+		{"PUT 超大请求体", http.MethodPut, putPath,
+			fmt.Sprintf(`{"username":"app","auth_type":"password","ciphertext_b64":%q}`, oversized), http.StatusRequestEntityTooLarge},
+		{"POST 超大请求体", http.MethodPost, postPath,
+			fmt.Sprintf(`{"alias":"app","username":"app","auth_type":"password","ciphertext_b64":%q}`, oversized), http.StatusRequestEntityTooLarge},
+		{"空密文", http.MethodPut, putPath,
+			`{"username":"app","auth_type":"password","ciphertext_b64":""}`, http.StatusBadRequest},
+		{"非法认证类型", http.MethodPut, putPath,
+			fmt.Sprintf(`{"username":"app","auth_type":"token","ciphertext_b64":%q}`, ct), http.StatusBadRequest},
+		{"空用户名", http.MethodPost, postPath,
+			fmt.Sprintf(`{"alias":"app","username":"","auth_type":"password","ciphertext_b64":%q}`, ct), http.StatusBadRequest},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if rec := doJSON(mux, tc.method, tc.path, cookie, tc.body); rec.Code != tc.status {
+				t.Fatalf("状态码 = %d, 期望 %d，响应 %s", rec.Code, tc.status, rec.Body.String())
+			}
+		})
+	}
+
+	var stored int
+	if err := pool.QueryRow(ctx,
+		`select count(*) from host_accounts where host_id = $1`, host.ID).Scan(&stored); err != nil {
+		t.Fatal(err)
+	}
+	if stored != 0 {
+		t.Fatalf("被拒绝的请求落库了 %d 个账户", stored)
+	}
+}
+
 // TestNodePublicKeyNotFoundWithoutKey 集成：节点尚未注册加密公钥时返回 404
 func TestNodePublicKeyNotFoundWithoutKey(t *testing.T) {
 	ctx, pool := integrationPool(t)

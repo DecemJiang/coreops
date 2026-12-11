@@ -24,13 +24,17 @@ func (a *Agent) DecryptCredential(ciphertext []byte) (string, error) {
 	return string(plaintext), nil
 }
 
-// encryptionKey 返回内存中的凭据解密私钥，未加载时从 enc.key 读取并缓存
+// encryptionKey 返回内存中的凭据解密私钥，未加载时从 enc.key 只读加载并缓存
+// 缺失或无法解析时返回明确错误，不生成新密钥，避免与中心登记的公钥错配
 func (a *Agent) encryptionKey() (*rsa.PrivateKey, error) {
 	a.encOnce.Do(func() {
 		if a.encPriv != nil {
 			return
 		}
-		a.encPriv, a.encErr = loadOrCreateEncKey(resolveIdentity(a.cfg).enc)
+		a.encPriv, a.encErr = readEncKey(resolveIdentity(a.cfg).enc)
+		if a.encErr != nil {
+			a.encErr = fmt.Errorf("加载凭据解密私钥: %w", a.encErr)
+		}
 	})
 	return a.encPriv, a.encErr
 }

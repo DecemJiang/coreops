@@ -8,7 +8,10 @@ import (
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/sha256"
+	"errors"
+	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -65,5 +68,22 @@ func TestDecryptCredentialRejectsOtherKey(t *testing.T) {
 
 	if _, err := (&Agent{cfg: Config{DataDir: dir}}).DecryptCredential(ciphertext); err == nil {
 		t.Fatal("其他密钥的密文应解密失败")
+	}
+}
+
+// TestDecryptCredentialMissingKeyIsReadOnly 验证解密路径缺 enc.key 时只报错，不生成文件
+func TestDecryptCredentialMissingKeyIsReadOnly(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, encFileName)
+
+	_, err := (&Agent{cfg: Config{DataDir: dir}}).DecryptCredential([]byte("ciphertext"))
+	if err == nil {
+		t.Fatal("缺少 enc.key 时应解密失败")
+	}
+	if !strings.Contains(err.Error(), "加密私钥") {
+		t.Fatalf("错误信息未说明缺失加密私钥: %v", err)
+	}
+	if _, statErr := os.Stat(path); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("解密路径不应创建 enc.key，stat 结果: %v", statErr)
 	}
 }

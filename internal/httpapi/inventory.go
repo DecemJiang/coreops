@@ -455,6 +455,7 @@ func (h *Inventory) upsertHostAccount(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	r.Body = http.MaxBytesReader(w, r.Body, maxAccountBody)
 	var req accountRequest
 	if !decodeJSON(w, r, &req) {
 		return
@@ -669,9 +670,14 @@ func toGrantView(g rbac.Grant) grantView {
 	}
 }
 
-// decodeJSON 解析请求体，失败时写回 400
+// decodeJSON 解析请求体，超过 MaxBytesReader 限制时返回 413，其余解析失败返回 400
 func decodeJSON(w http.ResponseWriter, r *http.Request, dst any) bool {
 	if err := json.NewDecoder(r.Body).Decode(dst); err != nil {
+		var tooLarge *http.MaxBytesError
+		if errors.As(err, &tooLarge) {
+			http.Error(w, "request body too large", http.StatusRequestEntityTooLarge)
+			return false
+		}
 		http.Error(w, "invalid request body", http.StatusBadRequest)
 		return false
 	}

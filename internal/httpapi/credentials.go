@@ -42,6 +42,9 @@ func (h *Inventory) getNodePublicKey(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]string{"pem": pem})
 }
 
+// maxAccountBody 账户写入请求体上限；RSA-3072 密文 base64 仅约 512 字节
+const maxAccountBody = 64 << 10
+
 // putHostAccount 处理 PUT /api/hosts/{id}/accounts/{alias}
 // 与 POST 共用写入逻辑，别名取自路径；审计动作沿用 host_account.create
 func (h *Inventory) putHostAccount(w http.ResponseWriter, r *http.Request) {
@@ -52,6 +55,7 @@ func (h *Inventory) putHostAccount(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	r.Body = http.MaxBytesReader(w, r.Body, maxAccountBody)
 	var req accountRequest
 	if !decodeJSON(w, r, &req) {
 		return

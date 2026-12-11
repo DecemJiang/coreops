@@ -186,29 +186,39 @@ type enrollResponse struct {
 	CAPEM   string `json:"ca_pem"`
 }
 
-// loadOrCreateEncKey 读取或生成 RSA-3072 凭据解密私钥（PKCS#8 PEM）
-func loadOrCreateEncKey(path string) (*rsa.PrivateKey, error) {
+// readEncKey 读取并解析已有的凭据解密私钥（PKCS#8 PEM）；只读，绝不创建文件
+func readEncKey(path string) (*rsa.PrivateKey, error) {
 	raw, err := os.ReadFile(path)
+	if err != nil {
+		return nil, fmt.Errorf("读取加密私钥 %s: %w", path, err)
+	}
+	block, _ := pem.Decode(raw)
+	if block == nil {
+		return nil, fmt.Errorf("加密私钥 %s 不是合法 PEM", path)
+	}
+	key, err := x509.ParsePKCS8PrivateKey(block.Bytes)
+	if err != nil {
+		return nil, fmt.Errorf("解析加密私钥: %w", err)
+	}
+	rsaKey, ok := key.(*rsa.PrivateKey)
+	if !ok {
+		return nil, fmt.Errorf("加密私钥 %s 不是 RSA 密钥", path)
+	}
+	return rsaKey, nil
+}
+
+// loadOrCreateEncKey 读取或生成 RSA-3072 凭据解密私钥（PKCS#8 PEM）
+// 仅在首次初始化（EnsureIdentity）时允许生成；读取步骤复用只读的 readEncKey
+func loadOrCreateEncKey(path string) (*rsa.PrivateKey, error) {
+	key, err := readEncKey(path)
 	if err == nil {
-		block, _ := pem.Decode(raw)
-		if block == nil {
-			return nil, fmt.Errorf("加密私钥 %s 不是合法 PEM", path)
-		}
-		key, err := x509.ParsePKCS8PrivateKey(block.Bytes)
-		if err != nil {
-			return nil, fmt.Errorf("解析加密私钥: %w", err)
-		}
-		rsaKey, ok := key.(*rsa.PrivateKey)
-		if !ok {
-			return nil, fmt.Errorf("加密私钥 %s 不是 RSA 密钥", path)
-		}
-		return rsaKey, nil
+		return key, nil
 	}
 	if !errors.Is(err, os.ErrNotExist) {
-		return nil, fmt.Errorf("读取加密私钥: %w", err)
+		return nil, err
 	}
 
-	key, err := rsa.GenerateKey(rand.Reader, encKeyBits)
+	key, err = rsa.GenerateKey(rand.Reader, encKeyBits)
 	if err != nil {
 		return nil, fmt.Errorf("生成加密私钥: %w", err)
 	}
