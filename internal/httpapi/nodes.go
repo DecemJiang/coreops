@@ -6,6 +6,7 @@ package httpapi
 
 import (
 	"errors"
+	"log"
 	"net/http"
 
 	"github.com/google/uuid"
@@ -83,7 +84,11 @@ func (h *Nodes) createNode(w http.ResponseWriter, r *http.Request) {
 	}
 	nodeID, token, err := h.registry.CreateNodeWithToken(r.Context(), req.SiteID, req.Name)
 	if err != nil {
-		http.Error(w, "internal server error", http.StatusInternalServerError)
+		// 冲突等可预期错误交由共享错误映射；其余异常记录服务端日志后仍走同一映射（默认 500）
+		if !errors.Is(err, inventory.ErrConflict) && !errors.Is(err, inventory.ErrInvalid) {
+			log.Printf("创建节点失败: %v", err)
+		}
+		writeInventoryErr(w, err)
 		return
 	}
 	writeJSON(w, http.StatusCreated, nodeCreateResponse{NodeID: nodeID, RegistrationToken: token})

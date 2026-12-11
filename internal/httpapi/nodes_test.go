@@ -106,3 +106,66 @@ func TestEnrollRejectsReusedAndUnknownTokenUniformly(t *testing.T) {
 		t.Fatalf("重复令牌与未知令牌响应不一致: %q vs %q", used.Body.String(), unknown.Body.String())
 	}
 }
+
+// TestCreateNodeDuplicateNameReturnsConflict 校验同名节点第二次创建返回 409
+func TestCreateNodeDuplicateNameReturnsConflict(t *testing.T) {
+	ctx, pool := integrationPool(t)
+	store := inventory.NewPGStore(pool)
+	suffix := fmt.Sprintf("%d", time.Now().UnixNano())
+	site, err := store.CreateSite(ctx, "重名节点站点-"+suffix, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		b := context.Background()
+		pool.Exec(b, `delete from nodes where site_id = $1`, site.ID)
+		pool.Exec(b, `delete from sites where id = $1`, site.ID)
+	})
+
+	ca, err := nodes.LoadOrCreateCA(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	sessions := auth.NewSessions(pool, time.Hour)
+	mux := http.NewServeMux()
+	NewNodes(nodes.NewRegistry(pool, ca), ca, store, audit.New(pool)).Register(mux, sessions)
+	cookie := newTestSession(t, sessions, insertTestUser(t, pool, true))
+
+	body := fmt.Sprintf(`{"site_id":%q,"name":%q}`, site.ID, "重名节点-"+suffix)
+	if rec := doJSON(mux, http.MethodPost, "/api/nodes", cookie, body); rec.Code != http.StatusCreated {
+		t.Fatalf("首次创建状态码 = %d, 期望 201，响应 %s", rec.Code, rec.Body.String())
+	}
+	if rec := doJSON(mux, http.MethodPost, "/api/nodes", cookie, body); rec.Code != http.StatusConflict {
+		t.Fatalf("重名创建状态码 = %d, 期望 409，响应 %s", rec.Code, rec.Body.String())
+	}
+}
+
+// TestCreateNodeRequiresInventoryManage 校验已登录但无 inventory:manage 的用户创建节点返回 403
+func TestCreateNodeRequiresInventoryManage(t *testing.T) {
+	ctx, pool := integrationPool(t)
+	store := inventory.NewPGStore(pool)
+	suffix := fmt.Sprintf("%d", time.Now().UnixNano())
+	site, err := store.CreateSite(ctx, "无权限建节点站点-"+suffix, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		b := context.Background()
+		pool.Exec(b, `delete from nodes where site_id = $1`, site.ID)
+		pool.Exec(b, `delete from sites where id = $1`, site.ID)
+	})
+
+	ca, err := nodes.LoadOrCreateCA(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	sessions := auth.NewSessions(pool, time.Hour)
+	mux := http.NewServeMux()
+	NewNodes(nodes.NewRegistry(pool, ca), ca, store, audit.New(pool)).Register(mux, sessions)
+	cookie := newTestSession(t, sessions, insertTestUser(t, pool, false))
+
+	body := fmt.Sprintf(`{"site_id":%q,"name":%q}`, site.ID, "无权限节点-"+suffix)
+	if rec := doJSON(mux, http.MethodPost, "/api/nodes", cookie, body); rec.Code != http.StatusForbidden {
+		t.Fatalf("无授权用户状态码 = %d, 期望 403，响应 %s", rec.Code, rec.Body.String())
+	}
+}

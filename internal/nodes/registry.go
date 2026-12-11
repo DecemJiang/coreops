@@ -16,7 +16,10 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/coreops/coreops/internal/inventory"
 )
 
 // ErrTokenUsed 注册令牌无效、过期或已被使用；对外统一表现为 401，不区分原因
@@ -58,7 +61,7 @@ func (r *Registry) CreateNodeWithToken(ctx context.Context, siteID uuid.UUID, na
 	if err := tx.QueryRow(ctx,
 		`insert into nodes (site_id, name) values ($1, $2) returning id`, siteID, name,
 	).Scan(&nodeID); err != nil {
-		return uuid.Nil, "", fmt.Errorf("创建节点: %w", err)
+		return uuid.Nil, "", fmt.Errorf("创建节点: %w", mapNodeErr(err))
 	}
 	// 只存令牌哈希，明文不落库
 	if _, err := tx.Exec(ctx,
@@ -113,4 +116,13 @@ func (r *Registry) Enroll(ctx context.Context, token string, csrPEM []byte, encP
 
 	certPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
 	return nodeID, certPEM, nil
+}
+
+// mapNodeErr 把节点写入的唯一约束冲突映射为 inventory.ErrConflict，供 HTTP 层返回 409
+func mapNodeErr(err error) error {
+	var pgErr *pgconn.PgError
+	if errors.As(err, &pgErr) && pgErr.Code == "23505" {
+		return inventory.ErrConflict
+	}
+	return err
 }
