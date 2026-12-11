@@ -35,7 +35,8 @@ const (
 	sshUser     = "e2e"
 	sshPassword = "e2e-pass"
 	sshPort     = 2222
-	marker      = "coreops-e2e"
+	// marker 是命令执行后的输出，pty 回显的输入是 CORE""OPS-E2E-OK，两者不相等
+	marker = "COREOPS-E2E-OK"
 )
 
 // apiClient 带 Cookie 的 HTTP 客户端，TLS 信任冒烟环境的自签名 CA
@@ -71,7 +72,7 @@ func TestSmokeTerminalAndRecording(t *testing.T) {
 	t.Cleanup(func() {
 		// 主机删除受 terminal_sessions 外键约束，存在会话时会失败；清理失败不掩盖主链路结果
 		if status, body := client.tryDeleteHost(hostID); status != http.StatusNoContent {
-			t.Logf("清理主机 %s 失败（status=%d, body=%s）", hostID, status, body)
+			t.Logf("cleanup skipped: host has session history (known FK limitation) host=%s status=%d body=%s", hostID, status, body)
 		}
 	})
 
@@ -322,8 +323,9 @@ func (c *apiClient) openTerminal(t *testing.T, hostID uuid.UUID) uuid.UUID {
 	// 打开成功后，中心已写入 active 会话；先取到 ID 便于后续查录像
 	sessionID := c.latestSession(t, hostID)
 
+	// 输入用空引号拼接 marker，回显里不会出现完整 marker，只有 shell 执行后的输出才会
 	input, err := json.Marshal(terminalData{
-		Data: base64.StdEncoding.EncodeToString([]byte("echo " + marker + "\nexit\n")),
+		Data: base64.StdEncoding.EncodeToString([]byte("echo CORE\"\"OPS-E2E-OK\nexit\n")),
 	})
 	if err != nil {
 		t.Fatalf("编码终端输入: %v", err)

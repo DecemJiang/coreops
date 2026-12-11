@@ -115,6 +115,7 @@ try {
         Stop-Process -Id $centerProc.Id -Force -ErrorAction SilentlyContinue
     }
     if (Get-Command docker -ErrorAction SilentlyContinue) {
-        docker compose down 2>$null
+        # -v 一并删除 postgres 数据卷，避免每次冒烟残留数据
+        docker compose down -v 2>$null
     }
 }

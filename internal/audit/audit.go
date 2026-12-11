@@ -64,6 +64,28 @@ func (s *Service) Log(ctx context.Context, e Entry) error {
 		return fmt.Errorf("审计服务不可用")
 	}
 
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return fmt.Errorf("开启审计事务: %w", err)
+	}
+	defer tx.Rollback(ctx) // 已提交时回滚为空操作
+
+	if err := s.LogTx(ctx, tx, e); err != nil {
+		return err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return fmt.Errorf("提交审计记录: %w", err)
+	}
+	return nil
+}
+
+// LogTx 在调用方事务内追加一条审计记录，不提交事务
+// 供需要把业务写入与审计放在同一事务的场景复用；调用方负责提交或回滚
+func (s *Service) LogTx(ctx context.Context, tx pgx.Tx, e Entry) error {
+	if s == nil {
+		return fmt.Errorf("审计服务不可用")
+	}
+
 	detail, err := encodeDetail(e.Detail)
 	if err != nil {
 		return fmt.Errorf("序列化审计详情: %w", err)
@@ -73,12 +95,6 @@ func (s *Service) Log(ctx context.Context, e Entry) error {
 	if err != nil {
 		return fmt.Errorf("序列化审计记录: %w", err)
 	}
-
-	tx, err := s.pool.Begin(ctx)
-	if err != nil {
-		return fmt.Errorf("开启审计事务: %w", err)
-	}
-	defer tx.Rollback(ctx) // 已提交时回滚为空操作
 
 	// EXCLUSIVE 锁串行化并发写入，避免读到同一前置哈希而分叉；不影响普通读取
 	if _, err := tx.Exec(ctx, `LOCK TABLE audit_logs IN EXCLUSIVE MODE`); err != nil {
@@ -100,9 +116,6 @@ func (s *Service) Log(ctx context.Context, e Entry) error {
 		ts, e.ActorID, e.Action, e.TargetType, e.TargetID, detail, prev, sum[:],
 	); err != nil {
 		return fmt.Errorf("写入审计记录: %w", err)
-	}
-	if err := tx.Commit(ctx); err != nil {
-		return fmt.Errorf("提交审计记录: %w", err)
 	}
 	return nil
 }

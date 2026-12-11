@@ -128,6 +128,12 @@ docker run --rm --entrypoint /usr/local/bin/coreops-node `
 - 注册响应中的 `ca_pem` 只用于签发节点客户端证书，不能当作中心服务端信任锚。
 - 中心校验节点客户端证书所用的 CA 自动生成并保存在 `COREOPS_DATA_DIR/ca`，更换数据目录等于更换该 CA，已注册节点会全部失联。
 
+## 已知限制
+
+- **删除有会话历史的主机返回 500**：`terminal_sessions.host_id` 外键没有 `ON DELETE` 级联，删除主机时若存在终端会话会被拒绝，以免丢失审计关联。需要后续任务定义归档或级联策略；当前冒烟测试会保留这类主机并打印 `cleanup skipped: host has session history (known FK limitation)`。
+- 冒烟测试每次运行会创建新节点与主机，重复运行会在数据库中累积资源。
+- M1 的录像落本地磁盘，磁带/对象存储与跨节点重传不在范围内。
+
 ## 常用命令
 
 ```powershell
