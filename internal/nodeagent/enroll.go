@@ -21,7 +21,6 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
-	"strings"
 	"time"
 )
 
@@ -32,8 +31,10 @@ const (
 	keyFileName = "node.key"
 	// encFileName 节点凭据解密私钥文件名
 	encFileName = "enc.key"
-	// caFileName 中心 CA 证书文件名
+	// caFileName 中心 TLS 信任锚文件名
 	caFileName = "ca.crt"
+	// nodeCAFileName 注册响应中的节点客户端 CA 参考文件，信任锚被占用时使用
+	nodeCAFileName = "node-ca.crt"
 	// encKeyBits 凭据解密 RSA 密钥长度
 	encKeyBits = 3072
 	// enrollTimeout 注册 HTTP 请求超时
@@ -84,6 +85,11 @@ func EnsureIdentity(cfg Config) (*rsa.PrivateKey, error) {
 
 // Enroll 用一次性注册令牌换取节点证书，并保存证书与中心 CA
 func Enroll(ctx context.Context, cfg Config) error {
+	// 先校验地址，避免无效（含明文）地址白白生成密钥或发出令牌
+	endpoint, err := centerURL(cfg.ServerURL, "https", "/api/node/enroll")
+	if err != nil {
+		return err
+	}
 	if cfg.Token == "" {
 		return fmt.Errorf("首次注册需要注册令牌")
 	}
@@ -115,9 +121,9 @@ func Enroll(ctx context.Context, cfg Config) error {
 		return fmt.Errorf("编码注册请求: %w", err)
 	}
 
-	// 首启时尚无中心 CA，退化为系统根证书校验中心证书
-	pool, err := loadCertPool(files.ca)
-	if err != nil && !errors.Is(err, os.ErrNotExist) {
+	// 与隧道一致：用配置的 CA 文件或系统根证书校验中心服务端证书
+	pool, err := trustPool(files.ca)
+	if err != nil {
 		return err
 	}
 	client := &http.Client{
@@ -127,8 +133,7 @@ func Enroll(ctx context.Context, cfg Config) error {
 			MinVersion: tls.VersionTLS12,
 		}},
 	}
-	url := strings.TrimSuffix(cfg.ServerURL, "/") + "/api/node/enroll"
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body))
 	if err != nil {
 		return fmt.Errorf("构造注册请求: %w", err)
 	}
@@ -158,7 +163,8 @@ func Enroll(ctx context.Context, cfg Config) error {
 	if err := writeFile(files.cert, []byte(result.CertPEM), 0o644); err != nil {
 		return err
 	}
-	if err := writeFile(files.ca, []byte(result.CAPEM), 0o644); err != nil {
+	// 响应中的 CA 是签发节点客户端证书的 CA，不是中心 TLS 信任锚，只留存供运维参考
+	if err := saveNodeCA(cfg, files, []byte(result.CAPEM)); err != nil {
 		return err
 	}
 	logNode(cfg, "注册成功，节点证书已保存")
@@ -250,6 +256,29 @@ func loadOrCreateTLSKey(path string) (*ecdsa.PrivateKey, error) {
 		return nil, err
 	}
 	return key, nil
+}
+
+// saveNodeCA 保存注册响应中的节点客户端 CA 供运维参考；它不是中心 TLS 信任锚，
+// 因此不覆盖配置的信任锚路径，路径冲突时改存 node-ca.crt
+func saveNodeCA(cfg Config, files identityFiles, caPEM []byte) error {
+	dir := cfg.DataDir
+	if dir == "" {
+		dir = "."
+	}
+	ref := filepath.Join(dir, caFileName)
+	if filepath.Clean(ref) == filepath.Clean(files.ca) {
+		ref = filepath.Join(dir, nodeCAFileName)
+	}
+	return writeFile(ref, caPEM, 0o644)
+}
+
+// trustPool 读取中心 TLS 信任锚；未配置或文件不存在时返回 nil，交由系统根证书校验
+func trustPool(path string) (*x509.CertPool, error) {
+	pool, err := loadCertPool(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	return pool, err
 }
 
 // loadCertPool 读取 PEM 证书文件构造证书池；文件不存在时返回 os.ErrNotExist

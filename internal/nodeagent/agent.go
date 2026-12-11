@@ -43,7 +43,10 @@ type Config struct {
 	ServerURL string
 	// Token 一次性注册令牌，仅首次注册需要
 	Token string
-	// CAFile 中心 CA 证书路径，默认 <DataDir>/ca.crt
+	// CAFile 中心 TLS 证书的信任锚路径，默认 <DataDir>/ca.crt。
+	// 该文件只用于校验中心服务端证书；中心使用私有 CA 时须在首启前预置
+	// （或由 COREOPS_NODE_CA_FILE 指定），否则按系统根证书校验。
+	// 注册响应里的 CA 只签发节点客户端证书，不能作为服务端信任锚。
 	CAFile string
 	// CertFile 节点证书路径，默认 <DataDir>/node.crt
 	CertFile string
@@ -92,9 +95,10 @@ func Run(ctx context.Context, cfg Config) error {
 	if err != nil {
 		return fmt.Errorf("加载节点证书: %w", err)
 	}
-	pool, err := loadCertPool(files.ca)
+	// 中心证书的信任锚与注册时一致：配置的 CA 文件或系统根证书
+	pool, err := trustPool(files.ca)
 	if err != nil {
-		return fmt.Errorf("加载中心 CA: %w", err)
+		return fmt.Errorf("加载中心信任锚: %w", err)
 	}
 
 	a := &Agent{
@@ -230,24 +234,26 @@ func (a *Agent) send(conn *websocket.Conn, env tunnel.Envelope) error {
 	return nil
 }
 
-// connectURL 把中心 HTTP 地址转换为隧道 WebSocket 地址
-func connectURL(serverURL string) (string, error) {
+// centerURL 拼接中心接口地址；只接受 https://，并按目标协议（https/wss）组装
+// 保留 ServerURL 中已有的路径前缀，与注册接口的拼接方式保持一致
+func centerURL(serverURL, scheme, path string) (string, error) {
 	u, err := url.Parse(serverURL)
 	if err != nil {
 		return "", fmt.Errorf("解析中心地址: %w", err)
 	}
-	switch u.Scheme {
-	case "https":
-		u.Scheme = "wss"
-	case "http":
-		u.Scheme = "ws"
-	default:
-		return "", fmt.Errorf("中心地址不支持协议 %q", u.Scheme)
+	if u.Scheme != "https" {
+		return "", fmt.Errorf("中心地址必须使用 https://，当前为 %q", u.Scheme)
 	}
-	u.Path = strings.TrimSuffix(u.Path, "/") + "/api/node/connect"
+	u.Scheme = scheme
+	u.Path = strings.TrimSuffix(u.Path, "/") + path
 	u.RawQuery = ""
 	u.Fragment = ""
 	return u.String(), nil
+}
+
+// connectURL 把中心 HTTPS 地址转换为隧道 WebSocket 地址；明文地址直接拒绝
+func connectURL(serverURL string) (string, error) {
+	return centerURL(serverURL, "wss", "/api/node/connect")
 }
 
 // logNode 打印带节点名的日志；不输出令牌与私钥

@@ -19,6 +19,7 @@ func main() {
 	cfg := nodeagent.Config{
 		ServerURL: os.Getenv("COREOPS_NODE_SERVER_URL"),
 		Token:     os.Getenv("COREOPS_NODE_TOKEN"),
+		CAFile:    os.Getenv("COREOPS_NODE_CA_FILE"),
 		DataDir:   getenv("COREOPS_DATA_DIR", "./data"),
 		NodeName:  getenv("COREOPS_NODE_NAME", hostname()),
 	}
