@@ -40,7 +40,9 @@ func New(cfg config.Config, deps Deps) *http.Server {
 			BindPassword: cfg.LDAPBindPassword,
 			UserFilter:   cfg.LDAPUserFilter,
 		}, nil); ldapAuth != nil {
-			authn = auth.Multi{local, ldapAuth}
+			// LDAP 用户落库后才能创建会话，第二次登录复用同一用户
+			provisioned := auth.NewLDAPProvisioner(ldapAuth, auth.NewLDAPUserStore(deps.Pool))
+			authn = auth.Multi{local, provisioned}
 		}
 		mux.HandleFunc("POST /api/login", httpapi.Login(authn, sessions))
 		mux.HandleFunc("POST /api/logout", httpapi.Logout(sessions))
