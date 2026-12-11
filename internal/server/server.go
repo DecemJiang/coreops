@@ -31,7 +31,18 @@ func New(cfg config.Config, deps Deps) *http.Server {
 	if deps.Pool != nil {
 		sessions := auth.NewSessions(deps.Pool, cfg.SessionTTL)
 		local := auth.NewLocal(auth.NewPGUserStore(deps.Pool))
-		mux.HandleFunc("POST /api/login", httpapi.Login(local, sessions))
+		// 配置了 LDAP 时叠加 LDAP 认证，本地账号仍可保底登录
+		var authn auth.Authenticator = local
+		if ldapAuth := auth.NewLDAP(auth.LDAPConfig{
+			URL:          cfg.LDAPURL,
+			BaseDN:       cfg.LDAPBaseDN,
+			BindDN:       cfg.LDAPBindDN,
+			BindPassword: cfg.LDAPBindPassword,
+			UserFilter:   cfg.LDAPUserFilter,
+		}, nil); ldapAuth != nil {
+			authn = auth.Multi{local, ldapAuth}
+		}
+		mux.HandleFunc("POST /api/login", httpapi.Login(authn, sessions))
 		mux.HandleFunc("POST /api/logout", httpapi.Logout(sessions))
 		mux.Handle("GET /api/me", httpapi.RequireUser(sessions)(http.HandlerFunc(httpapi.Me)))
 	}

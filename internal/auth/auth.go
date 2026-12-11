@@ -46,6 +46,8 @@ type UserStore interface {
 var (
 	// ErrInvalidCredentials 用户名或密码错误
 	ErrInvalidCredentials = errors.New("用户名或密码错误")
+	// ErrAuthUnavailable 认证服务暂不可用，例如 LDAP 连接或搜索失败
+	ErrAuthUnavailable = errors.New("认证服务不可用")
 	// ErrUserNotFound 用户不存在
 	ErrUserNotFound = errors.New("用户不存在")
 	// ErrSessionInvalid 会话不存在、已过期或已删除

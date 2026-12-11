@@ -20,6 +20,16 @@ type Config struct {
 	DataDir string
 	// SessionTTL 会话有效期，默认 8h
 	SessionTTL time.Duration
+	// LDAPURL LDAP 服务地址；为空时不启用 LDAP 认证
+	LDAPURL string
+	// LDAPBaseDN LDAP 用户搜索起点
+	LDAPBaseDN string
+	// LDAPBindDN LDAP 服务账号 DN
+	LDAPBindDN string
+	// LDAPBindPassword LDAP 服务账号密码
+	LDAPBindPassword string
+	// LDAPUserFilter LDAP 用户过滤条件，%s 处替换为用户名，默认 (uid=%s)
+	LDAPUserFilter string
 }
 
 // Load 从环境变量加载配置，必填项缺失或格式非法时返回错误
@@ -28,6 +38,12 @@ func Load() (Config, error) {
 		Listen:      getenv("COREOPS_LISTEN", ":8080"),
 		DatabaseURL: os.Getenv("COREOPS_DATABASE_URL"),
 		DataDir:     getenv("COREOPS_DATA_DIR", "./data"),
+
+		LDAPURL:          os.Getenv("COREOPS_LDAP_URL"),
+		LDAPBaseDN:       os.Getenv("COREOPS_LDAP_BASE_DN"),
+		LDAPBindDN:       os.Getenv("COREOPS_LDAP_BIND_DN"),
+		LDAPBindPassword: os.Getenv("COREOPS_LDAP_BIND_PASSWORD"),
+		LDAPUserFilter:   getenv("COREOPS_LDAP_USER_FILTER", "(uid=%s)"),
 	}
 
 	// 数据库地址没有合理默认值，缺失时直接拒绝启动
