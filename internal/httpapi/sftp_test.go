@@ -147,13 +147,17 @@ func (p *fakeSFTPPeer) Send(env tunnel.Envelope) error {
 	return nil
 }
 
-// fakeSFTPPeers 固定返回一个内存节点
+// fakeSFTPPeers 固定返回一个内存节点；offline 为真时模拟节点不在线
 type fakeSFTPPeers struct {
-	peer *fakeSFTPPeer
+	peer    *fakeSFTPPeer
+	offline bool
 }
 
 // Peer 返回预置节点
 func (f fakeSFTPPeers) Peer(uuid.UUID) (sftp.Peer, bool) {
+	if f.offline {
+		return nil, false
+	}
 	return f.peer, true
 }
 
@@ -196,6 +200,12 @@ func (f *fakeSFTPAuditor) Log(_ context.Context, e audit.Entry) error {
 // newSFTPTestService 组装测试用的 SFTP 服务
 func newSFTPTestService(t *testing.T, user auth.User, grants []rbac.Grant, peer *fakeSFTPPeer) (*sftp.Service, *fakeSFTPAuditor, inventory.Host) {
 	t.Helper()
+	return newSFTPTestServiceWithPeers(t, user, grants, fakeSFTPPeers{peer: peer})
+}
+
+// newSFTPTestServiceWithPeers 用给定节点集合组装测试用的 SFTP 服务
+func newSFTPTestServiceWithPeers(t *testing.T, user auth.User, grants []rbac.Grant, peers fakeSFTPPeers) (*sftp.Service, *fakeSFTPAuditor, inventory.Host) {
+	t.Helper()
 	host := inventory.Host{ID: uuid.New(), NodeID: uuid.New(), Name: "测试主机", Address: "127.0.0.1", Port: 22}
 	store := fakeSFTPStore{
 		host:    host,
@@ -203,7 +213,7 @@ func newSFTPTestService(t *testing.T, user auth.User, grants []rbac.Grant, peer 
 		grants:  grants,
 	}
 	auditor := &fakeSFTPAuditor{}
-	svc := sftp.NewService(store, fakeSFTPPeers{peer: peer}, auditor, func(context.Context) (auth.User, bool) {
+	svc := sftp.NewService(store, peers, auditor, func(context.Context) (auth.User, bool) {
 		return user, true
 	})
 	return svc, auditor, host
@@ -320,5 +330,42 @@ func TestSFTPRejectsPathTraversal(t *testing.T) {
 	}
 	if peer.sends != 0 {
 		t.Fatalf("路径非法时下发了 %d 个节点帧", peer.sends)
+	}
+}
+
+// TestSFTPRequiresAccount 验证缺少 account 参数时返回 400 且不下发节点帧
+func TestSFTPRequiresAccount(t *testing.T) {
+	peer := newFakeSFTPPeer()
+	svc, _, host := newSFTPTestService(t, auth.User{ID: uuid.New(), IsPlatformAdmin: true}, nil, peer)
+
+	rec := httptest.NewRecorder()
+	req := sftpRequest(http.MethodGet,
+		"/api/hosts/"+host.ID.String()+"/sftp/list?path=/data", host.ID.String(), nil, "")
+	svc.List(rec, req)
+
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("状态码 = %d, 期望 400，响应 %s", rec.Code, rec.Body.String())
+	}
+	if peer.sends != 0 {
+		t.Fatalf("缺少 account 时下发了 %d 个节点帧", peer.sends)
+	}
+}
+
+// TestSFTPRejectsNodeOffline 验证节点不在线时返回 409 且不下发节点帧
+func TestSFTPRejectsNodeOffline(t *testing.T) {
+	peer := newFakeSFTPPeer()
+	svc, _, host := newSFTPTestServiceWithPeers(t, auth.User{ID: uuid.New(), IsPlatformAdmin: true}, nil,
+		fakeSFTPPeers{peer: peer, offline: true})
+
+	rec := httptest.NewRecorder()
+	req := sftpRequest(http.MethodGet,
+		"/api/hosts/"+host.ID.String()+"/sftp/list?account=app&path=/data", host.ID.String(), nil, "")
+	svc.List(rec, req)
+
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("状态码 = %d, 期望 409，响应 %s", rec.Code, rec.Body.String())
+	}
+	if peer.sends != 0 {
+		t.Fatalf("节点离线时下发了 %d 个节点帧", peer.sends)
 	}
 }

@@ -69,11 +69,13 @@ type Service struct {
 	peers       Peers
 	auditor     Auditor
 	currentUser func(context.Context) (auth.User, bool)
+	// maxFileSize 单文件上限；生产固定 200MB，测试可注入更小值
+	maxFileSize int64
 }
 
 // NewService 构造 SFTP 服务；currentUser 从请求上下文取登录用户
 func NewService(hosts HostStore, peers Peers, auditor Auditor, currentUser func(context.Context) (auth.User, bool)) *Service {
-	return &Service{hosts: hosts, peers: peers, auditor: auditor, currentUser: currentUser}
+	return &Service{hosts: hosts, peers: peers, auditor: auditor, currentUser: currentUser, maxFileSize: tunnel.SFTPMaxFileSize}
 }
 
 // HubPeers 把中心 Hub 适配为 Peers
@@ -351,20 +353,29 @@ func (s *Service) Download(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if first {
-			if chunk.Size > tunnel.SFTPMaxFileSize {
+			if chunk.Size > s.maxFileSize {
 				http.Error(w, "file too large", http.StatusRequestEntityTooLarge)
 				return
 			}
+		}
+		raw, err := base64.StdEncoding.DecodeString(chunk.DataB64)
+		if err != nil {
+			return
+		}
+		// 节点上报大小可能过期或文件在传输中增长：按实际字节再判一次上限
+		if offset+int64(len(raw)) > s.maxFileSize {
+			if first {
+				http.Error(w, "file too large", http.StatusRequestEntityTooLarge)
+			}
+			return
+		}
+		if first {
 			w.Header().Set("Content-Type", "application/octet-stream")
 			w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=%q", path.Base(cleaned)))
 			if chunk.Size >= 0 {
 				w.Header().Set("Content-Length", strconv.FormatInt(chunk.Size, 10))
 			}
 			first = false
-		}
-		raw, err := base64.StdEncoding.DecodeString(chunk.DataB64)
-		if err != nil {
-			return
 		}
 		if len(raw) > 0 {
 			if _, err := w.Write(raw); err != nil {
@@ -421,7 +432,7 @@ func (s *Service) Upload(w http.ResponseWriter, r *http.Request) {
 	for {
 		n, readErr := part.Read(buf)
 		if n > 0 {
-			if offset+int64(n) > tunnel.SFTPMaxFileSize {
+			if offset+int64(n) > s.maxFileSize {
 				http.Error(w, "file too large", http.StatusRequestEntityTooLarge)
 				return
 			}
