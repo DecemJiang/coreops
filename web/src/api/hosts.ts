@@ -1,0 +1,85 @@
+// 文件名: hosts.ts
+// 描述: 主机与账户接口封装：列表筛选、详情、节点公钥与凭据加密写入
+// 作者: 江超欢
+// 创建日期: 2026-12-11
+import { encryptCredential } from "../crypto/credential"
+
+import { api } from "./client"
+
+/** Host 主机元信息，与后端 inventory.Host JSON 对应 */
+export interface Host {
+  id: string
+  node_id: string
+  name: string
+  address: string
+  port: number
+  os: string
+  domain_id?: string
+  tags: Record<string, string>
+  created_at: string
+  updated_at: string
+}
+
+/** HostAccount 主机账户元信息，凭据密文不对外输出 */
+export interface HostAccount {
+  host_id: string
+  alias: string
+  username: string
+  auth_type: string
+  updated_at: string
+}
+
+/** HostFilters 主机列表筛选条件，Tag 为 k=v */
+export interface HostFilters {
+  q?: string
+  tag?: string
+  node_id?: string
+  domain_id?: string
+}
+
+/** 列出主机；后端返回裸数组，兼容 {hosts: [...]} 包装 */
+export async function listHosts(filters: HostFilters = {}): Promise<Host[]> {
+  const params = new URLSearchParams()
+  for (const key of ["q", "tag", "node_id", "domain_id"] as const) {
+    const value = filters[key]
+    if (value) {
+      params.set(key, value)
+    }
+  }
+  const query = params.toString()
+  const data = await api.get<Host[] | { hosts: Host[] }>(`/api/hosts${query ? `?${query}` : ""}`)
+  return Array.isArray(data) ? data : data.hosts
+}
+
+/** 查询单台主机 */
+export function getHost(id: string): Promise<Host> {
+  return api.get<Host>(`/api/hosts/${id}`)
+}
+
+/** 列出主机账户元信息 */
+export function listHostAccounts(hostId: string): Promise<HostAccount[]> {
+  return api.get<HostAccount[]>(`/api/hosts/${hostId}/accounts`)
+}
+
+/** 取主机所属节点的凭据加密公钥 PEM；无权限或节点无公钥时分别抛 403/404 */
+export async function getNodePublicKey(hostId: string): Promise<string> {
+  const data = await api.get<{ pem: string }>(`/api/hosts/${hostId}/node-public-key`)
+  return data.pem
+}
+
+/** 用节点公钥加密密码后按别名写入账户，中心只收到密文 */
+export async function addHostAccount(
+  hostId: string,
+  alias: string,
+  username: string,
+  authType: string,
+  password: string,
+): Promise<void> {
+  const pem = await getNodePublicKey(hostId)
+  const ciphertext_b64 = await encryptCredential(pem, password)
+  await api.put<void>(`/api/hosts/${hostId}/accounts/${encodeURIComponent(alias)}`, {
+    username,
+    auth_type: authType,
+    ciphertext_b64,
+  })
+}

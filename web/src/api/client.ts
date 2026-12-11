@@ -6,6 +6,17 @@
 // loginPath 登录接口自身返回 401 表示凭据错误，由登录页展示提示，不能触发全局跳转
 const loginPath = "/api/login"
 
+/**
+ * ApiError 携带 HTTP 状态码的请求错误
+ * 页面据此区分 403/404（无权限或资源不存在）与其它失败
+ */
+export class ApiError extends Error {
+  constructor(public readonly status: number) {
+    super(`请求失败: ${status}`)
+    this.name = "ApiError"
+  }
+}
+
 // request 发起请求并解析 JSON；401 视为会话失效，统一跳转登录页
 async function request<T>(method: string, path: string, body?: unknown): Promise<T> {
   const init: RequestInit = { method, credentials: "include" }
@@ -22,7 +33,7 @@ async function request<T>(method: string, path: string, body?: unknown): Promise
     throw new Error("Unauthorized")
   }
   if (!res.ok) {
-    throw new Error(`请求失败: ${res.status}`)
+    throw new ApiError(res.status)
   }
   // 204 无正文（如登出），直接返回空值
   if (res.status === 204) {
@@ -38,5 +49,8 @@ export const api = {
   },
   post<T>(path: string, body?: unknown): Promise<T> {
     return request<T>("POST", path, body)
+  },
+  put<T>(path: string, body?: unknown): Promise<T> {
+    return request<T>("PUT", path, body)
   },
 }

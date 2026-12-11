@@ -4,7 +4,7 @@
 // 创建日期: 2026-12-11
 import { afterEach, describe, expect, it, vi } from "vitest"
 
-import { api } from "./client"
+import { ApiError, api } from "./client"
 
 // stubLocation 用可断言对象替换 window.location，避免 jsdom 触发真实导航
 function stubLocation() {
@@ -46,5 +46,14 @@ describe("api client", () => {
 
     await expect(api.get<{ username: string }>("/api/me")).resolves.toEqual({ username: "admin" })
     expect(fetchMock).toHaveBeenCalledWith("/api/me", expect.objectContaining({ credentials: "include" }))
+  })
+
+  it("非 2xx 抛出带状态码的 ApiError", async () => {
+    stubLocation()
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response(null, { status: 403 })))
+
+    const err = await api.get("/api/hosts").catch((e: unknown) => e)
+    expect(err).toBeInstanceOf(ApiError)
+    expect((err as ApiError).status).toBe(403)
   })
 })
