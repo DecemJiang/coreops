@@ -16,6 +16,7 @@ import (
 
 	"golang.org/x/crypto/bcrypt"
 
+	"github.com/coreops/coreops/internal/audit"
 	"github.com/coreops/coreops/internal/auth"
 	"github.com/coreops/coreops/internal/db"
 )
@@ -62,7 +63,7 @@ func TestLoginHandlerSetsCookie(t *testing.T) {
 	})
 
 	sessions := auth.NewSessions(pool, time.Hour)
-	handler := Login(auth.NewLocal(auth.NewPGUserStore(pool)), sessions)
+	handler := Login(auth.NewLocal(auth.NewPGUserStore(pool)), sessions, audit.New(pool))
 
 	req := httptest.NewRequest(http.MethodPost, "/api/login",
 		strings.NewReader(`{"username":"`+username+`","password":"secret-password"}`))
@@ -112,7 +113,7 @@ func TestLoginRejectsUnicodePasswordMismatch(t *testing.T) {
 		hash: string(hash),
 	})
 
-	handler := Login(local, nil)
+	handler := Login(local, nil, nil)
 	req := httptest.NewRequest(http.MethodPost, "/api/login",
 		strings.NewReader(`{"username":"alice","password":"密码 含空格 \"引号\""}`))
 	rec := httptest.NewRecorder()

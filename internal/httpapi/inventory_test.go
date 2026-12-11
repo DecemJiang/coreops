@@ -20,6 +20,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"github.com/coreops/coreops/internal/audit"
 	"github.com/coreops/coreops/internal/auth"
 	"github.com/coreops/coreops/internal/db"
 	"github.com/coreops/coreops/internal/inventory"
@@ -109,7 +110,7 @@ func (stubInventoryStore) CreateGrant(_ context.Context, g rbac.Grant) (rbac.Gra
 // TestHostsEndpointRequiresAuth 校验未登录访问主机列表返回 401
 func TestHostsEndpointRequiresAuth(t *testing.T) {
 	mux := http.NewServeMux()
-	NewInventory(stubInventoryStore{}).Register(mux, nil)
+	NewInventory(stubInventoryStore{}, nil).Register(mux, nil)
 
 	rec := httptest.NewRecorder()
 	mux.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/hosts", nil))
@@ -126,7 +127,7 @@ func TestCreateSiteRequiresInventoryManage(t *testing.T) {
 	cookie := newTestSession(t, sessions, userID)
 
 	mux := http.NewServeMux()
-	NewInventory(inventory.NewPGStore(pool)).Register(mux, sessions)
+	NewInventory(inventory.NewPGStore(pool), audit.New(pool)).Register(mux, sessions)
 
 	rec := doJSON(mux, http.MethodPost, "/api/sites", cookie, `{"name":"denied"}`)
 	if rec.Code != http.StatusForbidden {
@@ -158,7 +159,7 @@ func TestCreateGrantCannotExceedOwnPermissions(t *testing.T) {
 	sessions := auth.NewSessions(pool, time.Hour)
 	cookie := newTestSession(t, sessions, actorID)
 	mux := http.NewServeMux()
-	NewInventory(inventory.NewPGStore(pool)).Register(mux, sessions)
+	NewInventory(inventory.NewPGStore(pool), audit.New(pool)).Register(mux, sessions)
 
 	tooMuch := fmt.Sprintf(`{"subject_id":%q,"actions":["host:terminal","audit:view"],"scope_type":"global"}`, targetID)
 	rec := doJSON(mux, http.MethodPost, "/api/grants", cookie, tooMuch)
@@ -183,7 +184,7 @@ func TestCreateGrantValidatesBeforeAuthorization(t *testing.T) {
 
 	sessions := auth.NewSessions(pool, time.Hour)
 	mux := http.NewServeMux()
-	NewInventory(inventory.NewPGStore(pool)).Register(mux, sessions)
+	NewInventory(inventory.NewPGStore(pool), audit.New(pool)).Register(mux, sessions)
 
 	body := fmt.Sprintf(`{"subject_id":%q,"actions":["cmdb:read"],"scope_type":"tag"}`, targetID.String())
 	rec := doJSON(mux, http.MethodPost, "/api/grants", newTestSession(t, sessions, actorID), body)
@@ -229,7 +230,7 @@ func TestHostWritesRespectDomainScope(t *testing.T) {
 	sessions := auth.NewSessions(pool, time.Hour)
 	cookie := newTestSession(t, sessions, managerID)
 	mux := http.NewServeMux()
-	NewInventory(store).Register(mux, sessions)
+	NewInventory(store, audit.New(pool)).Register(mux, sessions)
 
 	inScope := fmt.Sprintf(`{"node_id":%q,"name":"in-a-%s","address":"10.8.0.1","port":22,"domain_id":%q,"tags":{"env":"prod"}}`,
 		node.ID.String(), suffix, domainA.ID.String())
@@ -295,7 +296,7 @@ func TestImportHostsCSV(t *testing.T) {
 	sessions := auth.NewSessions(pool, time.Hour)
 	cookie := newTestSession(t, sessions, managerID)
 	mux := http.NewServeMux()
-	NewInventory(store).Register(mux, sessions)
+	NewInventory(store, audit.New(pool)).Register(mux, sessions)
 
 	csv := "name,address,port,os,node,domain,tags\n" +
 		fmt.Sprintf("import-a-%s,10.9.0.1,,,导入测试节点-%s,导入域A-%s,env=prod\n", suffix, suffix, suffix) +
@@ -376,7 +377,7 @@ func TestImportHostsCSVRejectsTakeover(t *testing.T) {
 
 	sessions := auth.NewSessions(pool, time.Hour)
 	mux := http.NewServeMux()
-	NewInventory(store).Register(mux, sessions)
+	NewInventory(store, audit.New(pool)).Register(mux, sessions)
 
 	csv := "name,address,port,os,node,domain,tags\n" +
 		fmt.Sprintf("takeover-%s,10.9.1.1,22,windows,接管测试节点-%s,接管域A-%s,tier=a\n", suffix, suffix, suffix)
@@ -412,7 +413,7 @@ func TestImportHostsCSVRequiresInventoryManage(t *testing.T) {
 	sessions := auth.NewSessions(pool, time.Hour)
 
 	mux := http.NewServeMux()
-	NewInventory(inventory.NewPGStore(pool)).Register(mux, sessions)
+	NewInventory(inventory.NewPGStore(pool), audit.New(pool)).Register(mux, sessions)
 
 	rec := doMultipart(mux, "/api/hosts/import", newTestSession(t, sessions, userID),
 		"file", "hosts.csv", "name,address,port,os,node,domain,tags\n")
@@ -439,7 +440,7 @@ func TestImportHostsCSVHeaderOnlyForManager(t *testing.T) {
 
 	sessions := auth.NewSessions(pool, time.Hour)
 	mux := http.NewServeMux()
-	NewInventory(store).Register(mux, sessions)
+	NewInventory(store, audit.New(pool)).Register(mux, sessions)
 
 	rec := doMultipart(mux, "/api/hosts/import", newTestSession(t, sessions, managerID),
 		"file", "hosts.csv", "name,address,port,os,node,domain,tags\n")

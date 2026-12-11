@@ -9,6 +9,7 @@ import (
 
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"github.com/coreops/coreops/internal/audit"
 	"github.com/coreops/coreops/internal/auth"
 	"github.com/coreops/coreops/internal/config"
 	"github.com/coreops/coreops/internal/httpapi"
@@ -45,11 +46,12 @@ func New(cfg config.Config, deps Deps) *http.Server {
 			provisioned := auth.NewLDAPProvisioner(ldapAuth, auth.NewLDAPUserStore(deps.Pool))
 			authn = auth.Multi{local, provisioned}
 		}
-		mux.HandleFunc("POST /api/login", httpapi.Login(authn, sessions))
-		mux.HandleFunc("POST /api/logout", httpapi.Logout(sessions))
+		auditor := audit.New(deps.Pool)
+		mux.HandleFunc("POST /api/login", httpapi.Login(authn, sessions, auditor))
+		mux.HandleFunc("POST /api/logout", httpapi.Logout(sessions, auditor))
 		mux.Handle("GET /api/me", httpapi.RequireUser(sessions)(http.HandlerFunc(httpapi.Me)))
 		// inventory 路由全部要求登录，写操作的权限判定在 handler 内经 rbac 完成
-		httpapi.NewInventory(inventory.NewPGStore(deps.Pool)).Register(mux, sessions)
+		httpapi.NewInventory(inventory.NewPGStore(deps.Pool), auditor).Register(mux, sessions)
 	}
 
 	return &http.Server{

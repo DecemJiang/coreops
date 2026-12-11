@@ -9,6 +9,9 @@ import (
 	"errors"
 	"net/http"
 
+	"github.com/google/uuid"
+
+	"github.com/coreops/coreops/internal/audit"
 	"github.com/coreops/coreops/internal/auth"
 )
 
@@ -26,8 +29,8 @@ type meResponse struct {
 	IsPlatformAdmin bool   `json:"is_platform_admin"`
 }
 
-// Login 处理登录：校验凭据、创建会话并下发 Cookie
-func Login(authn auth.Authenticator, sessions *auth.Sessions) http.HandlerFunc {
+// Login 处理登录：校验凭据、先写审计再创建会话并下发 Cookie
+func Login(authn auth.Authenticator, sessions *auth.Sessions, auditor *audit.Service) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		var req loginRequest
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
@@ -42,6 +45,17 @@ func Login(authn auth.Authenticator, sessions *auth.Sessions) http.HandlerFunc {
 		}
 		if err != nil {
 			http.Error(w, "internal server error", http.StatusInternalServerError)
+			return
+		}
+
+		// 先写审计，失败则不创建会话
+		if !writeAudit(w, r, auditor, audit.Entry{
+			ActorID:    &principal.ID,
+			Action:     "auth.login",
+			TargetType: "user",
+			TargetID:   principal.ID.String(),
+			Detail:     map[string]any{"username": principal.Username},
+		}) {
 			return
 		}
 
@@ -63,10 +77,27 @@ func Login(authn auth.Authenticator, sessions *auth.Sessions) http.HandlerFunc {
 	}
 }
 
-// Logout 删除当前会话并清除 Cookie
-func Logout(sessions *auth.Sessions) http.HandlerFunc {
+// Logout 删除当前会话并清除 Cookie；先写审计，失败则不删除会话
+func Logout(sessions *auth.Sessions, auditor *audit.Service) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if cookie, err := r.Cookie(sessionCookieName); err == nil {
+			// 会话有效时以对应用户为审计主体；无效会话直接清理 Cookie
+			user, lookupErr := sessions.Lookup(r.Context(), cookie.Value)
+			if lookupErr != nil && !errors.Is(lookupErr, auth.ErrSessionInvalid) {
+				http.Error(w, "internal server error", http.StatusInternalServerError)
+				return
+			}
+			if lookupErr == nil {
+				if !writeAudit(w, r, auditor, audit.Entry{
+					ActorID:    &user.ID,
+					Action:     "auth.logout",
+					TargetType: "user",
+					TargetID:   user.ID.String(),
+					Detail:     map[string]any{"username": user.Username},
+				}) {
+					return
+				}
+			}
 			if err := sessions.Delete(r.Context(), cookie.Value); err != nil {
 				http.Error(w, "internal server error", http.StatusInternalServerError)
 				return
@@ -98,6 +129,25 @@ func Me(w http.ResponseWriter, r *http.Request) {
 		DisplayName:     user.DisplayName,
 		IsPlatformAdmin: user.IsPlatformAdmin,
 	})
+}
+
+// writeAudit 写审计，失败时返回 500 并返回 false，调用方必须中止后续动作
+func writeAudit(w http.ResponseWriter, r *http.Request, auditor *audit.Service, e audit.Entry) bool {
+	if err := auditor.Log(r.Context(), e); err != nil {
+		http.Error(w, "internal server error", http.StatusInternalServerError)
+		return false
+	}
+	return true
+}
+
+// auditActor 从请求上下文取当前用户 ID 作为审计主体
+func auditActor(r *http.Request) *uuid.UUID {
+	user, ok := UserFrom(r.Context())
+	if !ok {
+		return nil
+	}
+	id := user.ID
+	return &id
 }
 
 // writeJSON 以 JSON 写回响应

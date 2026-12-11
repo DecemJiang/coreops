@@ -170,17 +170,21 @@ func (s *PGStore) GetHostByEndpoint(ctx context.Context, nodeID uuid.UUID, addre
 	return host, err
 }
 
-// CreateHost 创建主机，标签以 jsonb 落库
+// CreateHost 创建主机，标签以 jsonb 落库；h.ID 为空时由数据库生成
 func (s *PGStore) CreateHost(ctx context.Context, h Host) (Host, error) {
 	tags, err := encodeTags(h.Tags)
 	if err != nil {
 		return Host{}, err
 	}
+	id := h.ID
+	if id == uuid.Nil {
+		id = uuid.New()
+	}
 	row := s.pool.QueryRow(ctx,
-		`insert into hosts (node_id, name, address, port, os, domain_id, tags)
-		 values ($1, $2, $3, $4, $5, $6, $7::jsonb)
+		`insert into hosts (id, node_id, name, address, port, os, domain_id, tags)
+		 values ($1, $2, $3, $4, $5, $6, $7, $8::jsonb)
 		 returning `+hostColumns,
-		h.NodeID, h.Name, h.Address, h.Port, h.OS, h.DomainID, tags,
+		id, h.NodeID, h.Name, h.Address, h.Port, h.OS, h.DomainID, tags,
 	)
 	host, err := scanHost(row)
 	if err != nil {
@@ -363,13 +367,17 @@ func (s *PGStore) CreateGrant(ctx context.Context, g rbac.Grant) (rbac.Grant, er
 	if err != nil {
 		return rbac.Grant{}, err
 	}
+	id := g.ID
+	if id == uuid.Nil {
+		id = uuid.New()
+	}
 
 	created := g
 	err = s.pool.QueryRow(ctx,
-		`insert into grants (subject_id, actions, scope_type, scope_ids, scope_tags, account_alias, effect)
-		 values ($1, $2, $3, $4, $5::jsonb, $6, $7)
+		`insert into grants (id, subject_id, actions, scope_type, scope_ids, scope_tags, account_alias, effect)
+		 values ($1, $2, $3, $4, $5, $6::jsonb, $7, $8)
 		 returning id`,
-		g.SubjectID, actions, g.ScopeType, scopeIDs, tags, g.AccountAlias, g.Effect,
+		id, g.SubjectID, actions, g.ScopeType, scopeIDs, tags, g.AccountAlias, g.Effect,
 	).Scan(&created.ID)
 	if err != nil {
 		return rbac.Grant{}, mapErr("创建授权", err)

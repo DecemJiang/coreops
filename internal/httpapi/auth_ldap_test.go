@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/coreops/coreops/internal/audit"
 	"github.com/coreops/coreops/internal/auth"
 	"github.com/coreops/coreops/internal/db"
 )
@@ -51,7 +52,7 @@ func TestLDAPLoginCreatesSessionAndReusesUser(t *testing.T) {
 
 	sessions := auth.NewSessions(pool, time.Hour)
 	authn := auth.NewLDAPProvisioner(stubLDAPAuth{username: username}, auth.NewLDAPUserStore(pool))
-	handler := Login(authn, sessions)
+	handler := Login(authn, sessions, audit.New(pool))
 
 	body := `{"username":"` + username + `","password":"secret-password"}`
 	for i := 0; i < 2; i++ {

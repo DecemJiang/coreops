@@ -12,6 +12,7 @@ import (
 
 	"github.com/google/uuid"
 
+	"github.com/coreops/coreops/internal/audit"
 	"github.com/coreops/coreops/internal/auth"
 	"github.com/coreops/coreops/internal/inventory"
 	"github.com/coreops/coreops/internal/rbac"
@@ -19,13 +20,14 @@ import (
 
 // Inventory inventory 接口集合
 type Inventory struct {
-	store inventory.Store
-	svc   *inventory.Service
+	store   inventory.Store
+	svc     *inventory.Service
+	auditor *audit.Service
 }
 
-// NewInventory 构造 inventory 接口
-func NewInventory(store inventory.Store) *Inventory {
-	return &Inventory{store: store, svc: inventory.NewService(store)}
+// NewInventory 构造 inventory 接口，auditor 用于所有写操作的 fail-closed 审计
+func NewInventory(store inventory.Store, auditor *audit.Service) *Inventory {
+	return &Inventory{store: store, svc: inventory.NewService(store), auditor: auditor}
 }
 
 // Register 在 mux 上注册 inventory 路由，全部要求登录；写操作在 handler 内经 rbac 判定
@@ -110,13 +112,22 @@ func (h *Inventory) listSites(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, sites)
 }
 
-// createSite 处理 POST /api/sites
+// createSite 处理 POST /api/sites；先写审计再落库
 func (h *Inventory) createSite(w http.ResponseWriter, r *http.Request) {
 	if _, ok := requireManager(w, r, h, rbac.ActionInventoryManage); !ok {
 		return
 	}
 	var req siteRequest
 	if !decodeJSON(w, r, &req) {
+		return
+	}
+	if !writeAudit(w, r, h.auditor, audit.Entry{
+		ActorID:    auditActor(r),
+		Action:     "site.create",
+		TargetType: "site",
+		TargetID:   req.Name,
+		Detail:     map[string]any{"name": req.Name},
+	}) {
 		return
 	}
 	site, err := h.store.CreateSite(r.Context(), req.Name, req.Description)
@@ -141,13 +152,22 @@ func (h *Inventory) listNodes(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, nodes)
 }
 
-// createNode 处理 POST /api/nodes
+// createNode 处理 POST /api/nodes；先写审计再落库
 func (h *Inventory) createNode(w http.ResponseWriter, r *http.Request) {
 	if _, ok := requireManager(w, r, h, rbac.ActionInventoryManage); !ok {
 		return
 	}
 	var req nodeRequest
 	if !decodeJSON(w, r, &req) {
+		return
+	}
+	if !writeAudit(w, r, h.auditor, audit.Entry{
+		ActorID:    auditActor(r),
+		Action:     "node.create",
+		TargetType: "node",
+		TargetID:   req.Name,
+		Detail:     map[string]any{"name": req.Name, "site_id": req.SiteID.String()},
+	}) {
 		return
 	}
 	node, err := h.store.CreateNode(r.Context(), req.SiteID, req.Name)
@@ -188,9 +208,19 @@ func (h *Inventory) createHost(w http.ResponseWriter, r *http.Request) {
 	if !decodeJSON(w, r, &host) {
 		return
 	}
-	host.ID = uuid.Nil
+	// 预生成主键，先写审计再落库，审计失败则不创建
+	host.ID = uuid.New()
 	// 按目标主机的业务域与标签判定，域/标签级管理员可在自身范围内建主机
 	if !h.requireHostManager(w, r, rbac.ActionInventoryManage, host) {
+		return
+	}
+	if !writeAudit(w, r, h.auditor, audit.Entry{
+		ActorID:    auditActor(r),
+		Action:     "host.create",
+		TargetType: "host",
+		TargetID:   host.ID.String(),
+		Detail:     map[string]any{"name": host.Name, "address": host.Address, "port": host.Port},
+	}) {
 		return
 	}
 	created, err := h.svc.CreateHost(r.Context(), host)
@@ -237,12 +267,23 @@ func (h *Inventory) importHosts(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "invalid multipart form", http.StatusBadRequest)
 		return
 	}
-	file, _, err := r.FormFile("file")
+	file, filename, err := r.FormFile("file")
 	if err != nil {
 		http.Error(w, "missing file field", http.StatusBadRequest)
 		return
 	}
 	defer file.Close()
+
+	// 导入是批量变更，先写入一条汇总审计；失败则整批不执行
+	if !writeAudit(w, r, h.auditor, audit.Entry{
+		ActorID:    auditActor(r),
+		Action:     "host.import",
+		TargetType: "host",
+		TargetID:   filename.Filename,
+		Detail:     map[string]any{"filename": filename.Filename},
+	}) {
+		return
+	}
 
 	nodes, err := h.store.ListNodes(r.Context(), uuid.Nil)
 	if err != nil {
@@ -371,6 +412,15 @@ func (h *Inventory) updateHost(w http.ResponseWriter, r *http.Request) {
 		!h.requireHostManager(w, r, rbac.ActionInventoryManage, host) {
 		return
 	}
+	if !writeAudit(w, r, h.auditor, audit.Entry{
+		ActorID:    auditActor(r),
+		Action:     "host.update",
+		TargetType: "host",
+		TargetID:   id.String(),
+		Detail:     map[string]any{"name": host.Name, "address": host.Address, "port": host.Port},
+	}) {
+		return
+	}
 	updated, err := h.svc.UpdateHost(r.Context(), host)
 	if err != nil {
 		writeInventoryErr(w, err)
@@ -391,6 +441,15 @@ func (h *Inventory) deleteHost(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !h.requireHostManager(w, r, rbac.ActionInventoryManage, existing) {
+		return
+	}
+	if !writeAudit(w, r, h.auditor, audit.Entry{
+		ActorID:    auditActor(r),
+		Action:     "host.delete",
+		TargetType: "host",
+		TargetID:   id.String(),
+		Detail:     map[string]any{"name": existing.Name, "address": existing.Address},
+	}) {
 		return
 	}
 	if err := h.store.DeleteHost(r.Context(), id); err != nil {
@@ -439,6 +498,16 @@ func (h *Inventory) upsertHostAccount(w http.ResponseWriter, r *http.Request) {
 		AuthType:             req.AuthType,
 		CredentialCiphertext: ciphertext,
 	}
+	// 只记录账户元信息，绝不写入凭据密文
+	if !writeAudit(w, r, h.auditor, audit.Entry{
+		ActorID:    auditActor(r),
+		Action:     "host_account.create",
+		TargetType: "host",
+		TargetID:   id.String(),
+		Detail:     map[string]any{"alias": req.Alias, "username": req.Username, "auth_type": req.AuthType},
+	}) {
+		return
+	}
 	if err := h.svc.UpsertHostAccount(r.Context(), account); err != nil {
 		writeInventoryErr(w, err)
 		return
@@ -463,6 +532,15 @@ func (h *Inventory) createDomain(w http.ResponseWriter, r *http.Request) {
 	}
 	var req domainRequest
 	if !decodeJSON(w, r, &req) {
+		return
+	}
+	if !writeAudit(w, r, h.auditor, audit.Entry{
+		ActorID:    auditActor(r),
+		Action:     "domain.create",
+		TargetType: "domain",
+		TargetID:   req.Name,
+		Detail:     map[string]any{"name": req.Name},
+	}) {
 		return
 	}
 	domain, err := h.store.CreateDomain(r.Context(), req.Name, req.SiteID)
@@ -527,6 +605,21 @@ func (h *Inventory) createGrant(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	// 预生成主键并在授权判定通过后先写审计
+	target.ID = uuid.New()
+	actionNames := make([]string, 0, len(target.Actions))
+	for _, a := range target.Actions {
+		actionNames = append(actionNames, string(a))
+	}
+	if !writeAudit(w, r, h.auditor, audit.Entry{
+		ActorID:    auditActor(r),
+		Action:     "grant.create",
+		TargetType: "grant",
+		TargetID:   target.ID.String(),
+		Detail:     map[string]any{"subject_id": target.SubjectID.String(), "actions": actionNames, "scope_type": target.ScopeType},
+	}) {
+		return
+	}
 	grant, err := h.svc.CreateGrant(r.Context(), target)
 	if err != nil {
 		writeInventoryErr(w, err)
