@@ -33,6 +33,10 @@ async function logout() {
   <el-container class="layout">
     <el-header class="header">
       <span class="title">CoreOps</span>
+      <nav class="nav">
+        <router-link to="/hosts">主机</router-link>
+        <router-link to="/sessions">会话录像</router-link>
+      </nav>
       <div class="user">
         <span v-if="me">{{ me.display_name || me.username }}</span>
         <el-button link type="primary" @click="logout">登出</el-button>
@@ -56,6 +60,20 @@ async function logout() {
 }
 .title {
   font-size: 18px;
+  font-weight: 600;
+}
+.nav {
+  display: flex;
+  gap: 20px;
+  flex: 1;
+  margin-left: 32px;
+}
+.nav a {
+  color: var(--el-text-color-regular);
+  text-decoration: none;
+}
+.nav a.router-link-active {
+  color: var(--el-color-primary);
   font-weight: 600;
 }
 .user {

@@ -9,6 +9,8 @@ import FilesPage from "./pages/FilesPage.vue"
 import HostDetailPage from "./pages/HostDetailPage.vue"
 import HostsPage from "./pages/HostsPage.vue"
 import LoginPage from "./pages/LoginPage.vue"
+import ReplayPage from "./pages/ReplayPage.vue"
+import SessionsPage from "./pages/SessionsPage.vue"
 import TerminalPage from "./pages/TerminalPage.vue"
 
 const router = createRouter({
@@ -24,6 +26,8 @@ const router = createRouter({
         { path: "hosts/:id", component: HostDetailPage },
         { path: "hosts/:id/terminal", component: TerminalPage },
         { path: "hosts/:id/files", component: FilesPage },
+        { path: "sessions", component: SessionsPage },
+        { path: "sessions/:id/replay", component: ReplayPage },
       ],
     },
   ],
