@@ -23,6 +23,7 @@ const (
 	TypeSFTPDownload    = "sftp_download"
 	TypeSFTPUpload      = "sftp_upload"
 	TypeRecordingUpload = "recording_upload"
+	TypeRecordingAck    = "recording_ack"
 
 	TypeError = "error"
 )

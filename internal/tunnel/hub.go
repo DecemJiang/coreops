@@ -6,6 +6,7 @@ package tunnel
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -33,10 +34,18 @@ type NodeStatusStore interface {
 	SetNodeOffline(ctx context.Context, nodeID uuid.UUID) error
 }
 
+// RecordingSink 接收节点上报的录像分块，由中心录像服务实现
+type RecordingSink interface {
+	// Upload 处理一个分块；返回 nil 表示已接收，Hub 据此回 ack
+	Upload(ctx context.Context, nodeID uuid.UUID, sessionID string, seq uint64, last bool, data []byte) error
+}
+
 // Hub 管理中心侧全部节点隧道连接
 type Hub struct {
 	// Status 节点状态落库；须在 Attach 前设置，为 nil 时只维护内存态（测试用）
 	Status NodeStatusStore
+	// Recordings 录像分块接收；为 nil 时丢弃上报
+	Recordings RecordingSink
 
 	mu    sync.Mutex
 	peers map[uuid.UUID]*Peer
@@ -269,6 +278,9 @@ func (p *Peer) handle(env Envelope) {
 			log.Printf("节点 %s 心跳应答失败: %v", p.nodeID, err)
 		}
 		return
+	case TypeRecordingUpload:
+		p.hub.receiveRecording(p, env)
+		return
 	}
 
 	if env.Seq != 0 {
@@ -298,6 +310,35 @@ func (p *Peer) touchSeen() {
 	}
 	if err := p.hub.Status.TouchNodeSeen(context.Background(), p.nodeID); err != nil {
 		log.Printf("节点 %s 心跳状态写入失败: %v", p.nodeID, err)
+	}
+}
+
+// receiveRecording 解析录像分块，交给录像服务；成功才回 ack，节点收到 ack 后才会删除本地文件
+func (h *Hub) receiveRecording(p *Peer, env Envelope) {
+	if h.Recordings == nil {
+		return
+	}
+	var payload struct {
+		SessionID string `json:"session_id"`
+		Seq       uint64 `json:"seq"`
+		Last      bool   `json:"last"`
+		DataB64   string `json:"data_b64"`
+	}
+	if err := json.Unmarshal(env.Payload, &payload); err != nil {
+		log.Printf("节点 %s 录像分块载荷非法: %v", p.nodeID, err)
+		return
+	}
+	data, err := base64.StdEncoding.DecodeString(payload.DataB64)
+	if err != nil {
+		log.Printf("节点 %s 录像分块 base64 非法: %v", p.nodeID, err)
+		return
+	}
+	if err := h.Recordings.Upload(context.Background(), p.nodeID, payload.SessionID, payload.Seq, payload.Last, data); err != nil {
+		log.Printf("节点 %s 录像分块 %s/%d 处理失败: %v", p.nodeID, payload.SessionID, payload.Seq, err)
+		return
+	}
+	if err := p.Send(Envelope{Type: TypeRecordingAck, ID: env.ID}); err != nil {
+		log.Printf("节点 %s 录像 ack 发送失败: %v", p.nodeID, err)
 	}
 }
 

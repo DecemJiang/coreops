@@ -81,6 +81,11 @@ type Agent struct {
 	// terminals 当前隧道连接上的终端会话，按 session_id 索引
 	terminals map[string]*terminalSession
 
+	// recAckMu 串行化录像分块 ack 等待表
+	recAckMu sync.Mutex
+	// recAcks 录像分块 ack 等待表，按上传帧 ID 索引
+	recAcks map[string]chan struct{}
+
 	// HandleFrame 处理注册控制帧之外的隧道帧；终端帧由 Agent 内部处理，其余从这里接入
 	HandleFrame func(tunnel.Envelope)
 }
@@ -204,6 +209,10 @@ func (a *Agent) session(ctx context.Context) (registered bool, err error) {
 		}
 		if isTerminalFrame(env.Type) {
 			a.handleTerminal(func(env tunnel.Envelope) error { return a.send(conn, env) }, env)
+			continue
+		}
+		if env.Type == tunnel.TypeRecordingAck {
+			a.handleRecordingAck(env.ID)
 			continue
 		}
 		if a.HandleFrame != nil {

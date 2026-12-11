@@ -9,11 +9,15 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"log"
+	"os"
+	"path/filepath"
 	"sync"
 	"time"
 
+	"github.com/google/uuid"
 	"golang.org/x/crypto/ssh"
 
+	"github.com/coreops/coreops/internal/recording"
 	"github.com/coreops/coreops/internal/sshx"
 	"github.com/coreops/coreops/internal/tunnel"
 )
@@ -23,6 +27,8 @@ const (
 	terminalReadChunk = 32 * 1024
 	// terminalOpenTimeout 建链超时，须小于中心等待 terminal_opened 的 10s
 	terminalOpenTimeout = 8 * time.Second
+	// recordingAckTimeout 单块录像上传等待中心 ack 的时长
+	recordingAckTimeout = 15 * time.Second
 )
 
 // terminalOpenPayload 节点收到的 terminal_open 载荷；凭据只以密文下发
@@ -56,9 +62,19 @@ type terminalErrorPayload struct {
 
 // terminalSession 一个活动终端会话；once 保证收尾只执行一次
 type terminalSession struct {
-	client *ssh.Client
-	shell  *sshx.Shell
-	once   sync.Once
+	client  *ssh.Client
+	shell   *sshx.Shell
+	rec     *recording.Recorder
+	recFile *os.File
+	once    sync.Once
+}
+
+// recordingUploadPayload 录像分块载荷，session_id 只用于中心组装，不参与隧道路由
+type recordingUploadPayload struct {
+	SessionID string `json:"session_id"`
+	Seq       uint64 `json:"seq"`
+	Last      bool   `json:"last"`
+	DataB64   string `json:"data_b64"`
 }
 
 // isTerminalFrame 判断是否为节点终端帧
@@ -137,17 +153,19 @@ func (a *Agent) openTerminal(gen uint64, send func(tunnel.Envelope) error, env t
 	}
 
 	ts := &terminalSession{client: client, shell: shell}
+	// 终端建立后立即开始录制，输出与输入都写本地临时文件
+	ts.rec, ts.recFile = a.startRecorder(req.SessionID, cols, rows)
 	a.termMu.Lock()
 	// 隧道已换代：本次打开属于旧连接，直接丢弃，避免把 shell 挂到新连接上
 	if a.termGen != gen {
 		a.termMu.Unlock()
-		ts.once.Do(ts.closeConns)
+		ts.once.Do(func() { ts.closeConns(); ts.closeRecording() })
 		return
 	}
 	// 同一会话 ID 已有活动连接时拒绝重复打开，不改动现有会话
 	if _, exists := a.terminals[req.SessionID]; exists {
 		a.termMu.Unlock()
-		ts.once.Do(ts.closeConns)
+		ts.once.Do(func() { ts.closeConns(); ts.closeRecording() })
 		a.replyTerminalError(send, env.ID, req.SessionID, "duplicate_session", "终端会话已存在")
 		return
 	}
@@ -168,6 +186,12 @@ func (a *Agent) streamTerminal(send func(tunnel.Envelope) error, id string, ts *
 	for {
 		n, err := ts.shell.Read(buf)
 		if n > 0 {
+			// 录制失败不影响转发，只记录错误
+			if ts.rec != nil {
+				if recErr := ts.rec.Output(buf[:n]); recErr != nil {
+					log.Printf("节点终端 %s 录制输出失败: %v", id, recErr)
+				}
+			}
 			payload, marshalErr := json.Marshal(terminalDataPayload{
 				Data: base64.StdEncoding.EncodeToString(buf[:n]),
 			})
@@ -204,6 +228,12 @@ func (a *Agent) writeTerminal(send func(tunnel.Envelope) error, env tunnel.Envel
 	raw, err := base64.StdEncoding.DecodeString(payload.Data)
 	if err != nil || len(raw) == 0 {
 		return
+	}
+	// 输入先录制再写 shell，录制失败不阻断操作
+	if ts.rec != nil {
+		if recErr := ts.rec.Input(raw); recErr != nil {
+			log.Printf("节点终端 %s 录制输入失败: %v", env.SessionID, recErr)
+		}
 	}
 	if _, err := ts.shell.Write(raw); err != nil {
 		a.finishTerminal(send, env.SessionID, ts, true)
@@ -267,6 +297,23 @@ func (ts *terminalSession) closeConns() {
 	}
 }
 
+// closeRecording 结束录制并关闭文件，返回录制路径；未录制时返回空串
+func (ts *terminalSession) closeRecording() string {
+	if ts.rec != nil {
+		if err := ts.rec.Close(); err != nil {
+			log.Printf("终端录制收尾失败: %v", err)
+		}
+	}
+	if ts.recFile == nil {
+		return ""
+	}
+	path := ts.recFile.Name()
+	if err := ts.recFile.Close(); err != nil {
+		log.Printf("关闭录制文件 %s 失败: %v", path, err)
+	}
+	return path
+}
+
 // finishTerminal 收尾会话：移出会话表、关闭 shell 与 SSH 连接，按需发 terminal_exit；
 // sync.Once 保证关闭与退出帧只发生一次
 func (a *Agent) finishTerminal(send func(tunnel.Envelope) error, id string, ts *terminalSession, notify bool) {
@@ -278,6 +325,10 @@ func (a *Agent) finishTerminal(send func(tunnel.Envelope) error, id string, ts *
 		a.termMu.Unlock()
 
 		ts.closeConns()
+		// 上传放到独立协程，避免阻塞隧道读循环
+		if recPath := ts.closeRecording(); recPath != "" && send != nil {
+			go a.uploadRecording(send, id, recPath)
+		}
 		if notify && send != nil {
 			if err := send(tunnel.Envelope{Type: tunnel.TypeTerminalExit, SessionID: id}); err != nil {
 				log.Printf("节点终端 %s 退出帧发送失败: %v", id, err)
@@ -295,7 +346,8 @@ func (a *Agent) closeTerminals() {
 	a.termMu.Unlock()
 
 	for _, ts := range sessions {
-		ts.once.Do(ts.closeConns)
+		// 隧道已断开，无法上传；仍要关闭录制文件避免句柄泄漏
+		ts.once.Do(func() { ts.closeConns(); ts.closeRecording() })
 	}
 }
 
@@ -309,4 +361,141 @@ func (a *Agent) replyTerminalError(send func(tunnel.Envelope) error, id, session
 	if err := send(tunnel.Envelope{Type: tunnel.TypeError, ID: id, Payload: payload}); err != nil {
 		log.Printf("节点终端 %s 错误帧发送失败: %v", sessionID, err)
 	}
+}
+
+// startRecorder 为会话创建 <DataDir>/rec/<session_id>.cast；未配置 DataDir 或 ID 非法时跳过录制
+func (a *Agent) startRecorder(sessionID string, cols, rows uint16) (*recording.Recorder, *os.File) {
+	if a.cfg.DataDir == "" {
+		return nil, nil
+	}
+	// 会话 ID 会拼进文件名，必须是规范 UUID 才能防路径穿越
+	if _, err := uuid.Parse(sessionID); err != nil {
+		log.Printf("节点终端 %q 会话 ID 非法，跳过录制", sessionID)
+		return nil, nil
+	}
+	dir := filepath.Join(a.cfg.DataDir, "rec")
+	if err := os.MkdirAll(dir, 0o750); err != nil {
+		log.Printf("节点终端 %s 创建录制目录失败: %v", sessionID, err)
+		return nil, nil
+	}
+	path := filepath.Join(dir, sessionID+".cast")
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o600)
+	if err != nil {
+		log.Printf("节点终端 %s 创建录制文件失败: %v", sessionID, err)
+		return nil, nil
+	}
+	return recording.New(f, cols, rows, time.Now()), f
+}
+
+// uploadRecording 按 64 KiB 分块上传录制文件，每块等中心 ack，最后一块 ack 后才删除本地文件
+func (a *Agent) uploadRecording(send func(tunnel.Envelope) error, sessionID, path string) {
+	if send == nil {
+		return
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		log.Printf("节点终端 %s 打开录制文件失败: %v", sessionID, err)
+		return
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		log.Printf("节点终端 %s 读取录制文件大小失败: %v", sessionID, err)
+		return
+	}
+	size := info.Size()
+	buf := make([]byte, recording.UploadChunkSize)
+	var (
+		seq    uint64 = 1
+		offset int64
+	)
+	for offset < size {
+		n, readErr := f.ReadAt(buf, offset)
+		if n == 0 {
+			log.Printf("节点终端 %s 读取录制文件异常: %v", sessionID, readErr)
+			return
+		}
+		if !a.sendRecordingChunk(send, sessionID, seq, offset+int64(n) >= size, buf[:n]) {
+			return
+		}
+		offset += int64(n)
+		seq++
+	}
+	// 空文件也发一个空尾块，保证中心能结束组装
+	if size == 0 && !a.sendRecordingChunk(send, sessionID, seq, true, nil) {
+		return
+	}
+	// 仅在中心确认收齐后删除本地临时文件
+	if err := os.Remove(path); err != nil {
+		log.Printf("节点终端 %s 删除录制文件失败: %v", sessionID, err)
+	}
+}
+
+// sendRecordingChunk 上传一块并等待 ack；失败返回 false，调用方保留本地文件
+func (a *Agent) sendRecordingChunk(send func(tunnel.Envelope) error, sessionID string, seq uint64, last bool, data []byte) bool {
+	payload, err := json.Marshal(recordingUploadPayload{
+		SessionID: sessionID,
+		Seq:       seq,
+		Last:      last,
+		DataB64:   base64.StdEncoding.EncodeToString(data),
+	})
+	if err != nil {
+		log.Printf("节点终端 %s 编码录像分块失败: %v", sessionID, err)
+		return false
+	}
+	id := uuid.NewString()
+	ack := a.armRecordingAck(id)
+	if err := send(tunnel.Envelope{Type: tunnel.TypeRecordingUpload, ID: id, Payload: payload}); err != nil {
+		a.dropRecordingAck(id)
+		log.Printf("节点终端 %s 录像分块发送失败: %v", sessionID, err)
+		return false
+	}
+	if !a.waitRecordingAck(id, ack) {
+		log.Printf("节点终端 %s 录像分块 %d 等待 ack 超时", sessionID, seq)
+		return false
+	}
+	return true
+}
+
+// armRecordingAck 登记一次性 ack 等待通道
+func (a *Agent) armRecordingAck(id string) chan struct{} {
+	ch := make(chan struct{})
+	a.recAckMu.Lock()
+	if a.recAcks == nil {
+		a.recAcks = make(map[string]chan struct{})
+	}
+	a.recAcks[id] = ch
+	a.recAckMu.Unlock()
+	return ch
+}
+
+// waitRecordingAck 等待 ack 或超时；超时时移除登记
+func (a *Agent) waitRecordingAck(id string, ack <-chan struct{}) bool {
+	timer := time.NewTimer(recordingAckTimeout)
+	defer timer.Stop()
+	select {
+	case <-ack:
+		return true
+	case <-timer.C:
+		a.dropRecordingAck(id)
+		return false
+	}
+}
+
+// handleRecordingAck 收到中心 ack 后唤醒等待方
+func (a *Agent) handleRecordingAck(id string) {
+	a.recAckMu.Lock()
+	ch := a.recAcks[id]
+	delete(a.recAcks, id)
+	a.recAckMu.Unlock()
+	if ch != nil {
+		close(ch)
+	}
+}
+
+// dropRecordingAck 取消登记，避免失败分支泄漏
+func (a *Agent) dropRecordingAck(id string) {
+	a.recAckMu.Lock()
+	delete(a.recAcks, id)
+	a.recAckMu.Unlock()
 }

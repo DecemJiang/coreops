@@ -21,6 +21,7 @@ import (
 	"github.com/coreops/coreops/internal/httpapi"
 	"github.com/coreops/coreops/internal/inventory"
 	"github.com/coreops/coreops/internal/nodes"
+	"github.com/coreops/coreops/internal/recording"
 	"github.com/coreops/coreops/internal/terminal"
 	"github.com/coreops/coreops/internal/tunnel"
 )
@@ -96,11 +97,16 @@ func New(cfg config.Config, deps Deps) (*http.Server, error) {
 		// 节点隧道：注册/心跳落库由 Registry 完成，连接入口要求 mTLS 客户端证书
 		hub := tunnel.NewHub()
 		hub.Status = registry
+		// 录像分块由中心组装后落到 <DataDir>，key 前缀 recordings/yyyy/mm
+		recStorage := recording.NewLocalStorage(cfg.DataDir)
+		hub.Recordings = recording.NewUploadSink(deps.Pool, recStorage, filepath.Join(cfg.DataDir, "rec-tmp"))
 		httpapi.NewNodeGateway(hub).Register(mux)
 		// 终端网关：升级前完成授权与节点在线检查，通过后经隧道桥接浏览器与节点
 		terminalGW := terminal.NewGateway(invStore, terminal.NewPGSessions(deps.Pool),
 			terminal.HubPeers(hub), auditor, httpapi.UserFrom)
 		mux.Handle("GET /api/hosts/{id}/terminal", httpapi.RequireUser(sessions)(terminalGW))
+		// 会话列表与录像回放：属主或 audit:view 可见
+		httpapi.NewRecordings(deps.Pool, invStore, recStorage).Register(mux, sessions)
 	}
 
 	return srv, nil
