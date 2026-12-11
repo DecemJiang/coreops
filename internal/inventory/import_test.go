@@ -70,3 +70,15 @@ func TestParseHostCSVRejectsBadHeader(t *testing.T) {
 		t.Fatalf("err = %v, 期望 ErrInvalid", err)
 	}
 }
+
+// TestParseHostCSVTrimsTagWhitespace 校验标签键值两端的空白被去除，避免存成无法匹配的键
+func TestParseHostCSVTrimsTagWhitespace(t *testing.T) {
+	in := "name,address,port,os,node,domain,tags\nweb-1,10.0.0.5,22,linux,node-a,order,env = prod\n"
+	rows, err := ParseHostCSV(strings.NewReader(in))
+	if err != nil {
+		t.Fatalf("解析失败: %v", err)
+	}
+	if len(rows) != 1 || rows[0].Tags["env"] != "prod" || len(rows[0].Tags) != 1 {
+		t.Fatalf("标签未去除空白: %+v", rows)
+	}
+}

@@ -53,6 +53,16 @@ func (s *stubStore) GetHost(_ context.Context, id uuid.UUID) (Host, error) {
 	return Host{}, ErrNotFound
 }
 
+// GetHostByEndpoint 按节点与地址端口返回预置主机
+func (s *stubStore) GetHostByEndpoint(_ context.Context, nodeID uuid.UUID, address string, port int) (Host, error) {
+	for _, h := range s.hosts {
+		if h.NodeID == nodeID && h.Address == address && h.Port == port {
+			return h, nil
+		}
+	}
+	return Host{}, ErrNotFound
+}
+
 // CreateHost 记录新建主机
 func (s *stubStore) CreateHost(_ context.Context, h Host) (Host, error) {
 	s.hosts = append(s.hosts, h)

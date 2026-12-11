@@ -57,6 +57,11 @@ func (stubInventoryStore) GetHost(context.Context, uuid.UUID) (inventory.Host, e
 	return inventory.Host{}, inventory.ErrNotFound
 }
 
+// GetHostByEndpoint 返回未找到
+func (stubInventoryStore) GetHostByEndpoint(context.Context, uuid.UUID, string, int) (inventory.Host, error) {
+	return inventory.Host{}, inventory.ErrNotFound
+}
+
 // CreateHost 返回主机
 func (stubInventoryStore) CreateHost(_ context.Context, h inventory.Host) (inventory.Host, error) {
 	return h, nil
@@ -326,6 +331,123 @@ func TestImportHostsCSV(t *testing.T) {
 	}
 	if len(hosts) != 1 || hosts[0].Address != "10.9.0.1" || hosts[0].Tags["env"] != "prod" {
 		t.Fatalf("导入结果不符: %+v", hosts)
+	}
+}
+
+// TestImportHostsCSVRejectsTakeover 集成：不能通过导入把已有主机从无权管理的业务域改到自己的域
+func TestImportHostsCSVRejectsTakeover(t *testing.T) {
+	ctx, pool := integrationPool(t)
+	store := inventory.NewPGStore(pool)
+	suffix := fmt.Sprintf("%d", time.Now().UnixNano())
+
+	site, err := store.CreateSite(ctx, "接管测试站点-"+suffix, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	node, err := store.CreateNode(ctx, site.ID, "接管测试节点-"+suffix)
+	if err != nil {
+		t.Fatal(err)
+	}
+	domainA, err := store.CreateDomain(ctx, "接管域A-"+suffix, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	domainB, err := store.CreateDomain(ctx, "接管域B-"+suffix, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	existing, err := store.CreateHost(ctx, inventory.Host{
+		NodeID: node.ID, Name: "keep-" + suffix, Address: "10.9.1.1", Port: 22,
+		OS: "freebsd", DomainID: &domainB.ID, Tags: map[string]string{"tier": "b"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		ctx := context.Background()
+		pool.Exec(ctx, `delete from hosts where node_id = $1`, node.ID)
+		pool.Exec(ctx, `delete from nodes where id = $1`, node.ID)
+		pool.Exec(ctx, `delete from sites where id = $1`, site.ID)
+		pool.Exec(ctx, `delete from business_domains where id = any($1)`, []uuid.UUID{domainA.ID, domainB.ID})
+	})
+
+	managerID := insertTestUser(t, pool, false)
+	insertTestGrant(t, pool, managerID, []rbac.Action{rbac.ActionInventoryManage}, "domain", []uuid.UUID{domainA.ID})
+
+	sessions := auth.NewSessions(pool, time.Hour)
+	mux := http.NewServeMux()
+	NewInventory(store).Register(mux, sessions)
+
+	csv := "name,address,port,os,node,domain,tags\n" +
+		fmt.Sprintf("takeover-%s,10.9.1.1,22,windows,接管测试节点-%s,接管域A-%s,tier=a\n", suffix, suffix, suffix)
+	rec := doMultipart(mux, "/api/hosts/import", newTestSession(t, sessions, managerID), "file", "hosts.csv", csv)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("状态码 = %d, 期望 200，响应 %s", rec.Code, rec.Body.String())
+	}
+	var result struct {
+		Created int                     `json:"created"`
+		Errors  []inventory.ImportError `json:"errors"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &result); err != nil {
+		t.Fatalf("解析响应失败: %v", err)
+	}
+	if result.Created != 0 || len(result.Errors) != 1 || result.Errors[0].Line != 2 {
+		t.Fatalf("接管应被拒绝: %s", rec.Body.String())
+	}
+
+	got, err := store.GetHost(ctx, existing.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.DomainID == nil || *got.DomainID != domainB.ID || got.Tags["tier"] != "b" ||
+		got.Name != existing.Name || got.OS != "freebsd" {
+		t.Fatalf("域 B 主机被改动: %+v", got)
+	}
+}
+
+// TestImportHostsCSVRequiresInventoryManage 集成：无 inventory:manage 授权时仅表头也返回 403
+func TestImportHostsCSVRequiresInventoryManage(t *testing.T) {
+	_, pool := integrationPool(t)
+	userID := insertTestUser(t, pool, false)
+	sessions := auth.NewSessions(pool, time.Hour)
+
+	mux := http.NewServeMux()
+	NewInventory(inventory.NewPGStore(pool)).Register(mux, sessions)
+
+	rec := doMultipart(mux, "/api/hosts/import", newTestSession(t, sessions, userID),
+		"file", "hosts.csv", "name,address,port,os,node,domain,tags\n")
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("状态码 = %d, 期望 403，响应 %s", rec.Code, rec.Body.String())
+	}
+}
+
+// TestImportHostsCSVHeaderOnlyForManager 集成：域级管理员上传仅表头返回 200 与空错误数组
+func TestImportHostsCSVHeaderOnlyForManager(t *testing.T) {
+	ctx, pool := integrationPool(t)
+	store := inventory.NewPGStore(pool)
+	suffix := fmt.Sprintf("%d", time.Now().UnixNano())
+
+	domain, err := store.CreateDomain(ctx, "仅表头域-"+suffix, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		pool.Exec(context.Background(), `delete from business_domains where id = $1`, domain.ID)
+	})
+	managerID := insertTestUser(t, pool, false)
+	insertTestGrant(t, pool, managerID, []rbac.Action{rbac.ActionInventoryManage}, "domain", []uuid.UUID{domain.ID})
+
+	sessions := auth.NewSessions(pool, time.Hour)
+	mux := http.NewServeMux()
+	NewInventory(store).Register(mux, sessions)
+
+	rec := doMultipart(mux, "/api/hosts/import", newTestSession(t, sessions, managerID),
+		"file", "hosts.csv", "name,address,port,os,node,domain,tags\n")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("状态码 = %d, 期望 200，响应 %s", rec.Code, rec.Body.String())
+	}
+	if body := strings.TrimSpace(rec.Body.String()); body != `{"created":0,"errors":[]}` {
+		t.Fatalf("响应 = %s, 期望空错误数组", body)
 	}
 }
 

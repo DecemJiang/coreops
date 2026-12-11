@@ -94,6 +94,8 @@ type Store interface {
 	ListHosts(ctx context.Context, f HostFilter) ([]Host, error)
 	// GetHost 按 ID 查询主机
 	GetHost(ctx context.Context, id uuid.UUID) (Host, error)
+	// GetHostByEndpoint 按 (node_id, address, port) 查询主机，不存在返回 ErrNotFound
+	GetHostByEndpoint(ctx context.Context, nodeID uuid.UUID, address string, port int) (Host, error)
 	// CreateHost 创建主机
 	CreateHost(ctx context.Context, h Host) (Host, error)
 	// UpdateHost 更新主机

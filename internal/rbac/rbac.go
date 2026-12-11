@@ -74,6 +74,17 @@ type Decision struct {
 	MatchedGrantID *uuid.UUID
 }
 
+// HasGrantAction 判断授权集合中是否存在带目标动作的 allow 授权
+// 用于入口级粗粒度门禁（无任何相关授权直接拒绝），资源范围仍由 Decide 判定
+func HasGrantAction(grants []Grant, action Action) bool {
+	for _, g := range grants {
+		if g.Effect == "allow" && hasAction(g.Actions, action) {
+			return true
+		}
+	}
+	return false
+}
+
 // Decide 按默认拒绝、allow 并集、deny 优先的顺序给出判定结论
 func Decide(grants []Grant, req Request) Decision {
 	var allowGrant *Grant

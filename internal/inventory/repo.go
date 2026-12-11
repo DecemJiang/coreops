@@ -157,6 +157,19 @@ func (s *PGStore) GetHost(ctx context.Context, id uuid.UUID) (Host, error) {
 	return host, err
 }
 
+// GetHostByEndpoint 按 (node_id, address, port) 查询主机
+func (s *PGStore) GetHostByEndpoint(ctx context.Context, nodeID uuid.UUID, address string, port int) (Host, error) {
+	row := s.pool.QueryRow(ctx,
+		`select `+hostColumns+` from hosts where node_id = $1 and address = $2 and port = $3`,
+		nodeID, address, port,
+	)
+	host, err := scanHost(row)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return Host{}, ErrNotFound
+	}
+	return host, err
+}
+
 // CreateHost 创建主机，标签以 jsonb 落库
 func (s *PGStore) CreateHost(ctx context.Context, h Host) (Host, error) {
 	tags, err := encodeTags(h.Tags)

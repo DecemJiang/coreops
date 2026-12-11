@@ -215,6 +215,23 @@ func (h *Inventory) importHosts(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "unauthorized", http.StatusUnauthorized)
 		return
 	}
+	// 入口门禁：非平台管理员必须至少持有一条 inventory:manage 授权，空文件也不能绕过
+	var (
+		grants []rbac.Grant
+		err    error
+	)
+	if !user.IsPlatformAdmin {
+		grants, err = h.store.ListGrantsForUser(r.Context(), user.ID)
+		if err != nil {
+			writeInventoryErr(w, err)
+			return
+		}
+		if !rbac.HasGrantAction(grants, rbac.ActionInventoryManage) {
+			http.Error(w, "forbidden", http.StatusForbidden)
+			return
+		}
+	}
+
 	r.Body = http.MaxBytesReader(w, r.Body, 8<<20)
 	if err := r.ParseMultipartForm(8 << 20); err != nil {
 		http.Error(w, "invalid multipart form", http.StatusBadRequest)
@@ -227,14 +244,6 @@ func (h *Inventory) importHosts(w http.ResponseWriter, r *http.Request) {
 	}
 	defer file.Close()
 
-	var grants []rbac.Grant
-	if !user.IsPlatformAdmin {
-		grants, err = h.store.ListGrantsForUser(r.Context(), user.ID)
-		if err != nil {
-			writeInventoryErr(w, err)
-			return
-		}
-	}
 	nodes, err := h.store.ListNodes(r.Context(), uuid.Nil)
 	if err != nil {
 		writeInventoryErr(w, err)
@@ -285,15 +294,22 @@ func (h *Inventory) importHosts(w http.ResponseWriter, r *http.Request) {
 			}
 			domainID = &id
 		}
-		// 与单台主机写入一致：按目标业务域与标签判定，越权行只报错不落库
+		existing, err := h.store.GetHostByEndpoint(r.Context(), nodeID, row.Address, row.Port)
+		if err != nil && !errors.Is(err, inventory.ErrNotFound) {
+			writeInventoryErr(w, err)
+			return
+		}
+		// 与单台主机写入一致：改已有主机时，原主机与目标范围都必须可管理，防止跨域接管
 		if !user.IsPlatformAdmin {
-			req := rbac.Request{UserID: user.ID, Action: rbac.ActionInventoryManage, Tags: row.Tags}
-			if domainID != nil {
-				req.DomainID = *domainID
-			}
-			if !rbac.Decide(grants, req).Allowed {
+			if !hostAllowed(grants, user.ID, domainID, row.Tags) {
 				result.Errors = append(result.Errors, inventory.ImportError{
 					Line: row.Line, Message: "无权限导入该主机",
+				})
+				continue
+			}
+			if existing.ID != uuid.Nil && !hostAllowed(grants, user.ID, existing.DomainID, existing.Tags) {
+				result.Errors = append(result.Errors, inventory.ImportError{
+					Line: row.Line, Message: "无权限修改该主机",
 				})
 				continue
 			}
@@ -567,6 +583,15 @@ func (h *Inventory) requireHostManager(w http.ResponseWriter, r *http.Request, a
 		return false
 	}
 	return true
+}
+
+// hostAllowed 以业务域与标签判定用户能否管理该主机，供导入逐行复用
+func hostAllowed(grants []rbac.Grant, userID uuid.UUID, domainID *uuid.UUID, tags map[string]string) bool {
+	req := rbac.Request{UserID: userID, Action: rbac.ActionInventoryManage, Tags: tags}
+	if domainID != nil {
+		req.DomainID = *domainID
+	}
+	return rbac.Decide(grants, req).Allowed
 }
 
 // grantOf 把请求体转换为授权模型

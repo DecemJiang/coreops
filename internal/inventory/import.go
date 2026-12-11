@@ -137,7 +137,7 @@ func parseHostRow(line int, record []string) (HostRow, string) {
 	return row, ""
 }
 
-// parseTags 解析 k=v;k2=v2 形式的标签，空串表示无标签
+// parseTags 解析 k=v;k2=v2 形式的标签，键值两端的空白会被去除
 func parseTags(raw string) (map[string]string, string) {
 	tags := map[string]string{}
 	for _, item := range strings.Split(raw, ";") {
@@ -145,8 +145,10 @@ func parseTags(raw string) (map[string]string, string) {
 		if item == "" {
 			continue
 		}
-		k, v, ok := splitTag(item)
-		if !ok {
+		k, v, ok := strings.Cut(item, "=")
+		k = strings.TrimSpace(k)
+		v = strings.TrimSpace(v)
+		if !ok || k == "" || v == "" {
 			return nil, "标签格式不合法: " + item
 		}
 		tags[k] = v
