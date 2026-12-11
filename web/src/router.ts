@@ -5,6 +5,7 @@
 import { createRouter, createWebHistory } from "vue-router"
 
 import AppLayout from "./layouts/AppLayout.vue"
+import FilesPage from "./pages/FilesPage.vue"
 import HostDetailPage from "./pages/HostDetailPage.vue"
 import HostsPage from "./pages/HostsPage.vue"
 import LoginPage from "./pages/LoginPage.vue"
@@ -22,6 +23,7 @@ const router = createRouter({
         { path: "hosts", component: HostsPage },
         { path: "hosts/:id", component: HostDetailPage },
         { path: "hosts/:id/terminal", component: TerminalPage },
+        { path: "hosts/:id/files", component: FilesPage },
       ],
     },
   ],

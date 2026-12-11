@@ -21,8 +21,13 @@ export class ApiError extends Error {
 async function request<T>(method: string, path: string, body?: unknown): Promise<T> {
   const init: RequestInit = { method, credentials: "include" }
   if (body !== undefined) {
-    init.headers = { "Content-Type": "application/json" }
-    init.body = JSON.stringify(body)
+    // FormData 不设 Content-Type，由浏览器补 multipart/form-data 与 boundary
+    if (body instanceof FormData) {
+      init.body = body
+    } else {
+      init.headers = { "Content-Type": "application/json" }
+      init.body = JSON.stringify(body)
+    }
   }
 
   const res = await fetch(path, init)
@@ -49,6 +54,9 @@ export const api = {
   },
   post<T>(path: string, body?: unknown): Promise<T> {
     return request<T>("POST", path, body)
+  },
+  postForm<T>(path: string, form: FormData): Promise<T> {
+    return request<T>("POST", path, form)
   },
   put<T>(path: string, body?: unknown): Promise<T> {
     return request<T>("PUT", path, body)

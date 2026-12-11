@@ -33,9 +33,10 @@ const loading = ref(false)
 const canWrite = ref(false)
 const dialogVisible = ref(false)
 const saving = ref(false)
-// terminalVisible/terminalAccount 多账户时先选别名再进终端
-const terminalVisible = ref(false)
-const terminalAccount = ref("")
+// targetVisible/targetAccount/pendingAction 多账户时先选别名再进入终端或文件浏览
+const targetVisible = ref(false)
+const targetAccount = ref("")
+const pendingAction = ref<"terminal" | "files">("terminal")
 const form = reactive({ alias: "", username: "", auth_type: "password", password: "" })
 
 // formatTime 把 RFC3339 时间渲染为本地时间
@@ -122,33 +123,34 @@ async function submit() {
   }
 }
 
-// openTerminal 账户唯一时直接进入终端，多账户先弹出选择
-function openTerminal() {
+// openTarget 账户唯一时直接进入目标页，多账户先弹出选择
+function openTarget(action: "terminal" | "files") {
   if (accounts.value.length === 0) {
     ElMessage.error("暂无可用账户")
     return
   }
   if (accounts.value.length === 1) {
-    enterTerminal(accounts.value[0].alias)
+    enterTarget(action, accounts.value[0].alias)
     return
   }
-  terminalAccount.value = ""
-  terminalVisible.value = true
+  pendingAction.value = action
+  targetAccount.value = ""
+  targetVisible.value = true
 }
 
-// enterTerminal 跳转到终端页，账户别名作为查询参数
-function enterTerminal(alias: string) {
-  terminalVisible.value = false
-  void router.push({ path: `/hosts/${hostId}/terminal`, query: { account: alias } })
+// enterTarget 跳转到终端或文件浏览页，账户别名作为查询参数
+function enterTarget(action: "terminal" | "files", alias: string) {
+  targetVisible.value = false
+  void router.push({ path: `/hosts/${hostId}/${action}`, query: { account: alias } })
 }
 
-// confirmTerminal 校验选择后进入终端
-function confirmTerminal() {
-  if (!terminalAccount.value) {
+// confirmTarget 校验选择后进入对应页面
+function confirmTarget() {
+  if (!targetAccount.value) {
     ElMessage.error("请选择账户")
     return
   }
-  enterTerminal(terminalAccount.value)
+  enterTarget(pendingAction.value, targetAccount.value)
 }
 
 onMounted(async () => {
@@ -183,7 +185,8 @@ onMounted(async () => {
       <div class="card-header">
         <span>账户</span>
         <div class="header-actions">
-          <el-button :disabled="accounts.length === 0" @click="openTerminal">打开终端</el-button>
+          <el-button :disabled="accounts.length === 0" @click="openTarget('terminal')">打开终端</el-button>
+          <el-button :disabled="accounts.length === 0" @click="openTarget('files')">浏览文件</el-button>
           <el-button v-if="canWrite" type="primary" @click="openDialog">添加账户</el-button>
         </div>
       </div>
@@ -221,8 +224,8 @@ onMounted(async () => {
       </template>
     </el-dialog>
 
-    <el-dialog v-model="terminalVisible" title="选择账户" width="360px">
-      <el-select v-model="terminalAccount" placeholder="选择登录账户" style="width: 100%">
+    <el-dialog v-model="targetVisible" title="选择账户" width="360px">
+      <el-select v-model="targetAccount" placeholder="选择登录账户" style="width: 100%">
         <el-option
           v-for="item in accounts"
           :key="item.alias"
@@ -231,8 +234,8 @@ onMounted(async () => {
         />
       </el-select>
       <template #footer>
-        <el-button @click="terminalVisible = false">取消</el-button>
-        <el-button type="primary" @click="confirmTerminal">打开</el-button>
+        <el-button @click="targetVisible = false">取消</el-button>
+        <el-button type="primary" @click="confirmTarget">打开</el-button>
       </template>
     </el-dialog>
   </div>
