@@ -214,6 +214,11 @@ func (h *Inventory) createHost(w http.ResponseWriter, r *http.Request) {
 	if !h.requireHostManager(w, r, rbac.ActionInventoryManage, host) {
 		return
 	}
+	// 纯校验先于审计：非法请求不留下 host.create 记录
+	if err := inventory.ValidateHost(host); err != nil {
+		writeInventoryErr(w, err)
+		return
+	}
 	if !writeAudit(w, r, h.auditor, audit.Entry{
 		ActorID:    auditActor(r),
 		Action:     "host.create",
@@ -274,17 +279,6 @@ func (h *Inventory) importHosts(w http.ResponseWriter, r *http.Request) {
 	}
 	defer file.Close()
 
-	// 导入是批量变更，先写入一条汇总审计；失败则整批不执行
-	if !writeAudit(w, r, h.auditor, audit.Entry{
-		ActorID:    auditActor(r),
-		Action:     "host.import",
-		TargetType: "host",
-		TargetID:   filename.Filename,
-		Detail:     map[string]any{"filename": filename.Filename},
-	}) {
-		return
-	}
-
 	nodes, err := h.store.ListNodes(r.Context(), uuid.Nil)
 	if err != nil {
 		writeInventoryErr(w, err)
@@ -305,6 +299,17 @@ func (h *Inventory) importHosts(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		result.Errors = append(result.Errors, perrs...)
+	}
+
+	// CSV 解析通过后才写汇总审计，解析失败不留下 host.import 记录
+	if !writeAudit(w, r, h.auditor, audit.Entry{
+		ActorID:    auditActor(r),
+		Action:     "host.import",
+		TargetType: "host",
+		TargetID:   filename.Filename,
+		Detail:     map[string]any{"filename": filename.Filename},
+	}) {
+		return
 	}
 
 	nodeByName := make(map[string]uuid.UUID, len(nodes))
@@ -499,6 +504,10 @@ func (h *Inventory) upsertHostAccount(w http.ResponseWriter, r *http.Request) {
 		CredentialCiphertext: ciphertext,
 	}
 	// 只记录账户元信息，绝不写入凭据密文
+	if err := inventory.ValidateHostAccount(account); err != nil {
+		writeInventoryErr(w, err)
+		return
+	}
 	if !writeAudit(w, r, h.auditor, audit.Entry{
 		ActorID:    auditActor(r),
 		Action:     "host_account.create",

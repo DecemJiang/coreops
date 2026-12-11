@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/coreops/coreops/internal/db"
@@ -121,6 +122,28 @@ func TestChainDetectsTamper(t *testing.T) {
 	}
 	if err := svc.Verify(ctx); err != nil {
 		t.Fatalf("还原后审计链仍校验失败: %v", err)
+	}
+}
+
+// TestChainWithActorVerifies 校验非空 ActorID 经 bytea/NULL 往返后整链仍通过
+func TestChainWithActorVerifies(t *testing.T) {
+	pool := testPool(t)
+	svc := New(pool)
+	ctx := context.Background()
+
+	actor := uuid.New()
+	if err := svc.Log(ctx, Entry{
+		ActorID:    &actor,
+		Action:     "test.actor",
+		TargetType: "user",
+		TargetID:   actor.String(),
+		Detail:     map[string]any{"ok": true},
+	}); err != nil {
+		t.Fatalf("写入带 ActorID 的审计失败: %v", err)
+	}
+
+	if err := svc.Verify(ctx); err != nil {
+		t.Fatalf("带 ActorID 的审计链校验失败: %v", err)
 	}
 }
 

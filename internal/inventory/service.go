@@ -79,8 +79,8 @@ func (s *Service) ListHosts(ctx context.Context, f HostFilter) ([]Host, error) {
 
 // UpsertHostAccount 校验账户别名后写入或覆盖
 func (s *Service) UpsertHostAccount(ctx context.Context, a HostAccount) error {
-	if strings.TrimSpace(a.Alias) == "" {
-		return fmt.Errorf("%w: 账户别名不能为空", ErrInvalid)
+	if err := ValidateHostAccount(a); err != nil {
+		return err
 	}
 	if err := s.store.UpsertHostAccount(ctx, a); err != nil {
 		return fmt.Errorf("写入主机账户: %w", err)
@@ -129,6 +129,19 @@ func (s *Service) ValidateGrant(g rbac.Grant) error {
 	// 空 effect 表示默认 allow，显式值只允许 allow / deny
 	if g.Effect != "" && g.Effect != "allow" && g.Effect != "deny" {
 		return fmt.Errorf("%w: 未知的 effect %q", ErrInvalid, g.Effect)
+	}
+	return nil
+}
+
+// ValidateHost 校验主机入参，供 HTTP 入口在写审计前复用，避免为非法请求留下审计记录
+func ValidateHost(h Host) error {
+	return validateHost(h)
+}
+
+// ValidateHostAccount 校验主机账户入参，供 HTTP 入口在写审计前复用
+func ValidateHostAccount(a HostAccount) error {
+	if strings.TrimSpace(a.Alias) == "" {
+		return fmt.Errorf("%w: 账户别名不能为空", ErrInvalid)
 	}
 	return nil
 }
