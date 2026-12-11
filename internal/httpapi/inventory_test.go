@@ -160,6 +160,92 @@ func TestCreateGrantCannotExceedOwnPermissions(t *testing.T) {
 	}
 }
 
+// TestCreateGrantValidatesBeforeAuthorization 集成：非管理员提交空 scope_tags 的 tag 授权返回 400
+// 校验先于委派判定，避免格式错误被掩盖成 403
+func TestCreateGrantValidatesBeforeAuthorization(t *testing.T) {
+	_, pool := integrationPool(t)
+	actorID := insertTestUser(t, pool, false)
+	targetID := insertTestUser(t, pool, false)
+	insertTestGrant(t, pool, actorID, []rbac.Action{rbac.ActionGrantManage}, "global", nil)
+
+	sessions := auth.NewSessions(pool, time.Hour)
+	mux := http.NewServeMux()
+	NewInventory(inventory.NewPGStore(pool)).Register(mux, sessions)
+
+	body := fmt.Sprintf(`{"subject_id":%q,"actions":["cmdb:read"],"scope_type":"tag"}`, targetID.String())
+	rec := doJSON(mux, http.MethodPost, "/api/grants", newTestSession(t, sessions, actorID), body)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("状态码 = %d, 期望 400，响应 %s", rec.Code, rec.Body.String())
+	}
+}
+
+// TestHostWritesRespectDomainScope 集成：域级 inventory:manage 只能维护本域主机
+func TestHostWritesRespectDomainScope(t *testing.T) {
+	_, pool := integrationPool(t)
+	ctx := context.Background()
+	store := inventory.NewPGStore(pool)
+	suffix := fmt.Sprintf("%d", time.Now().UnixNano())
+
+	site, err := store.CreateSite(ctx, "域测试站点-"+suffix, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	node, err := store.CreateNode(ctx, site.ID, "域测试节点-"+suffix)
+	if err != nil {
+		t.Fatal(err)
+	}
+	domainA, err := store.CreateDomain(ctx, "域A-"+suffix, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	domainB, err := store.CreateDomain(ctx, "域B-"+suffix, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		ctx := context.Background()
+		pool.Exec(ctx, `delete from hosts where node_id = $1`, node.ID)
+		pool.Exec(ctx, `delete from nodes where id = $1`, node.ID)
+		pool.Exec(ctx, `delete from sites where id = $1`, site.ID)
+		pool.Exec(ctx, `delete from business_domains where id = any($1)`, []uuid.UUID{domainA.ID, domainB.ID})
+	})
+
+	managerID := insertTestUser(t, pool, false)
+	insertTestGrant(t, pool, managerID, []rbac.Action{rbac.ActionInventoryManage}, "domain", []uuid.UUID{domainA.ID})
+
+	sessions := auth.NewSessions(pool, time.Hour)
+	cookie := newTestSession(t, sessions, managerID)
+	mux := http.NewServeMux()
+	NewInventory(store).Register(mux, sessions)
+
+	inScope := fmt.Sprintf(`{"node_id":%q,"name":"in-a-%s","address":"10.8.0.1","port":22,"domain_id":%q,"tags":{"env":"prod"}}`,
+		node.ID.String(), suffix, domainA.ID.String())
+	rec := doJSON(mux, http.MethodPost, "/api/hosts", cookie, inScope)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("域内建主机状态码 = %d, 期望 201，响应 %s", rec.Code, rec.Body.String())
+	}
+
+	outOfScope := fmt.Sprintf(`{"node_id":%q,"name":"in-b-%s","address":"10.8.0.2","port":22,"domain_id":%q}`,
+		node.ID.String(), suffix, domainB.ID.String())
+	rec = doJSON(mux, http.MethodPost, "/api/hosts", cookie, outOfScope)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("域外建主机状态码 = %d, 期望 403，响应 %s", rec.Code, rec.Body.String())
+	}
+
+	// 直接落库一台域外主机，更新与删除都应被拒绝
+	outsideID := insertTestHost(t, pool, node.ID, &domainB.ID, suffix)
+	updateBody := fmt.Sprintf(`{"node_id":%q,"name":"outside","address":"10.8.0.3","port":22,"domain_id":%q}`,
+		node.ID.String(), domainB.ID.String())
+	rec = doJSON(mux, http.MethodPut, "/api/hosts/"+outsideID.String(), cookie, updateBody)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("域外更新状态码 = %d, 期望 403，响应 %s", rec.Code, rec.Body.String())
+	}
+	rec = doJSON(mux, http.MethodDelete, "/api/hosts/"+outsideID.String(), cookie, "")
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("域外删除状态码 = %d, 期望 403，响应 %s", rec.Code, rec.Body.String())
+	}
+}
+
 // integrationPool 连接测试库，未配置时跳过
 func integrationPool(t *testing.T) (context.Context, *pgxpool.Pool) {
 	t.Helper()
@@ -173,6 +259,10 @@ func integrationPool(t *testing.T) (context.Context, *pgxpool.Pool) {
 		t.Fatal(err)
 	}
 	t.Cleanup(pool.Close)
+	// 不假设共享库已迁移，测试自己保证表结构就绪
+	if err := db.Migrate(ctx, pool); err != nil {
+		t.Fatal(err)
+	}
 	return ctx, pool
 }
 
@@ -211,6 +301,20 @@ func insertTestGrant(t *testing.T, pool *pgxpool.Pool, userID uuid.UUID, actions
 	); err != nil {
 		t.Fatal(err)
 	}
+}
+
+// insertTestHost 直接插入一台主机，返回主键
+func insertTestHost(t *testing.T, pool *pgxpool.Pool, nodeID uuid.UUID, domainID *uuid.UUID, suffix string) uuid.UUID {
+	t.Helper()
+	var id uuid.UUID
+	if err := pool.QueryRow(context.Background(),
+		`insert into hosts (node_id, name, address, port, domain_id)
+		 values ($1, $2, $3, 22, $4) returning id`,
+		nodeID, "outside-"+suffix, "10.8.9.9", domainID,
+	).Scan(&id); err != nil {
+		t.Fatal(err)
+	}
+	return id
 }
 
 // newTestSession 为用户创建会话并返回 Cookie

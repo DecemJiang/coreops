@@ -183,14 +183,15 @@ func (h *Inventory) listHosts(w http.ResponseWriter, r *http.Request) {
 
 // createHost 处理 POST /api/hosts
 func (h *Inventory) createHost(w http.ResponseWriter, r *http.Request) {
-	if _, ok := requireManager(w, r, h, rbac.ActionInventoryManage); !ok {
-		return
-	}
 	var host inventory.Host
 	if !decodeJSON(w, r, &host) {
 		return
 	}
 	host.ID = uuid.Nil
+	// 按目标主机的业务域与标签判定，域/标签级管理员可在自身范围内建主机
+	if !h.requireHostManager(w, r, rbac.ActionInventoryManage, host) {
+		return
+	}
 	created, err := h.svc.CreateHost(r.Context(), host)
 	if err != nil {
 		writeInventoryErr(w, err)
@@ -214,10 +215,8 @@ func (h *Inventory) getHost(w http.ResponseWriter, r *http.Request) {
 }
 
 // updateHost 处理 PUT /api/hosts/{id}
+// 要求原主机与更新后的目标都在当前管理员的范围内，防止把范围外主机改入自己的域
 func (h *Inventory) updateHost(w http.ResponseWriter, r *http.Request) {
-	if _, ok := requireManager(w, r, h, rbac.ActionInventoryManage); !ok {
-		return
-	}
 	id, ok := pathUUID(w, r)
 	if !ok {
 		return
@@ -227,6 +226,15 @@ func (h *Inventory) updateHost(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	host.ID = id
+	existing, err := h.store.GetHost(r.Context(), id)
+	if err != nil {
+		writeInventoryErr(w, err)
+		return
+	}
+	if !h.requireHostManager(w, r, rbac.ActionInventoryManage, existing) ||
+		!h.requireHostManager(w, r, rbac.ActionInventoryManage, host) {
+		return
+	}
 	updated, err := h.svc.UpdateHost(r.Context(), host)
 	if err != nil {
 		writeInventoryErr(w, err)
@@ -237,11 +245,16 @@ func (h *Inventory) updateHost(w http.ResponseWriter, r *http.Request) {
 
 // deleteHost 处理 DELETE /api/hosts/{id}
 func (h *Inventory) deleteHost(w http.ResponseWriter, r *http.Request) {
-	if _, ok := requireManager(w, r, h, rbac.ActionInventoryManage); !ok {
-		return
-	}
 	id, ok := pathUUID(w, r)
 	if !ok {
+		return
+	}
+	existing, err := h.store.GetHost(r.Context(), id)
+	if err != nil {
+		writeInventoryErr(w, err)
+		return
+	}
+	if !h.requireHostManager(w, r, rbac.ActionInventoryManage, existing) {
 		return
 	}
 	if err := h.store.DeleteHost(r.Context(), id); err != nil {
@@ -356,6 +369,11 @@ func (h *Inventory) createGrant(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	target := grantOf(req)
+	// 先校验入参，保证任何调用者拿到的格式错误都是 400，而不是被授权判定掩盖成 403
+	if err := h.svc.ValidateGrant(target); err != nil {
+		writeInventoryErr(w, err)
+		return
+	}
 
 	if !user.IsPlatformAdmin {
 		grants, err := h.store.ListGrantsForUser(r.Context(), user.ID)
@@ -402,6 +420,33 @@ func requireManager(w http.ResponseWriter, r *http.Request, h *Inventory, action
 		return auth.User{}, false
 	}
 	return user, true
+}
+
+// requireHostManager 以目标主机的业务域与标签判定动作，平台管理员短路放行
+// 域级与标签级 inventory:manage 只有在主机的 DomainID/Tags 命中时才放行
+func (h *Inventory) requireHostManager(w http.ResponseWriter, r *http.Request, action rbac.Action, host inventory.Host) bool {
+	user, ok := UserFrom(r.Context())
+	if !ok {
+		http.Error(w, "unauthorized", http.StatusUnauthorized)
+		return false
+	}
+	if user.IsPlatformAdmin {
+		return true
+	}
+	grants, err := h.store.ListGrantsForUser(r.Context(), user.ID)
+	if err != nil {
+		writeInventoryErr(w, err)
+		return false
+	}
+	req := rbac.Request{UserID: user.ID, Action: action, Tags: host.Tags}
+	if host.DomainID != nil {
+		req.DomainID = *host.DomainID
+	}
+	if !rbac.Decide(grants, req).Allowed {
+		http.Error(w, "forbidden", http.StatusForbidden)
+		return false
+	}
+	return true
 }
 
 // grantOf 把请求体转换为授权模型

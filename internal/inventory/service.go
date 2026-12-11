@@ -76,32 +76,12 @@ func (s *Service) UpsertHostAccount(ctx context.Context, a HostAccount) error {
 }
 
 // CreateGrant 校验授权边界后写入
-// tag 范围必须带非空 scope_tags，避免存入任何资源都匹配不到的无效授权
 func (s *Service) CreateGrant(ctx context.Context, g rbac.Grant) (rbac.Grant, error) {
-	if g.SubjectID == uuid.Nil {
-		return rbac.Grant{}, fmt.Errorf("%w: subject_id 不能为空", ErrInvalid)
-	}
-	if len(g.Actions) == 0 {
-		return rbac.Grant{}, fmt.Errorf("%w: actions 不能为空", ErrInvalid)
-	}
-	switch g.ScopeType {
-	case "global":
-	case "domain", "host":
-		if len(g.ScopeIDs) == 0 {
-			return rbac.Grant{}, fmt.Errorf("%w: %s 范围需要 scope_ids", ErrInvalid, g.ScopeType)
-		}
-	case "tag":
-		if len(g.ScopeTags) == 0 {
-			return rbac.Grant{}, fmt.Errorf("%w: tag 范围需要 scope_tags", ErrInvalid)
-		}
-	default:
-		return rbac.Grant{}, fmt.Errorf("%w: 未知的 scope_type %q", ErrInvalid, g.ScopeType)
+	if err := s.ValidateGrant(g); err != nil {
+		return rbac.Grant{}, err
 	}
 	if g.Effect == "" {
 		g.Effect = "allow"
-	}
-	if g.Effect != "allow" && g.Effect != "deny" {
-		return rbac.Grant{}, fmt.Errorf("%w: 未知的 effect %q", ErrInvalid, g.Effect)
 	}
 
 	grant, err := s.store.CreateGrant(ctx, g)
@@ -109,6 +89,35 @@ func (s *Service) CreateGrant(ctx context.Context, g rbac.Grant) (rbac.Grant, er
 		return rbac.Grant{}, fmt.Errorf("创建授权: %w", err)
 	}
 	return grant, nil
+}
+
+// ValidateGrant 校验授权入参，供创建与 HTTP 入口在授权判定前复用
+// tag 范围必须带非空 scope_tags，避免存入任何资源都匹配不到的无效授权
+func (s *Service) ValidateGrant(g rbac.Grant) error {
+	if g.SubjectID == uuid.Nil {
+		return fmt.Errorf("%w: subject_id 不能为空", ErrInvalid)
+	}
+	if len(g.Actions) == 0 {
+		return fmt.Errorf("%w: actions 不能为空", ErrInvalid)
+	}
+	switch g.ScopeType {
+	case "global":
+	case "domain", "host":
+		if len(g.ScopeIDs) == 0 {
+			return fmt.Errorf("%w: %s 范围需要 scope_ids", ErrInvalid, g.ScopeType)
+		}
+	case "tag":
+		if len(g.ScopeTags) == 0 {
+			return fmt.Errorf("%w: tag 范围需要 scope_tags", ErrInvalid)
+		}
+	default:
+		return fmt.Errorf("%w: 未知的 scope_type %q", ErrInvalid, g.ScopeType)
+	}
+	// 空 effect 表示默认 allow，显式值只允许 allow / deny
+	if g.Effect != "" && g.Effect != "allow" && g.Effect != "deny" {
+		return fmt.Errorf("%w: 未知的 effect %q", ErrInvalid, g.Effect)
+	}
+	return nil
 }
 
 // validateHost 校验主机必填字段：地址非空、端口 1–65535
