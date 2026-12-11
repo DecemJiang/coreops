@@ -8,7 +8,10 @@ import (
 	"crypto/tls"
 	"fmt"
 	"net/http"
+	"os"
+	"path"
 	"path/filepath"
+	"strings"
 
 	"github.com/jackc/pgx/v5/pgxpool"
 
@@ -34,6 +37,11 @@ func New(cfg config.Config, deps Deps) (*http.Server, error) {
 		w.Header().Set("Content-Type", "application/json")
 		w.Write([]byte(`{"status":"ok"}`))
 	})
+
+	// 前端构建产物存在时由中心直接托管；/api 与健康检查之外的路径回退 index.html 以支持前端路由
+	if indexExists(cfg.WebDir) {
+		mux.Handle("GET /", spaHandler(cfg.WebDir))
+	}
 
 	// 节点 CA 首次启动生成，之后复用 <DataDir>/ca 下的证书与私钥；TLS 也需要它校验客户端证书
 	var nodeCA *nodes.CA
@@ -90,4 +98,32 @@ func New(cfg config.Config, deps Deps) (*http.Server, error) {
 	}
 
 	return srv, nil
+}
+
+// indexExists 判断目录下是否存在 index.html，用于决定是否启用静态服务
+func indexExists(dir string) bool {
+	if dir == "" {
+		return false
+	}
+	info, err := os.Stat(filepath.Join(dir, "index.html"))
+	return err == nil && !info.IsDir()
+}
+
+// spaHandler 托管前端文件：命中文件直接返回，/api 与 /healthz 保留 404，其余路径回退 index.html
+func spaHandler(dir string) http.Handler {
+	files := http.FileServer(http.Dir(dir))
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		clean := strings.TrimPrefix(path.Clean(r.URL.Path), "/")
+		if clean == "api" || strings.HasPrefix(clean, "api/") || clean == "healthz" {
+			http.NotFound(w, r)
+			return
+		}
+		if clean != "" {
+			if info, err := os.Stat(filepath.Join(dir, filepath.FromSlash(clean))); err == nil && !info.IsDir() {
+				files.ServeHTTP(w, r)
+				return
+			}
+		}
+		http.ServeFile(w, r, filepath.Join(dir, "index.html"))
+	})
 }

@@ -1,0 +1,42 @@
+// 文件名: client.test.ts
+// 描述: API 客户端单元测试，校验 401 跳转与凭据携带
+// 作者: 江超欢
+// 创建日期: 2026-12-11
+import { afterEach, describe, expect, it, vi } from "vitest"
+
+import { api } from "./client"
+
+// stubLocation 用可断言对象替换 window.location，避免 jsdom 触发真实导航
+function stubLocation() {
+  const location = { href: "", assign: vi.fn() }
+  vi.stubGlobal("location", location)
+  return location
+}
+
+afterEach(() => {
+  vi.unstubAllGlobals()
+})
+
+describe("api client", () => {
+  it("401 时抛出 Unauthorized 并跳转 /login", async () => {
+    const location = stubLocation()
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response(null, { status: 401 })))
+
+    await expect(api.get("/api/me")).rejects.toThrow("Unauthorized")
+    expect(location.href).toBe("/login")
+  })
+
+  it("请求携带 credentials include", async () => {
+    stubLocation()
+    const fetchMock = vi.fn().mockResolvedValue(
+      new Response(JSON.stringify({ username: "admin" }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      }),
+    )
+    vi.stubGlobal("fetch", fetchMock)
+
+    await expect(api.get<{ username: string }>("/api/me")).resolves.toEqual({ username: "admin" })
+    expect(fetchMock).toHaveBeenCalledWith("/api/me", expect.objectContaining({ credentials: "include" }))
+  })
+})

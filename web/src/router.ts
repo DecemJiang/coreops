@@ -1,0 +1,26 @@
+// 文件名: router.ts
+// 描述: 前端路由表，登录页独立，其余页面套用主框架
+// 作者: 江超欢
+// 创建日期: 2026-12-11
+import { createRouter, createWebHistory } from "vue-router"
+
+import AppLayout from "./layouts/AppLayout.vue"
+import HostsPage from "./pages/HostsPage.vue"
+import LoginPage from "./pages/LoginPage.vue"
+
+const router = createRouter({
+  history: createWebHistory(),
+  routes: [
+    { path: "/login", component: LoginPage },
+    {
+      path: "/",
+      component: AppLayout,
+      children: [
+        { path: "", redirect: "/hosts" },
+        { path: "hosts", component: HostsPage },
+      ],
+    },
+  ],
+})
+
+export default router

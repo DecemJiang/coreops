@@ -34,6 +34,8 @@ type Config struct {
 	TLSCert string
 	// TLSKey HTTPS 私钥路径；与 TLSCert 同时配置时启用 HTTPS
 	TLSKey string
+	// WebDir 前端构建产物目录；index.html 不存在时跳过静态服务
+	WebDir string
 }
 
 // Load 从环境变量加载配置，必填项缺失或格式非法时返回错误
@@ -51,6 +53,7 @@ func Load() (Config, error) {
 
 		TLSCert: os.Getenv("COREOPS_TLS_CERT"),
 		TLSKey:  os.Getenv("COREOPS_TLS_KEY"),
+		WebDir:  getenv("COREOPS_WEB_DIR", "./web/dist"),
 	}
 
 	// 数据库地址没有合理默认值，缺失时直接拒绝启动
