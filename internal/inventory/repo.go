@@ -279,6 +279,22 @@ func (s *PGStore) UpsertHostAccount(ctx context.Context, a HostAccount) error {
 	return nil
 }
 
+// GetHostAccount 按别名查询主机账户，返回凭据密文供节点解密；调用方不得记录密文
+func (s *PGStore) GetHostAccount(ctx context.Context, hostID uuid.UUID, alias string) (HostAccount, error) {
+	var a HostAccount
+	err := s.pool.QueryRow(ctx,
+		`select host_id, alias, username, auth_type, credential_ciphertext, updated_at
+		 from host_accounts where host_id = $1 and alias = $2`, hostID, alias,
+	).Scan(&a.HostID, &a.Alias, &a.Username, &a.AuthType, &a.CredentialCiphertext, &a.UpdatedAt)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return HostAccount{}, ErrNotFound
+	}
+	if err != nil {
+		return HostAccount{}, fmt.Errorf("查询主机账户: %w", err)
+	}
+	return a, nil
+}
+
 // ListHostAccounts 列出主机账户
 func (s *PGStore) ListHostAccounts(ctx context.Context, hostID uuid.UUID) ([]HostAccount, error) {
 	rows, err := s.pool.Query(ctx,

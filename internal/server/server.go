@@ -21,6 +21,7 @@ import (
 	"github.com/coreops/coreops/internal/httpapi"
 	"github.com/coreops/coreops/internal/inventory"
 	"github.com/coreops/coreops/internal/nodes"
+	"github.com/coreops/coreops/internal/terminal"
 	"github.com/coreops/coreops/internal/tunnel"
 )
 
@@ -87,14 +88,19 @@ func New(cfg config.Config, deps Deps) (*http.Server, error) {
 		mux.HandleFunc("POST /api/logout", httpapi.Logout(sessions, auditor))
 		mux.Handle("GET /api/me", httpapi.RequireUser(sessions)(http.HandlerFunc(httpapi.Me)))
 		// inventory 路由全部要求登录，写操作的权限判定在 handler 内经 rbac 完成
-		httpapi.NewInventory(inventory.NewPGStore(deps.Pool), auditor).Register(mux, sessions)
+		invStore := inventory.NewPGStore(deps.Pool)
+		httpapi.NewInventory(invStore, auditor).Register(mux, sessions)
 		// 节点创建与注册换证：创建走 inventory:manage，注册以一次性令牌为凭据
 		registry := nodes.NewRegistry(deps.Pool, nodeCA)
-		httpapi.NewNodes(registry, nodeCA, inventory.NewPGStore(deps.Pool), auditor).Register(mux, sessions)
+		httpapi.NewNodes(registry, nodeCA, invStore, auditor).Register(mux, sessions)
 		// 节点隧道：注册/心跳落库由 Registry 完成，连接入口要求 mTLS 客户端证书
 		hub := tunnel.NewHub()
 		hub.Status = registry
 		httpapi.NewNodeGateway(hub).Register(mux)
+		// 终端网关：升级前完成授权与节点在线检查，通过后经隧道桥接浏览器与节点
+		terminalGW := terminal.NewGateway(invStore, terminal.NewPGSessions(deps.Pool),
+			terminal.HubPeers(hub), auditor, httpapi.UserFrom)
+		mux.Handle("GET /api/hosts/{id}/terminal", httpapi.RequireUser(sessions)(terminalGW))
 	}
 
 	return srv, nil

@@ -1,0 +1,617 @@
+// 文件名: gateway_test.go
+// 描述: 终端网关测试：升级前鉴权、节点离线、双向数据转发、节点断线关闭与数据库会话落库
+// 作者: 江超欢
+// 创建日期: 2026-12-11
+package terminal
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/gorilla/websocket"
+	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/coreops/coreops/internal/audit"
+	"github.com/coreops/coreops/internal/auth"
+	"github.com/coreops/coreops/internal/db"
+	"github.com/coreops/coreops/internal/inventory"
+	"github.com/coreops/coreops/internal/rbac"
+	"github.com/coreops/coreops/internal/tunnel"
+)
+
+// fakeHostStore 内存版主机/账户/授权查询，用于不依赖数据库的网关测试
+type fakeHostStore struct {
+	host    inventory.Host
+	account inventory.HostAccount
+	grants  []rbac.Grant
+}
+
+// GetHost 按 ID 返回预置主机
+func (f *fakeHostStore) GetHost(_ context.Context, id uuid.UUID) (inventory.Host, error) {
+	if id != f.host.ID {
+		return inventory.Host{}, inventory.ErrNotFound
+	}
+	return f.host, nil
+}
+
+// GetHostAccount 按主机与别名返回预置账户
+func (f *fakeHostStore) GetHostAccount(_ context.Context, hostID uuid.UUID, alias string) (inventory.HostAccount, error) {
+	if hostID != f.host.ID || alias != f.account.Alias {
+		return inventory.HostAccount{}, inventory.ErrNotFound
+	}
+	return f.account, nil
+}
+
+// ListGrantsForUser 返回预置授权
+func (f *fakeHostStore) ListGrantsForUser(context.Context, uuid.UUID) ([]rbac.Grant, error) {
+	return f.grants, nil
+}
+
+// fakePeer 内存版节点连接：记录发往节点的帧，向浏览器侧推送订阅帧
+type fakePeer struct {
+	mu     sync.Mutex
+	sent   []tunnel.Envelope
+	frames chan tunnel.Envelope
+	once   sync.Once
+}
+
+// newFakePeer 构造内存版节点连接
+func newFakePeer() *fakePeer {
+	return &fakePeer{frames: make(chan tunnel.Envelope, 16)}
+}
+
+// Send 记录发往节点的帧
+func (p *fakePeer) Send(env tunnel.Envelope) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.sent = append(p.sent, env)
+	return nil
+}
+
+// Request 记录 terminal_open 并立即回 terminal_opened，模拟节点成功建链
+func (p *fakePeer) Request(_ context.Context, env tunnel.Envelope, _ time.Duration) (tunnel.Envelope, error) {
+	if err := p.Send(env); err != nil {
+		return tunnel.Envelope{}, err
+	}
+	return tunnel.Envelope{Type: tunnel.TypeTerminalOpened, ID: env.ID}, nil
+}
+
+// Subscribe 返回订阅通道；取消订阅关闭通道以结束转发协程
+func (p *fakePeer) Subscribe(string) (<-chan tunnel.Envelope, func()) {
+	return p.frames, func() { p.closeFrames() }
+}
+
+// closeFrames 幂等关闭订阅通道
+func (p *fakePeer) closeFrames() {
+	p.once.Do(func() { close(p.frames) })
+}
+
+// records 返回当前已记录帧的快照
+func (p *fakePeer) records() []tunnel.Envelope {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return append([]tunnel.Envelope(nil), p.sent...)
+}
+
+// countType 统计指定类型的已发送帧数
+func (p *fakePeer) countType(typ string) int {
+	n := 0
+	for _, env := range p.records() {
+		if env.Type == typ {
+			n++
+		}
+	}
+	return n
+}
+
+// lastOfType 返回最近一条指定类型的帧
+func (p *fakePeer) lastOfType(typ string) (tunnel.Envelope, bool) {
+	var found tunnel.Envelope
+	ok := false
+	for _, env := range p.records() {
+		if env.Type == typ {
+			found, ok = env, true
+		}
+	}
+	return found, ok
+}
+
+// fakePeers 按节点 ID 返回内存版连接，offline 为真时模拟节点未连接
+type fakePeers struct {
+	nodeID  uuid.UUID
+	peer    *fakePeer
+	offline bool
+}
+
+// Peer 按节点 ID 取连接
+func (f *fakePeers) Peer(id uuid.UUID) (Peer, bool) {
+	if f.offline || f.peer == nil || id != f.nodeID {
+		return nil, false
+	}
+	return f.peer, true
+}
+
+// finishRecord 会话结束记录
+type finishRecord struct {
+	ID     uuid.UUID
+	Status string
+}
+
+// fakeSessions 内存版终端会话存储，记录开始与结束调用
+type fakeSessions struct {
+	mu       sync.Mutex
+	started  []Session
+	finished []finishRecord
+}
+
+// Start 记录会话开始
+func (f *fakeSessions) Start(_ context.Context, s Session) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.started = append(f.started, s)
+	return nil
+}
+
+// Finish 记录会话结束
+func (f *fakeSessions) Finish(_ context.Context, id uuid.UUID, status string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.finished = append(f.finished, finishRecord{ID: id, Status: status})
+	return nil
+}
+
+// startedCount 返回会话开始次数
+func (f *fakeSessions) startedCount() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return len(f.started)
+}
+
+// finishedSnapshot 返回会话结束记录快照
+func (f *fakeSessions) finishedSnapshot() []finishRecord {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]finishRecord(nil), f.finished...)
+}
+
+// fakeAuditor 记录审计条目
+type fakeAuditor struct {
+	mu      sync.Mutex
+	entries []audit.Entry
+}
+
+// Log 记录审计条目
+func (f *fakeAuditor) Log(_ context.Context, e audit.Entry) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.entries = append(f.entries, e)
+	return nil
+}
+
+// countAction 统计指定动作的审计条数
+func (f *fakeAuditor) countAction(action string) int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	n := 0
+	for _, e := range f.entries {
+		if e.Action == action {
+			n++
+		}
+	}
+	return n
+}
+
+// testEnv 一套网关测试依赖
+type testEnv struct {
+	gateway  *Gateway
+	hosts    *fakeHostStore
+	peer     *fakePeer
+	peers    *fakePeers
+	sessions *fakeSessions
+	auditor  *fakeAuditor
+	user     auth.User
+	hostID   uuid.UUID
+}
+
+// newTestEnv 构造网关测试环境；withGrant 决定当前用户是否持有 host:terminal 授权
+func newTestEnv(t *testing.T, withGrant bool) *testEnv {
+	t.Helper()
+	nodeID := uuid.New()
+	hostID := uuid.New()
+	user := auth.User{ID: uuid.New(), Username: "alice"}
+
+	hosts := &fakeHostStore{
+		host: inventory.Host{
+			ID:       hostID,
+			NodeID:   nodeID,
+			Name:     "app-1",
+			Address:  "10.0.0.8",
+			Port:     2222,
+			Tags:     map[string]string{"env": "prod"},
+			DomainID: nil,
+		},
+		account: inventory.HostAccount{
+			HostID:               hostID,
+			Alias:                "ops",
+			Username:             "root",
+			AuthType:             "password",
+			CredentialCiphertext: []byte("cipher-bytes"),
+		},
+	}
+	if withGrant {
+		hosts.grants = []rbac.Grant{{
+			ID:        uuid.New(),
+			SubjectID: user.ID,
+			Actions:   []rbac.Action{rbac.ActionHostTerminal},
+			ScopeType: "host",
+			ScopeIDs:  []uuid.UUID{hostID},
+			Effect:    "allow",
+		}}
+	}
+
+	peer := newFakePeer()
+	peers := &fakePeers{nodeID: nodeID, peer: peer}
+	sessions := &fakeSessions{}
+	auditor := &fakeAuditor{}
+
+	gw := NewGateway(hosts, sessions, peers, auditor, func(context.Context) (auth.User, bool) {
+		return user, true
+	})
+	return &testEnv{
+		gateway:  gw,
+		hosts:    hosts,
+		peer:     peer,
+		peers:    peers,
+		sessions: sessions,
+		auditor:  auditor,
+		user:     user,
+		hostID:   hostID,
+	}
+}
+
+// mux 返回带路径参数路由的 mux
+func (e *testEnv) mux() *http.ServeMux {
+	mux := http.NewServeMux()
+	mux.Handle("GET /api/hosts/{id}/terminal", http.HandlerFunc(e.gateway.ServeHTTP))
+	return mux
+}
+
+// doGet 通过 mux 发起一次普通 HTTP 请求
+func (e *testEnv) doGet(path string) *httptest.ResponseRecorder {
+	rec := httptest.NewRecorder()
+	e.mux().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, path, nil))
+	return rec
+}
+
+// dial 建立到测试网关的 WebSocket 连接
+func (e *testEnv) dial(t *testing.T, query string) *websocket.Conn {
+	t.Helper()
+	srv := httptest.NewServer(e.mux())
+	t.Cleanup(srv.Close)
+	url := "ws" + strings.TrimPrefix(srv.URL, "http") + "/api/hosts/" + e.hostID.String() + "/terminal?account=ops" + query
+	conn, _, err := websocket.DefaultDialer.Dial(url, nil)
+	if err != nil {
+		t.Fatalf("连接终端 WebSocket: %v", err)
+	}
+	t.Cleanup(func() { conn.Close() })
+	return conn
+}
+
+// waitFor 轮询等待条件成立，超时则失败
+func waitFor(t *testing.T, what string, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if cond() {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("等待超时: %s", what)
+}
+
+// TestTerminalRejectsWithoutGrantBeforeUpgrade 校验无授权时在升级前返回 403 且节点收不到 terminal_open
+func TestTerminalRejectsWithoutGrantBeforeUpgrade(t *testing.T) {
+	env := newTestEnv(t, false)
+
+	rec := env.doGet("/api/hosts/" + env.hostID.String() + "/terminal?account=ops")
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("状态码 = %d, 期望 403，响应 %s", rec.Code, rec.Body.String())
+	}
+	if n := env.peer.countType(tunnel.TypeTerminalOpen); n != 0 {
+		t.Fatalf("节点收到 %d 条 terminal_open, 期望 0", n)
+	}
+	if n := env.sessions.startedCount(); n != 0 {
+		t.Fatalf("创建了 %d 条终端会话, 期望 0", n)
+	}
+}
+
+// TestTerminalRequiresAccountParam 校验缺少 account 查询参数返回 400
+func TestTerminalRequiresAccountParam(t *testing.T) {
+	env := newTestEnv(t, true)
+
+	rec := env.doGet("/api/hosts/" + env.hostID.String() + "/terminal")
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("状态码 = %d, 期望 400，响应 %s", rec.Code, rec.Body.String())
+	}
+	if n := env.peer.countType(tunnel.TypeTerminalOpen); n != 0 {
+		t.Fatalf("节点收到 %d 条 terminal_open, 期望 0", n)
+	}
+}
+
+// TestTerminalOfflineNodeReturns409 校验节点不在线时升级前返回 409 与 node_offline 错误码
+func TestTerminalOfflineNodeReturns409(t *testing.T) {
+	env := newTestEnv(t, true)
+	env.peers.offline = true
+
+	rec := env.doGet("/api/hosts/" + env.hostID.String() + "/terminal?account=ops")
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("状态码 = %d, 期望 409，响应 %s", rec.Code, rec.Body.String())
+	}
+	if got := strings.TrimSpace(rec.Body.String()); got != `{"error":"node_offline"}` {
+		t.Fatalf("响应体 = %s, 期望 {\"error\":\"node_offline\"}", got)
+	}
+	if n := env.sessions.startedCount(); n != 0 {
+		t.Fatalf("创建了 %d 条终端会话, 期望 0", n)
+	}
+}
+
+// TestTerminalForwardsDataBothWays 校验 terminal_open 载荷与双向 terminal_data 转发
+func TestTerminalForwardsDataBothWays(t *testing.T) {
+	env := newTestEnv(t, true)
+	conn := env.dial(t, "&cols=120&rows=30")
+
+	open, ok := env.peer.lastOfType(tunnel.TypeTerminalOpen)
+	if !ok {
+		t.Fatal("节点未收到 terminal_open")
+	}
+	var payload struct {
+		SessionID     string `json:"session_id"`
+		Address       string `json:"address"`
+		Port          int    `json:"port"`
+		Username      string `json:"username"`
+		CiphertextB64 string `json:"ciphertext_b64"`
+		Cols          int    `json:"cols"`
+		Rows          int    `json:"rows"`
+	}
+	if err := json.Unmarshal(open.Payload, &payload); err != nil {
+		t.Fatalf("解析 terminal_open 载荷: %v", err)
+	}
+	if payload.SessionID == "" || open.SessionID != payload.SessionID {
+		t.Fatalf("session_id 缺失或与信封不一致: payload=%q envelope=%q", payload.SessionID, open.SessionID)
+	}
+	if payload.Address != "10.0.0.8" || payload.Port != 2222 || payload.Username != "root" {
+		t.Fatalf("terminal_open 载荷 = %+v", payload)
+	}
+	if payload.CiphertextB64 != "Y2lwaGVyLWJ5dGVz" {
+		t.Fatalf("ciphertext_b64 = %q, 期望密文的 base64", payload.CiphertextB64)
+	}
+	if payload.Cols != 120 || payload.Rows != 30 {
+		t.Fatalf("cols/rows = %d/%d, 期望 120/30", payload.Cols, payload.Rows)
+	}
+	if env.sessions.startedCount() != 1 {
+		t.Fatalf("创建了 %d 条终端会话, 期望 1", env.sessions.startedCount())
+	}
+
+	// 节点 → 浏览器：终端数据帧原样转发
+	env.peer.frames <- tunnel.Envelope{
+		Type:      tunnel.TypeTerminalData,
+		SessionID: payload.SessionID,
+		Payload:   json.RawMessage(`{"data":"aGVsbG8="}`),
+	}
+	if err := conn.SetReadDeadline(time.Now().Add(3 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	var down struct {
+		Type    string `json:"type"`
+		Payload struct {
+			Data string `json:"data"`
+		} `json:"payload"`
+	}
+	if err := conn.ReadJSON(&down); err != nil {
+		t.Fatalf("读取浏览器帧: %v", err)
+	}
+	if down.Type != tunnel.TypeTerminalData || down.Payload.Data != "aGVsbG8=" {
+		t.Fatalf("浏览器收到 %+v, 期望 terminal_data/aGVsbG8=", down)
+	}
+
+	// 浏览器 → 节点：终端数据帧带 session_id 发往节点
+	if err := conn.WriteJSON(map[string]any{
+		"type":    tunnel.TypeTerminalData,
+		"payload": map[string]string{"data": "d29ybGQ="},
+	}); err != nil {
+		t.Fatalf("浏览器写终端数据: %v", err)
+	}
+	waitFor(t, "节点收到 terminal_data", func() bool {
+		return env.peer.countType(tunnel.TypeTerminalData) == 1
+	})
+	up, _ := env.peer.lastOfType(tunnel.TypeTerminalData)
+	if up.SessionID != payload.SessionID {
+		t.Fatalf("上行帧 session_id = %q, 期望 %q", up.SessionID, payload.SessionID)
+	}
+	var upPayload struct {
+		Data string `json:"data"`
+	}
+	if err := json.Unmarshal(up.Payload, &upPayload); err != nil || upPayload.Data != "d29ybGQ=" {
+		t.Fatalf("上行载荷 = %s (err=%v)", up.Payload, err)
+	}
+
+	// 浏览器断开：向节点发 terminal_close，会话结束为 closed
+	conn.Close()
+	waitFor(t, "会话结束落库", func() bool {
+		return len(env.sessions.finishedSnapshot()) == 1
+	})
+	if got := env.sessions.finishedSnapshot()[0].Status; got != "closed" {
+		t.Fatalf("会话状态 = %q, 期望 closed", got)
+	}
+	if n := env.peer.countType(tunnel.TypeTerminalClose); n != 1 {
+		t.Fatalf("节点收到 %d 条 terminal_close, 期望 1", n)
+	}
+}
+
+// TestTerminalClosesBrowserWhenNodeDisconnects 校验节点断线时向浏览器发 error 帧并以 1011 关闭
+func TestTerminalClosesBrowserWhenNodeDisconnects(t *testing.T) {
+	env := newTestEnv(t, true)
+	conn := env.dial(t, "")
+
+	// 模拟 Hub 断线通知：先投递 error 帧再关闭订阅通道
+	env.peer.frames <- tunnel.Envelope{
+		Type:    tunnel.TypeError,
+		Payload: json.RawMessage(`{"code":"node_offline"}`),
+	}
+	env.peer.closeFrames()
+
+	if err := conn.SetReadDeadline(time.Now().Add(3 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	var errFrame struct {
+		Type string `json:"type"`
+		Code string `json:"code"`
+	}
+	if err := conn.ReadJSON(&errFrame); err != nil {
+		t.Fatalf("读取错误帧: %v", err)
+	}
+	if errFrame.Type != tunnel.TypeError || errFrame.Code != "node_offline" {
+		t.Fatalf("错误帧 = %+v, 期望 error/node_offline", errFrame)
+	}
+
+	_, _, err := conn.ReadMessage()
+	var closeErr *websocket.CloseError
+	if !errors.As(err, &closeErr) {
+		t.Fatalf("读取关闭帧错误 = %v, 期望关闭帧", err)
+	}
+	if closeErr.Code != websocket.CloseInternalServerErr {
+		t.Fatalf("关闭码 = %d, 期望 1011", closeErr.Code)
+	}
+
+	waitFor(t, "会话结束落库", func() bool {
+		return len(env.sessions.finishedSnapshot()) == 1
+	})
+	if got := env.sessions.finishedSnapshot()[0].Status; got != "error" {
+		t.Fatalf("会话状态 = %q, 期望 error", got)
+	}
+	// 稍等确认不会重复结束
+	time.Sleep(100 * time.Millisecond)
+	if n := len(env.sessions.finishedSnapshot()); n != 1 {
+		t.Fatalf("会话结束写了 %d 次, 期望 1", n)
+	}
+}
+
+// insertTerminalFixture 建站点/节点/用户/主机，返回连接池与 ID；未配置测试库时跳过
+func insertTerminalFixture(t *testing.T) (context.Context, *pgxpool.Pool, uuid.UUID, uuid.UUID, uuid.UUID) {
+	t.Helper()
+	dbURL := os.Getenv("TEST_DATABASE_URL")
+	if dbURL == "" {
+		t.Skip("TEST_DATABASE_URL not set")
+	}
+	ctx := context.Background()
+	pool, err := db.Connect(ctx, dbURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(pool.Close)
+	if err := db.Migrate(ctx, pool); err != nil {
+		t.Fatal(err)
+	}
+
+	suffix := fmt.Sprintf("%d", time.Now().UnixNano())
+	var siteID uuid.UUID
+	if err := pool.QueryRow(ctx,
+		`insert into sites (name) values ($1) returning id`, "终端站点-"+suffix,
+	).Scan(&siteID); err != nil {
+		t.Fatal(err)
+	}
+	nodeID := uuid.New()
+	if _, err := pool.Exec(ctx,
+		`insert into nodes (id, site_id, name) values ($1, $2, $3)`, nodeID, siteID, "终端节点-"+suffix,
+	); err != nil {
+		t.Fatal(err)
+	}
+	userID := uuid.New()
+	if _, err := pool.Exec(ctx,
+		`insert into users (id, username, source) values ($1, $2, 'local')`, userID, "terminal-"+suffix,
+	); err != nil {
+		t.Fatal(err)
+	}
+	hostID := uuid.New()
+	if _, err := pool.Exec(ctx,
+		`insert into hosts (id, node_id, name, address, port) values ($1, $2, $3, $4, 22)`,
+		hostID, nodeID, "终端主机-"+suffix, "10.1.1.1",
+	); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		b := context.Background()
+		pool.Exec(b, `delete from terminal_sessions where host_id = $1`, hostID)
+		pool.Exec(b, `delete from hosts where id = $1`, hostID)
+		pool.Exec(b, `delete from users where id = $1`, userID)
+		pool.Exec(b, `delete from nodes where id = $1`, nodeID)
+		pool.Exec(b, `delete from sites where id = $1`, siteID)
+	})
+	return ctx, pool, userID, nodeID, hostID
+}
+
+// TestPGSessionsPersistLifecycle 校验会话开始写 active，结束后写 closed/ended_at 且二次结束不覆盖
+func TestPGSessionsPersistLifecycle(t *testing.T) {
+	ctx, pool, userID, nodeID, hostID := insertTerminalFixture(t)
+
+	store := NewPGSessions(pool)
+	sessionID := uuid.New()
+	if err := store.Start(ctx, Session{
+		ID:           sessionID,
+		UserID:       userID,
+		HostID:       hostID,
+		NodeID:       nodeID,
+		AccountAlias: "ops",
+		Cols:         120,
+		Rows:         30,
+	}); err != nil {
+		t.Fatalf("开始会话: %v", err)
+	}
+
+	var status string
+	var ended *time.Time
+	if err := pool.QueryRow(ctx,
+		`select status, ended_at from terminal_sessions where id = $1`, sessionID,
+	).Scan(&status, &ended); err != nil {
+		t.Fatal(err)
+	}
+	if status != "active" || ended != nil {
+		t.Fatalf("新会话 = %q/%v, 期望 active/未结束", status, ended)
+	}
+
+	if err := store.Finish(ctx, sessionID, "closed"); err != nil {
+		t.Fatalf("结束会话: %v", err)
+	}
+	if err := pool.QueryRow(ctx,
+		`select status, ended_at from terminal_sessions where id = $1`, sessionID,
+	).Scan(&status, &ended); err != nil {
+		t.Fatal(err)
+	}
+	if status != "closed" || ended == nil {
+		t.Fatalf("结束后 = %q/%v, 期望 closed/已结束", status, ended)
+	}
+
+	// 二次结束是空操作，不覆盖首次结果
+	if err := store.Finish(ctx, sessionID, "error"); err != nil {
+		t.Fatalf("二次结束会话: %v", err)
+	}
+	if err := pool.QueryRow(ctx,
+		`select status from terminal_sessions where id = $1`, sessionID,
+	).Scan(&status); err != nil {
+		t.Fatal(err)
+	}
+	if status != "closed" {
+		t.Fatalf("二次结束后状态 = %q, 期望仍为 closed", status)
+	}
+}
