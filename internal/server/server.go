@@ -12,6 +12,7 @@ import (
 	"github.com/coreops/coreops/internal/auth"
 	"github.com/coreops/coreops/internal/config"
 	"github.com/coreops/coreops/internal/httpapi"
+	"github.com/coreops/coreops/internal/inventory"
 )
 
 // Deps 服务运行依赖；Pool 为空时只注册健康检查
@@ -47,6 +48,8 @@ func New(cfg config.Config, deps Deps) *http.Server {
 		mux.HandleFunc("POST /api/login", httpapi.Login(authn, sessions))
 		mux.HandleFunc("POST /api/logout", httpapi.Logout(sessions))
 		mux.Handle("GET /api/me", httpapi.RequireUser(sessions)(http.HandlerFunc(httpapi.Me)))
+		// inventory 路由全部要求登录，写操作的权限判定在 handler 内经 rbac 完成
+		httpapi.NewInventory(inventory.NewPGStore(deps.Pool)).Register(mux, sessions)
 	}
 
 	return &http.Server{

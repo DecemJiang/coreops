@@ -1,0 +1,236 @@
+// 文件名: inventory_test.go
+// 描述: inventory HTTP 接口的鉴权与委派防提权测试
+// 作者: 江超欢
+// 创建日期: 2026-12-11
+package httpapi
+
+import (
+	"context"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/coreops/coreops/internal/auth"
+	"github.com/coreops/coreops/internal/db"
+	"github.com/coreops/coreops/internal/inventory"
+	"github.com/coreops/coreops/internal/rbac"
+)
+
+// stubInventoryStore 内存版 inventory 存储，仅用于无数据库的鉴权测试
+type stubInventoryStore struct{}
+
+// ListSites 返回空列表
+func (stubInventoryStore) ListSites(context.Context) ([]inventory.Site, error) { return nil, nil }
+
+// CreateSite 返回站点
+func (stubInventoryStore) CreateSite(_ context.Context, name, desc string) (inventory.Site, error) {
+	return inventory.Site{Name: name, Description: desc}, nil
+}
+
+// ListNodes 返回空列表
+func (stubInventoryStore) ListNodes(context.Context, uuid.UUID) ([]inventory.Node, error) {
+	return nil, nil
+}
+
+// CreateNode 返回节点
+func (stubInventoryStore) CreateNode(_ context.Context, siteID uuid.UUID, name string) (inventory.Node, error) {
+	return inventory.Node{SiteID: siteID, Name: name}, nil
+}
+
+// ListHosts 返回空列表
+func (stubInventoryStore) ListHosts(context.Context, inventory.HostFilter) ([]inventory.Host, error) {
+	return nil, nil
+}
+
+// GetHost 返回未找到
+func (stubInventoryStore) GetHost(context.Context, uuid.UUID) (inventory.Host, error) {
+	return inventory.Host{}, inventory.ErrNotFound
+}
+
+// CreateHost 返回主机
+func (stubInventoryStore) CreateHost(_ context.Context, h inventory.Host) (inventory.Host, error) {
+	return h, nil
+}
+
+// UpdateHost 返回主机
+func (stubInventoryStore) UpdateHost(_ context.Context, h inventory.Host) (inventory.Host, error) {
+	return h, nil
+}
+
+// DeleteHost 返回成功
+func (stubInventoryStore) DeleteHost(context.Context, uuid.UUID) error { return nil }
+
+// UpsertHostAccount 返回成功
+func (stubInventoryStore) UpsertHostAccount(context.Context, inventory.HostAccount) error { return nil }
+
+// ListHostAccounts 返回空列表
+func (stubInventoryStore) ListHostAccounts(context.Context, uuid.UUID) ([]inventory.HostAccount, error) {
+	return nil, nil
+}
+
+// ListDomains 返回空列表
+func (stubInventoryStore) ListDomains(context.Context) ([]inventory.Domain, error) { return nil, nil }
+
+// CreateDomain 返回业务域
+func (stubInventoryStore) CreateDomain(_ context.Context, name string, siteID *uuid.UUID) (inventory.Domain, error) {
+	return inventory.Domain{Name: name, SiteID: siteID}, nil
+}
+
+// ListGrantsForUser 返回空授权
+func (stubInventoryStore) ListGrantsForUser(context.Context, uuid.UUID) ([]rbac.Grant, error) {
+	return nil, nil
+}
+
+// CreateGrant 返回授权
+func (stubInventoryStore) CreateGrant(_ context.Context, g rbac.Grant) (rbac.Grant, error) {
+	return g, nil
+}
+
+// TestHostsEndpointRequiresAuth 校验未登录访问主机列表返回 401
+func TestHostsEndpointRequiresAuth(t *testing.T) {
+	mux := http.NewServeMux()
+	NewInventory(stubInventoryStore{}).Register(mux, nil)
+
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/hosts", nil))
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("状态码 = %d, 期望 401", rec.Code)
+	}
+}
+
+// TestCreateSiteRequiresInventoryManage 集成：无授权用户被拒绝，平台管理员放行
+func TestCreateSiteRequiresInventoryManage(t *testing.T) {
+	_, pool := integrationPool(t)
+	userID := insertTestUser(t, pool, false)
+	sessions := auth.NewSessions(pool, time.Hour)
+	cookie := newTestSession(t, sessions, userID)
+
+	mux := http.NewServeMux()
+	NewInventory(inventory.NewPGStore(pool)).Register(mux, sessions)
+
+	rec := doJSON(mux, http.MethodPost, "/api/sites", cookie, `{"name":"denied"}`)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("无授权用户状态码 = %d, 期望 403，响应 %s", rec.Code, rec.Body.String())
+	}
+
+	adminID := insertTestUser(t, pool, true)
+	adminCookie := newTestSession(t, sessions, adminID)
+	siteName := fmt.Sprintf("admin-site-%d", time.Now().UnixNano())
+	t.Cleanup(func() {
+		pool.Exec(context.Background(), `delete from sites where name = $1`, siteName)
+	})
+	rec = doJSON(mux, http.MethodPost, "/api/sites", adminCookie,
+		fmt.Sprintf(`{"name":%q}`, siteName))
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("平台管理员状态码 = %d, 期望 201，响应 %s", rec.Code, rec.Body.String())
+	}
+}
+
+// TestCreateGrantCannotExceedOwnPermissions 集成：委派授权不得超出自身动作集合
+func TestCreateGrantCannotExceedOwnPermissions(t *testing.T) {
+	_, pool := integrationPool(t)
+	actorID := insertTestUser(t, pool, false)
+	targetID := insertTestUser(t, pool, false)
+
+	// 授权者只拥有 grant:manage 与 host:terminal（全局）
+	insertTestGrant(t, pool, actorID, []rbac.Action{rbac.ActionGrantManage, rbac.ActionHostTerminal}, "global", nil)
+
+	sessions := auth.NewSessions(pool, time.Hour)
+	cookie := newTestSession(t, sessions, actorID)
+	mux := http.NewServeMux()
+	NewInventory(inventory.NewPGStore(pool)).Register(mux, sessions)
+
+	tooMuch := fmt.Sprintf(`{"subject_id":%q,"actions":["host:terminal","audit:view"],"scope_type":"global"}`, targetID)
+	rec := doJSON(mux, http.MethodPost, "/api/grants", cookie, tooMuch)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("越权委派状态码 = %d, 期望 403，响应 %s", rec.Code, rec.Body.String())
+	}
+
+	ok := fmt.Sprintf(`{"subject_id":%q,"actions":["host:terminal"],"scope_type":"global"}`, targetID)
+	rec = doJSON(mux, http.MethodPost, "/api/grants", cookie, ok)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("合法委派状态码 = %d, 期望 201，响应 %s", rec.Code, rec.Body.String())
+	}
+}
+
+// integrationPool 连接测试库，未配置时跳过
+func integrationPool(t *testing.T) (context.Context, *pgxpool.Pool) {
+	t.Helper()
+	url := os.Getenv("TEST_DATABASE_URL")
+	if url == "" {
+		t.Skip("TEST_DATABASE_URL not set")
+	}
+	ctx := context.Background()
+	pool, err := db.Connect(ctx, url)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(pool.Close)
+	return ctx, pool
+}
+
+// insertTestUser 插入随机用户名用户，返回主键
+func insertTestUser(t *testing.T, pool *pgxpool.Pool, admin bool) uuid.UUID {
+	t.Helper()
+	var id uuid.UUID
+	err := pool.QueryRow(context.Background(),
+		`insert into users (username, display_name, source, is_platform_admin)
+		 values ($1, $2, 'local', $3) returning id`,
+		fmt.Sprintf("inv-test-%d", time.Now().UnixNano()), "库存测试", admin,
+	).Scan(&id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		pool.Exec(context.Background(), `delete from users where id = $1`, id)
+	})
+	return id
+}
+
+// insertTestGrant 为指定用户写入一条无资源限定的全局授权
+func insertTestGrant(t *testing.T, pool *pgxpool.Pool, userID uuid.UUID, actions []rbac.Action, scopeType string, ids []uuid.UUID) {
+	t.Helper()
+	actionStrings := make([]string, 0, len(actions))
+	for _, a := range actions {
+		actionStrings = append(actionStrings, string(a))
+	}
+	if ids == nil {
+		ids = []uuid.UUID{}
+	}
+	if _, err := pool.Exec(context.Background(),
+		`insert into grants (subject_id, actions, scope_type, scope_ids, scope_tags)
+		 values ($1, $2, $3, $4, '{}'::jsonb)`,
+		userID, actionStrings, scopeType, ids,
+	); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// newTestSession 为用户创建会话并返回 Cookie
+func newTestSession(t *testing.T, sessions *auth.Sessions, userID uuid.UUID) *http.Cookie {
+	t.Helper()
+	token, err := sessions.Create(context.Background(), userID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return &http.Cookie{Name: sessionCookieName, Value: token}
+}
+
+// doJSON 以指定方法发送 JSON 请求，可携带 Cookie
+func doJSON(h http.Handler, method, path string, cookie *http.Cookie, body string) *httptest.ResponseRecorder {
+	req := httptest.NewRequest(method, path, strings.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	if cookie != nil {
+		req.AddCookie(cookie)
+	}
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	return rec
+}

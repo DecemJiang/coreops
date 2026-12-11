@@ -1,0 +1,487 @@
+// 文件名: inventory.go
+// 描述: inventory HTTP 接口，薄 handler：解析入参、经 rbac 判定、调用服务层
+// 作者: 江超欢
+// 创建日期: 2026-12-11
+package httpapi
+
+import (
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"net/http"
+
+	"github.com/google/uuid"
+
+	"github.com/coreops/coreops/internal/auth"
+	"github.com/coreops/coreops/internal/inventory"
+	"github.com/coreops/coreops/internal/rbac"
+)
+
+// Inventory inventory 接口集合
+type Inventory struct {
+	store inventory.Store
+	svc   *inventory.Service
+}
+
+// NewInventory 构造 inventory 接口
+func NewInventory(store inventory.Store) *Inventory {
+	return &Inventory{store: store, svc: inventory.NewService(store)}
+}
+
+// Register 在 mux 上注册 inventory 路由，全部要求登录；写操作在 handler 内经 rbac 判定
+func (h *Inventory) Register(mux *http.ServeMux, sessions *auth.Sessions) {
+	require := func(fn http.HandlerFunc) http.Handler {
+		return RequireUser(sessions)(fn)
+	}
+	mux.Handle("GET /api/sites", require(h.listSites))
+	mux.Handle("POST /api/sites", require(h.createSite))
+	mux.Handle("GET /api/nodes", require(h.listNodes))
+	mux.Handle("POST /api/nodes", require(h.createNode))
+	mux.Handle("GET /api/hosts", require(h.listHosts))
+	mux.Handle("POST /api/hosts", require(h.createHost))
+	mux.Handle("GET /api/hosts/{id}", require(h.getHost))
+	mux.Handle("PUT /api/hosts/{id}", require(h.updateHost))
+	mux.Handle("DELETE /api/hosts/{id}", require(h.deleteHost))
+	mux.Handle("GET /api/hosts/{id}/accounts", require(h.listHostAccounts))
+	mux.Handle("POST /api/hosts/{id}/accounts", require(h.upsertHostAccount))
+	mux.Handle("GET /api/domains", require(h.listDomains))
+	mux.Handle("POST /api/domains", require(h.createDomain))
+	mux.Handle("GET /api/grants", require(h.listGrants))
+	mux.Handle("POST /api/grants", require(h.createGrant))
+}
+
+// siteRequest 站点请求体
+type siteRequest struct {
+	Name        string `json:"name"`
+	Description string `json:"description"`
+}
+
+// nodeRequest 节点请求体
+type nodeRequest struct {
+	SiteID uuid.UUID `json:"site_id"`
+	Name   string    `json:"name"`
+}
+
+// domainRequest 业务域请求体
+type domainRequest struct {
+	Name   string     `json:"name"`
+	SiteID *uuid.UUID `json:"site_id"`
+}
+
+// accountRequest 主机账户请求体，凭据为浏览器用节点公钥加密后的 base64 密文
+type accountRequest struct {
+	Alias         string `json:"alias"`
+	Username      string `json:"username"`
+	AuthType      string `json:"auth_type"`
+	CiphertextB64 string `json:"ciphertext_b64"`
+}
+
+// grantRequest 授权请求体
+type grantRequest struct {
+	SubjectID    uuid.UUID         `json:"subject_id"`
+	Actions      []rbac.Action     `json:"actions"`
+	ScopeType    string            `json:"scope_type"`
+	ScopeIDs     []uuid.UUID       `json:"scope_ids"`
+	ScopeTags    map[string]string `json:"scope_tags"`
+	AccountAlias string            `json:"account_alias"`
+	Effect       string            `json:"effect"`
+}
+
+// grantView 授权响应体
+type grantView struct {
+	ID           uuid.UUID         `json:"id"`
+	SubjectID    uuid.UUID         `json:"subject_id"`
+	Actions      []rbac.Action     `json:"actions"`
+	ScopeType    string            `json:"scope_type"`
+	ScopeIDs     []uuid.UUID       `json:"scope_ids"`
+	ScopeTags    map[string]string `json:"scope_tags"`
+	AccountAlias string            `json:"account_alias"`
+	Effect       string            `json:"effect"`
+}
+
+// listSites 处理 GET /api/sites
+func (h *Inventory) listSites(w http.ResponseWriter, r *http.Request) {
+	sites, err := h.store.ListSites(r.Context())
+	if err != nil {
+		writeInventoryErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, sites)
+}
+
+// createSite 处理 POST /api/sites
+func (h *Inventory) createSite(w http.ResponseWriter, r *http.Request) {
+	if _, ok := requireManager(w, r, h, rbac.ActionInventoryManage); !ok {
+		return
+	}
+	var req siteRequest
+	if !decodeJSON(w, r, &req) {
+		return
+	}
+	site, err := h.store.CreateSite(r.Context(), req.Name, req.Description)
+	if err != nil {
+		writeInventoryErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusCreated, site)
+}
+
+// listNodes 处理 GET /api/nodes
+func (h *Inventory) listNodes(w http.ResponseWriter, r *http.Request) {
+	siteID, ok := queryUUID(w, r, "site_id")
+	if !ok {
+		return
+	}
+	nodes, err := h.store.ListNodes(r.Context(), siteID)
+	if err != nil {
+		writeInventoryErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, nodes)
+}
+
+// createNode 处理 POST /api/nodes
+func (h *Inventory) createNode(w http.ResponseWriter, r *http.Request) {
+	if _, ok := requireManager(w, r, h, rbac.ActionInventoryManage); !ok {
+		return
+	}
+	var req nodeRequest
+	if !decodeJSON(w, r, &req) {
+		return
+	}
+	node, err := h.store.CreateNode(r.Context(), req.SiteID, req.Name)
+	if err != nil {
+		writeInventoryErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusCreated, node)
+}
+
+// listHosts 处理 GET /api/hosts
+func (h *Inventory) listHosts(w http.ResponseWriter, r *http.Request) {
+	nodeID, ok := queryUUID(w, r, "node_id")
+	if !ok {
+		return
+	}
+	domainID, ok := queryUUID(w, r, "domain_id")
+	if !ok {
+		return
+	}
+	filter := inventory.HostFilter{
+		NodeID:   nodeID,
+		DomainID: domainID,
+		Tag:      r.URL.Query().Get("tag"),
+		Query:    r.URL.Query().Get("q"),
+	}
+	hosts, err := h.svc.ListHosts(r.Context(), filter)
+	if err != nil {
+		writeInventoryErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, hosts)
+}
+
+// createHost 处理 POST /api/hosts
+func (h *Inventory) createHost(w http.ResponseWriter, r *http.Request) {
+	if _, ok := requireManager(w, r, h, rbac.ActionInventoryManage); !ok {
+		return
+	}
+	var host inventory.Host
+	if !decodeJSON(w, r, &host) {
+		return
+	}
+	host.ID = uuid.Nil
+	created, err := h.svc.CreateHost(r.Context(), host)
+	if err != nil {
+		writeInventoryErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusCreated, created)
+}
+
+// getHost 处理 GET /api/hosts/{id}
+func (h *Inventory) getHost(w http.ResponseWriter, r *http.Request) {
+	id, ok := pathUUID(w, r)
+	if !ok {
+		return
+	}
+	host, err := h.store.GetHost(r.Context(), id)
+	if err != nil {
+		writeInventoryErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, host)
+}
+
+// updateHost 处理 PUT /api/hosts/{id}
+func (h *Inventory) updateHost(w http.ResponseWriter, r *http.Request) {
+	if _, ok := requireManager(w, r, h, rbac.ActionInventoryManage); !ok {
+		return
+	}
+	id, ok := pathUUID(w, r)
+	if !ok {
+		return
+	}
+	var host inventory.Host
+	if !decodeJSON(w, r, &host) {
+		return
+	}
+	host.ID = id
+	updated, err := h.svc.UpdateHost(r.Context(), host)
+	if err != nil {
+		writeInventoryErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, updated)
+}
+
+// deleteHost 处理 DELETE /api/hosts/{id}
+func (h *Inventory) deleteHost(w http.ResponseWriter, r *http.Request) {
+	if _, ok := requireManager(w, r, h, rbac.ActionInventoryManage); !ok {
+		return
+	}
+	id, ok := pathUUID(w, r)
+	if !ok {
+		return
+	}
+	if err := h.store.DeleteHost(r.Context(), id); err != nil {
+		writeInventoryErr(w, err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+// listHostAccounts 处理 GET /api/hosts/{id}/accounts
+func (h *Inventory) listHostAccounts(w http.ResponseWriter, r *http.Request) {
+	id, ok := pathUUID(w, r)
+	if !ok {
+		return
+	}
+	accounts, err := h.store.ListHostAccounts(r.Context(), id)
+	if err != nil {
+		writeInventoryErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, accounts)
+}
+
+// upsertHostAccount 处理 POST /api/hosts/{id}/accounts
+func (h *Inventory) upsertHostAccount(w http.ResponseWriter, r *http.Request) {
+	if _, ok := requireManager(w, r, h, rbac.ActionInventoryManage); !ok {
+		return
+	}
+	id, ok := pathUUID(w, r)
+	if !ok {
+		return
+	}
+	var req accountRequest
+	if !decodeJSON(w, r, &req) {
+		return
+	}
+	ciphertext, err := base64.StdEncoding.DecodeString(req.CiphertextB64)
+	if err != nil {
+		http.Error(w, "invalid base64 ciphertext", http.StatusBadRequest)
+		return
+	}
+	account := inventory.HostAccount{
+		HostID:               id,
+		Alias:                req.Alias,
+		Username:             req.Username,
+		AuthType:             req.AuthType,
+		CredentialCiphertext: ciphertext,
+	}
+	if err := h.svc.UpsertHostAccount(r.Context(), account); err != nil {
+		writeInventoryErr(w, err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+// listDomains 处理 GET /api/domains
+func (h *Inventory) listDomains(w http.ResponseWriter, r *http.Request) {
+	domains, err := h.store.ListDomains(r.Context())
+	if err != nil {
+		writeInventoryErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, domains)
+}
+
+// createDomain 处理 POST /api/domains
+func (h *Inventory) createDomain(w http.ResponseWriter, r *http.Request) {
+	if _, ok := requireManager(w, r, h, rbac.ActionInventoryManage); !ok {
+		return
+	}
+	var req domainRequest
+	if !decodeJSON(w, r, &req) {
+		return
+	}
+	domain, err := h.store.CreateDomain(r.Context(), req.Name, req.SiteID)
+	if err != nil {
+		writeInventoryErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusCreated, domain)
+}
+
+// listGrants 处理 GET /api/grants，只返回当前用户自己的授权
+func (h *Inventory) listGrants(w http.ResponseWriter, r *http.Request) {
+	user, ok := UserFrom(r.Context())
+	if !ok {
+		http.Error(w, "unauthorized", http.StatusUnauthorized)
+		return
+	}
+	grants, err := h.store.ListGrantsForUser(r.Context(), user.ID)
+	if err != nil {
+		writeInventoryErr(w, err)
+		return
+	}
+	views := make([]grantView, 0, len(grants))
+	for _, g := range grants {
+		views = append(views, toGrantView(g))
+	}
+	writeJSON(w, http.StatusOK, views)
+}
+
+// createGrant 处理 POST /api/grants
+// 非平台管理员只能授出自己拥有的动作与范围，判定复用 rbac.CanDelegate（只取本人授权）
+func (h *Inventory) createGrant(w http.ResponseWriter, r *http.Request) {
+	user, ok := UserFrom(r.Context())
+	if !ok {
+		http.Error(w, "unauthorized", http.StatusUnauthorized)
+		return
+	}
+	var req grantRequest
+	if !decodeJSON(w, r, &req) {
+		return
+	}
+	target := grantOf(req)
+
+	if !user.IsPlatformAdmin {
+		grants, err := h.store.ListGrantsForUser(r.Context(), user.ID)
+		if err != nil {
+			writeInventoryErr(w, err)
+			return
+		}
+		// 先确认自己在目标范围持有 grant:manage，再确认能授出目标动作
+		manage := target
+		manage.Actions = []rbac.Action{rbac.ActionGrantManage}
+		manage.AccountAlias = ""
+		if !rbac.CanDelegate(grants, manage) || !rbac.CanDelegate(grants, target) {
+			http.Error(w, "forbidden", http.StatusForbidden)
+			return
+		}
+	}
+
+	grant, err := h.svc.CreateGrant(r.Context(), target)
+	if err != nil {
+		writeInventoryErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusCreated, toGrantView(grant))
+}
+
+// requireManager 校验当前用户对指定动作的授权，失败时写回响应
+func requireManager(w http.ResponseWriter, r *http.Request, h *Inventory, action rbac.Action) (auth.User, bool) {
+	user, ok := UserFrom(r.Context())
+	if !ok {
+		http.Error(w, "unauthorized", http.StatusUnauthorized)
+		return auth.User{}, false
+	}
+	// 平台管理员短路放行，其余一律走判定引擎
+	if user.IsPlatformAdmin {
+		return user, true
+	}
+	grants, err := h.store.ListGrantsForUser(r.Context(), user.ID)
+	if err != nil {
+		writeInventoryErr(w, err)
+		return auth.User{}, false
+	}
+	if !rbac.Decide(grants, rbac.Request{UserID: user.ID, Action: action}).Allowed {
+		http.Error(w, "forbidden", http.StatusForbidden)
+		return auth.User{}, false
+	}
+	return user, true
+}
+
+// grantOf 把请求体转换为授权模型
+func grantOf(req grantRequest) rbac.Grant {
+	return rbac.Grant{
+		SubjectID:    req.SubjectID,
+		Actions:      req.Actions,
+		ScopeType:    req.ScopeType,
+		ScopeIDs:     req.ScopeIDs,
+		ScopeTags:    req.ScopeTags,
+		AccountAlias: req.AccountAlias,
+		Effect:       req.Effect,
+	}
+}
+
+// toGrantView 把授权模型转换为响应体
+func toGrantView(g rbac.Grant) grantView {
+	scopeIDs := g.ScopeIDs
+	if scopeIDs == nil {
+		scopeIDs = []uuid.UUID{}
+	}
+	scopeTags := g.ScopeTags
+	if scopeTags == nil {
+		scopeTags = map[string]string{}
+	}
+	return grantView{
+		ID:           g.ID,
+		SubjectID:    g.SubjectID,
+		Actions:      g.Actions,
+		ScopeType:    g.ScopeType,
+		ScopeIDs:     scopeIDs,
+		ScopeTags:    scopeTags,
+		AccountAlias: g.AccountAlias,
+		Effect:       g.Effect,
+	}
+}
+
+// decodeJSON 解析请求体，失败时写回 400
+func decodeJSON(w http.ResponseWriter, r *http.Request, dst any) bool {
+	if err := json.NewDecoder(r.Body).Decode(dst); err != nil {
+		http.Error(w, "invalid request body", http.StatusBadRequest)
+		return false
+	}
+	return true
+}
+
+// pathUUID 解析路径参数 id，失败时写回 400
+func pathUUID(w http.ResponseWriter, r *http.Request) (uuid.UUID, bool) {
+	id, err := uuid.Parse(r.PathValue("id"))
+	if err != nil {
+		http.Error(w, "invalid id", http.StatusBadRequest)
+		return uuid.Nil, false
+	}
+	return id, true
+}
+
+// queryUUID 解析可选查询参数，缺失时返回 uuid.Nil
+func queryUUID(w http.ResponseWriter, r *http.Request, key string) (uuid.UUID, bool) {
+	raw := r.URL.Query().Get(key)
+	if raw == "" {
+		return uuid.Nil, true
+	}
+	id, err := uuid.Parse(raw)
+	if err != nil {
+		http.Error(w, "invalid "+key, http.StatusBadRequest)
+		return uuid.Nil, false
+	}
+	return id, true
+}
+
+// writeInventoryErr 把领域错误映射为 HTTP 状态码
+func writeInventoryErr(w http.ResponseWriter, err error) {
+	switch {
+	case errors.Is(err, inventory.ErrInvalid):
+		http.Error(w, err.Error(), http.StatusBadRequest)
+	case errors.Is(err, inventory.ErrNotFound):
+		http.Error(w, "not found", http.StatusNotFound)
+	case errors.Is(err, inventory.ErrConflict):
+		http.Error(w, err.Error(), http.StatusConflict)
+	default:
+		http.Error(w, "internal server error", http.StatusInternalServerError)
+	}
+}

@@ -1,0 +1,115 @@
+// 文件名: model.go
+// 描述: inventory 领域模型与存储接口
+// 作者: 江超欢
+// 创建日期: 2026-12-11
+package inventory
+
+import (
+	"context"
+	"errors"
+	"time"
+
+	"github.com/google/uuid"
+
+	"github.com/coreops/coreops/internal/rbac"
+)
+
+// inventory 相关错误
+var (
+	// ErrInvalid 入参校验失败
+	ErrInvalid = errors.New("参数不合法")
+	// ErrNotFound 资源不存在
+	ErrNotFound = errors.New("资源不存在")
+	// ErrConflict 唯一约束冲突
+	ErrConflict = errors.New("资源已存在")
+)
+
+// Site 站点
+type Site struct {
+	ID          uuid.UUID `json:"id"`
+	Name        string    `json:"name"`
+	Description string    `json:"description"`
+}
+
+// Node 控制节点
+type Node struct {
+	ID         uuid.UUID  `json:"id"`
+	SiteID     uuid.UUID  `json:"site_id"`
+	Name       string     `json:"name"`
+	Status     string     `json:"status"`
+	Version    string     `json:"version"`
+	LastSeenAt *time.Time `json:"last_seen_at,omitempty"`
+}
+
+// Host 主机元信息
+type Host struct {
+	ID        uuid.UUID         `json:"id"`
+	NodeID    uuid.UUID         `json:"node_id"`
+	Name      string            `json:"name"`
+	Address   string            `json:"address"`
+	Port      int               `json:"port"`
+	OS        string            `json:"os"`
+	DomainID  *uuid.UUID        `json:"domain_id,omitempty"`
+	Tags      map[string]string `json:"tags"`
+	CreatedAt time.Time         `json:"created_at"`
+	UpdatedAt time.Time         `json:"updated_at"`
+}
+
+// HostAccount 主机账户元信息；凭据只存密文且不对外输出
+type HostAccount struct {
+	HostID               uuid.UUID `json:"host_id"`
+	Alias                string    `json:"alias"`
+	Username             string    `json:"username"`
+	AuthType             string    `json:"auth_type"`
+	CredentialCiphertext []byte    `json:"-"`
+	UpdatedAt            time.Time `json:"updated_at"`
+}
+
+// Domain 业务域
+type Domain struct {
+	ID     uuid.UUID  `json:"id"`
+	Name   string     `json:"name"`
+	SiteID *uuid.UUID `json:"site_id,omitempty"`
+}
+
+// HostFilter 主机筛选条件；Tag 为 k=v，Query 对名称与地址做大小写不敏感匹配
+type HostFilter struct {
+	NodeID   uuid.UUID
+	DomainID uuid.UUID
+	Tag      string
+	Query    string
+}
+
+// Store inventory 持久化接口
+type Store interface {
+	// ListSites 列出全部站点
+	ListSites(ctx context.Context) ([]Site, error)
+	// CreateSite 创建站点
+	CreateSite(ctx context.Context, name, desc string) (Site, error)
+	// ListNodes 列出节点，siteID 为 uuid.Nil 时返回全部
+	ListNodes(ctx context.Context, siteID uuid.UUID) ([]Node, error)
+	// CreateNode 在站点下创建节点
+	CreateNode(ctx context.Context, siteID uuid.UUID, name string) (Node, error)
+	// ListHosts 按筛选条件列出主机
+	ListHosts(ctx context.Context, f HostFilter) ([]Host, error)
+	// GetHost 按 ID 查询主机
+	GetHost(ctx context.Context, id uuid.UUID) (Host, error)
+	// CreateHost 创建主机
+	CreateHost(ctx context.Context, h Host) (Host, error)
+	// UpdateHost 更新主机
+	UpdateHost(ctx context.Context, h Host) (Host, error)
+	// DeleteHost 删除主机
+	DeleteHost(ctx context.Context, id uuid.UUID) error
+	// UpsertHostAccount 写入或覆盖主机账户
+	UpsertHostAccount(ctx context.Context, a HostAccount) error
+	// ListHostAccounts 列出主机账户；不返回凭据密文以外的敏感字段
+	ListHostAccounts(ctx context.Context, hostID uuid.UUID) ([]HostAccount, error)
+	// ListDomains 列出全部业务域
+	ListDomains(ctx context.Context) ([]Domain, error)
+	// CreateDomain 创建业务域，siteID 可为空
+	CreateDomain(ctx context.Context, name string, siteID *uuid.UUID) (Domain, error)
+	// ListGrantsForUser 列出用户的授权
+	ListGrantsForUser(ctx context.Context, userID uuid.UUID) ([]rbac.Grant, error)
+	// CreateGrant 创建授权
+	CreateGrant(ctx context.Context, g rbac.Grant) (rbac.Grant, error)
+}

@@ -1,0 +1,140 @@
+// 文件名: service.go
+// 描述: inventory 服务层，负责主机、账户与授权的入参校验
+// 作者: 江超欢
+// 创建日期: 2026-12-11
+package inventory
+
+import (
+	"context"
+	"fmt"
+	"strings"
+
+	"github.com/google/uuid"
+
+	"github.com/coreops/coreops/internal/rbac"
+)
+
+// Service 包装存储，在信任边界做校验并统一错误语义
+type Service struct {
+	store Store
+}
+
+// NewService 构造 inventory 服务
+func NewService(store Store) *Service {
+	return &Service{store: store}
+}
+
+// CreateHost 校验并创建主机
+func (s *Service) CreateHost(ctx context.Context, h Host) (Host, error) {
+	if err := validateHost(h); err != nil {
+		return Host{}, err
+	}
+	h.OS = defaultOS(h.OS)
+	host, err := s.store.CreateHost(ctx, h)
+	if err != nil {
+		return Host{}, fmt.Errorf("创建主机: %w", err)
+	}
+	return host, nil
+}
+
+// UpdateHost 校验并更新主机
+func (s *Service) UpdateHost(ctx context.Context, h Host) (Host, error) {
+	if err := validateHost(h); err != nil {
+		return Host{}, err
+	}
+	h.OS = defaultOS(h.OS)
+	host, err := s.store.UpdateHost(ctx, h)
+	if err != nil {
+		return Host{}, fmt.Errorf("更新主机: %w", err)
+	}
+	return host, nil
+}
+
+// ListHosts 校验筛选条件后查询主机
+func (s *Service) ListHosts(ctx context.Context, f HostFilter) ([]Host, error) {
+	if f.Tag != "" {
+		if _, _, ok := splitTag(f.Tag); !ok {
+			return nil, fmt.Errorf("%w: tag 需为 k=v", ErrInvalid)
+		}
+	}
+	hosts, err := s.store.ListHosts(ctx, f)
+	if err != nil {
+		return nil, fmt.Errorf("查询主机: %w", err)
+	}
+	return hosts, nil
+}
+
+// UpsertHostAccount 校验账户别名后写入或覆盖
+func (s *Service) UpsertHostAccount(ctx context.Context, a HostAccount) error {
+	if strings.TrimSpace(a.Alias) == "" {
+		return fmt.Errorf("%w: 账户别名不能为空", ErrInvalid)
+	}
+	if err := s.store.UpsertHostAccount(ctx, a); err != nil {
+		return fmt.Errorf("写入主机账户: %w", err)
+	}
+	return nil
+}
+
+// CreateGrant 校验授权边界后写入
+// tag 范围必须带非空 scope_tags，避免存入任何资源都匹配不到的无效授权
+func (s *Service) CreateGrant(ctx context.Context, g rbac.Grant) (rbac.Grant, error) {
+	if g.SubjectID == uuid.Nil {
+		return rbac.Grant{}, fmt.Errorf("%w: subject_id 不能为空", ErrInvalid)
+	}
+	if len(g.Actions) == 0 {
+		return rbac.Grant{}, fmt.Errorf("%w: actions 不能为空", ErrInvalid)
+	}
+	switch g.ScopeType {
+	case "global":
+	case "domain", "host":
+		if len(g.ScopeIDs) == 0 {
+			return rbac.Grant{}, fmt.Errorf("%w: %s 范围需要 scope_ids", ErrInvalid, g.ScopeType)
+		}
+	case "tag":
+		if len(g.ScopeTags) == 0 {
+			return rbac.Grant{}, fmt.Errorf("%w: tag 范围需要 scope_tags", ErrInvalid)
+		}
+	default:
+		return rbac.Grant{}, fmt.Errorf("%w: 未知的 scope_type %q", ErrInvalid, g.ScopeType)
+	}
+	if g.Effect == "" {
+		g.Effect = "allow"
+	}
+	if g.Effect != "allow" && g.Effect != "deny" {
+		return rbac.Grant{}, fmt.Errorf("%w: 未知的 effect %q", ErrInvalid, g.Effect)
+	}
+
+	grant, err := s.store.CreateGrant(ctx, g)
+	if err != nil {
+		return rbac.Grant{}, fmt.Errorf("创建授权: %w", err)
+	}
+	return grant, nil
+}
+
+// validateHost 校验主机必填字段：地址非空、端口 1–65535
+func validateHost(h Host) error {
+	if strings.TrimSpace(h.Address) == "" {
+		return fmt.Errorf("%w: 地址不能为空", ErrInvalid)
+	}
+	if h.Port < 1 || h.Port > 65535 {
+		return fmt.Errorf("%w: 端口需在 1-65535 之间", ErrInvalid)
+	}
+	return nil
+}
+
+// defaultOS 未指定操作系统时按 Linux 处理
+func defaultOS(os string) string {
+	if os == "" {
+		return "linux"
+	}
+	return os
+}
+
+// splitTag 把 k=v 拆成键值，任一侧为空视为非法
+func splitTag(tag string) (string, string, bool) {
+	k, v, ok := strings.Cut(tag, "=")
+	if !ok || k == "" || v == "" {
+		return "", "", false
+	}
+	return k, v, true
+}
