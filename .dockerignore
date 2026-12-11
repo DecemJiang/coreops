@@ -1,0 +1,7 @@
+# 构建镜像时不需要的本地文件
+.git
+.superpowers
+bin
+data
+web/node_modules
+web/dist

@@ -1,0 +1,48 @@
+# 文件名: docker-compose.yml
+# 描述: 冒烟测试编排：PostgreSQL、测试 SSH 服务与中心节点；控制节点由 e2e 测试自行拉起
+# 作者: 江超欢
+# 创建日期: 2026-12-11
+services:
+  postgres:
+    image: postgres:16
+    environment:
+      POSTGRES_USER: coreops
+      POSTGRES_PASSWORD: coreops
+      POSTGRES_DB: coreops
+    ports:
+      - "5432:5432"
+    volumes:
+      - coreops-pg:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U coreops -d coreops"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+  sshd:
+    build: ./deploy/sshd
+    ports:
+      - "2222:2222"
+
+  center:
+    build: .
+    environment:
+      COREOPS_LISTEN: ":8443"
+      COREOPS_DATABASE_URL: "postgres://coreops:coreops@postgres:5432/coreops?sslmode=disable"
+      COREOPS_DATA_DIR: "/data"
+      COREOPS_TLS_CERT: "/certs/server.crt"
+      COREOPS_TLS_KEY: "/certs/server.key"
+      COREOPS_BOOTSTRAP_ADMIN_USER: "admin"
+      COREOPS_BOOTSTRAP_ADMIN_PASSWORD: "admin-pass"
+    volumes:
+      - ./data/tls:/certs:ro
+      - coreops-center:/data
+    ports:
+      - "8443:8443"
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+volumes:
+  coreops-pg:
+  coreops-center:

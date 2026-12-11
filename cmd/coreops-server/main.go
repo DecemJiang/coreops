@@ -29,6 +29,10 @@ func main() {
 	if err := db.Migrate(ctx, pool); err != nil {
 		log.Fatalf("执行数据库迁移失败: %v", err)
 	}
+	// 首次启动没有用户时按环境变量创建管理员，便于完成首次登录
+	if err := ensureBootstrapAdmin(ctx, pool); err != nil {
+		log.Fatalf("初始化管理员失败: %v", err)
+	}
 
 	srv, err := server.New(cfg, server.Deps{Pool: pool})
 	if err != nil {
