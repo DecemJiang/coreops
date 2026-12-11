@@ -76,6 +76,8 @@ type Agent struct {
 
 	// termMu 串行化终端会话表读写
 	termMu sync.Mutex
+	// termGen 隧道连接代号；换代后旧连接上迟到的打开结果会被丢弃
+	termGen uint64
 	// terminals 当前隧道连接上的终端会话，按 session_id 索引
 	terminals map[string]*terminalSession
 
@@ -164,6 +166,8 @@ func (a *Agent) session(ctx context.Context) (registered bool, err error) {
 	defer conn.Close()
 	// 连接结束时关闭该连接上的全部终端，避免 shell 泄漏
 	defer a.closeTerminals()
+	// 新连接换代，清空上一连接遗留的会话表
+	a.beginTerminals()
 	// ctx 取消时关闭连接，让阻塞的读循环尽快返回
 	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
 	defer stop()

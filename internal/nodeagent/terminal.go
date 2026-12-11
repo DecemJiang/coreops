@@ -71,10 +71,11 @@ func isTerminalFrame(typ string) bool {
 }
 
 // handleTerminal 按帧类型处理终端请求；send 用于回写节点帧
+// terminal_open 放到独立协程执行，避免 SSH 握手阻塞隧道读循环
 func (a *Agent) handleTerminal(send func(tunnel.Envelope) error, env tunnel.Envelope) {
 	switch env.Type {
 	case tunnel.TypeTerminalOpen:
-		a.openTerminal(send, env)
+		go a.openTerminal(a.currentTermGen(), send, env)
 	case tunnel.TypeTerminalData:
 		a.writeTerminal(send, env)
 	case tunnel.TypeTerminalResize:
@@ -85,7 +86,7 @@ func (a *Agent) handleTerminal(send func(tunnel.Envelope) error, env tunnel.Enve
 }
 
 // openTerminal 解密凭据、建立 SSH 连接与 shell，成功后回 terminal_opened 并开始转发输出
-func (a *Agent) openTerminal(send func(tunnel.Envelope) error, env tunnel.Envelope) {
+func (a *Agent) openTerminal(gen uint64, send func(tunnel.Envelope) error, env tunnel.Envelope) {
 	var req terminalOpenPayload
 	if err := json.Unmarshal(env.Payload, &req); err != nil {
 		a.replyTerminalError(send, env.ID, req.SessionID, "invalid_open", "终端打开载荷非法")
@@ -137,13 +138,21 @@ func (a *Agent) openTerminal(send func(tunnel.Envelope) error, env tunnel.Envelo
 
 	ts := &terminalSession{client: client, shell: shell}
 	a.termMu.Lock()
-	// 同一会话 ID 重复打开时先收掉旧会话，避免两路输出共用 ID
-	old := a.terminals[req.SessionID]
+	// 隧道已换代：本次打开属于旧连接，直接丢弃，避免把 shell 挂到新连接上
+	if a.termGen != gen {
+		a.termMu.Unlock()
+		ts.once.Do(ts.closeConns)
+		return
+	}
+	// 同一会话 ID 已有活动连接时拒绝重复打开，不改动现有会话
+	if _, exists := a.terminals[req.SessionID]; exists {
+		a.termMu.Unlock()
+		ts.once.Do(ts.closeConns)
+		a.replyTerminalError(send, env.ID, req.SessionID, "duplicate_session", "终端会话已存在")
+		return
+	}
 	a.terminals[req.SessionID] = ts
 	a.termMu.Unlock()
-	if old != nil {
-		a.finishTerminal(nil, req.SessionID, old, false)
-	}
 
 	// terminal_opened 必须回显请求 ID 且不带 session_id，中心据此把响应交给等待方
 	if err := send(tunnel.Envelope{Type: tunnel.TypeTerminalOpened, ID: env.ID}); err != nil {
@@ -235,6 +244,29 @@ func (a *Agent) lookupTerminal(id string) *terminalSession {
 	return a.terminals[id]
 }
 
+// currentTermGen 读取当前隧道连接代号，用于丢弃旧连接上迟到的打开结果
+func (a *Agent) currentTermGen() uint64 {
+	a.termMu.Lock()
+	defer a.termMu.Unlock()
+	return a.termGen
+}
+
+// beginTerminals 为新隧道连接换代并清空会话表
+func (a *Agent) beginTerminals() {
+	a.termMu.Lock()
+	defer a.termMu.Unlock()
+	a.termGen++
+	a.terminals = make(map[string]*terminalSession)
+}
+
+// closeConns 关闭 shell 与 SSH 连接，不处理会话表与退出帧
+func (ts *terminalSession) closeConns() {
+	_ = ts.shell.Close()
+	if ts.client != nil {
+		_ = ts.client.Close()
+	}
+}
+
 // finishTerminal 收尾会话：移出会话表、关闭 shell 与 SSH 连接，按需发 terminal_exit；
 // sync.Once 保证关闭与退出帧只发生一次
 func (a *Agent) finishTerminal(send func(tunnel.Envelope) error, id string, ts *terminalSession, notify bool) {
@@ -245,10 +277,7 @@ func (a *Agent) finishTerminal(send func(tunnel.Envelope) error, id string, ts *
 		}
 		a.termMu.Unlock()
 
-		_ = ts.shell.Close()
-		if ts.client != nil {
-			_ = ts.client.Close()
-		}
+		ts.closeConns()
 		if notify && send != nil {
 			if err := send(tunnel.Envelope{Type: tunnel.TypeTerminalExit, SessionID: id}); err != nil {
 				log.Printf("节点终端 %s 退出帧发送失败: %v", id, err)
@@ -257,20 +286,16 @@ func (a *Agent) finishTerminal(send func(tunnel.Envelope) error, id string, ts *
 	})
 }
 
-// closeTerminals 隧道断开时关闭全部终端，避免旧连接的 shell 泄漏
+// closeTerminals 隧道断开时换代并关闭全部终端，避免旧连接的 shell 泄漏
 func (a *Agent) closeTerminals() {
 	a.termMu.Lock()
+	a.termGen++
 	sessions := a.terminals
 	a.terminals = make(map[string]*terminalSession)
 	a.termMu.Unlock()
 
 	for _, ts := range sessions {
-		ts.once.Do(func() {
-			_ = ts.shell.Close()
-			if ts.client != nil {
-				_ = ts.client.Close()
-			}
-		})
+		ts.once.Do(ts.closeConns)
 	}
 }
 

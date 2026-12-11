@@ -14,6 +14,7 @@ import (
 	"fmt"
 	"net"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -47,14 +48,14 @@ func startTerminalEchoServer(t *testing.T, password string) (string, int) {
 }
 
 // encodeTerminalOpen 组装 terminal_open 帧，凭据用节点公钥按 RSA-OAEP SHA-256 加密
-func encodeTerminalOpen(t *testing.T, pub *rsa.PublicKey, host string, port int, password string) tunnel.Envelope {
+func encodeTerminalOpen(t *testing.T, pub *rsa.PublicKey, reqID, sessionID, host string, port int, password string) tunnel.Envelope {
 	t.Helper()
 	ciphertext, err := rsa.EncryptOAEP(sha256.New(), rand.Reader, pub, []byte(password), nil)
 	if err != nil {
 		t.Fatalf("加密测试凭据: %v", err)
 	}
 	payload, err := json.Marshal(map[string]any{
-		"session_id":     "sess-1",
+		"session_id":     sessionID,
 		"address":        host,
 		"port":           port,
 		"username":       "tester",
@@ -65,7 +66,41 @@ func encodeTerminalOpen(t *testing.T, pub *rsa.PublicKey, host string, port int,
 	if err != nil {
 		t.Fatalf("编码 terminal_open 载荷: %v", err)
 	}
-	return tunnel.Envelope{Type: tunnel.TypeTerminalOpen, ID: "req-1", SessionID: "sess-1", Payload: payload}
+	return tunnel.Envelope{Type: tunnel.TypeTerminalOpen, ID: reqID, SessionID: sessionID, Payload: payload}
+}
+
+// startBlackhole 启动只接受连接、不做 SSH 握手的服务端，模拟握手卡住的主机
+func startBlackhole(t *testing.T) (string, int) {
+	t.Helper()
+	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("监听黑洞服务端: %v", err)
+	}
+	var (
+		mu    sync.Mutex
+		conns []net.Conn
+	)
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			mu.Lock()
+			conns = append(conns, conn)
+			mu.Unlock()
+		}
+	}()
+	t.Cleanup(func() {
+		_ = ln.Close()
+		mu.Lock()
+		defer mu.Unlock()
+		for _, conn := range conns {
+			_ = conn.Close()
+		}
+	})
+	addr := ln.Addr().(*net.TCPAddr)
+	return addr.IP.String(), addr.Port
 }
 
 // waitFrame 在超时内等待指定类型的帧
@@ -81,6 +116,127 @@ func waitFrame(t *testing.T, frames <-chan tunnel.Envelope, typ string) tunnel.E
 		case <-deadline:
 			t.Fatalf("5s 内未收到 %s 帧", typ)
 		}
+	}
+}
+
+// waitData 在超时内读取指定会话的终端数据，直到出现期望内容
+func waitData(t *testing.T, frames <-chan tunnel.Envelope, sessionID, want string, timeout time.Duration) {
+	t.Helper()
+	deadline := time.After(timeout)
+	var got strings.Builder
+	for !strings.Contains(got.String(), want) {
+		select {
+		case env := <-frames:
+			if env.Type != tunnel.TypeTerminalData || env.SessionID != sessionID {
+				continue
+			}
+			var payload struct {
+				Data string `json:"data"`
+			}
+			if err := json.Unmarshal(env.Payload, &payload); err != nil {
+				t.Fatalf("解析终端数据: %v", err)
+			}
+			raw, err := base64.StdEncoding.DecodeString(payload.Data)
+			if err != nil {
+				t.Fatalf("解码终端数据: %v", err)
+			}
+			got.Write(raw)
+		case <-deadline:
+			t.Fatalf("超时未读到 %q，已收到 %q", want, got.String())
+		}
+	}
+}
+
+// TestSlowOpenDoesNotBlockOtherSessions 验证一个卡住的 SSH 握手不会阻塞其他终端的数据处理
+func TestSlowOpenDoesNotBlockOtherSessions(t *testing.T) {
+	const password = "terminal-secret"
+	echoHost, echoPort := startTerminalEchoServer(t, password)
+	blackholeHost, blackholePort := startBlackhole(t)
+
+	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatalf("生成节点凭据密钥: %v", err)
+	}
+	agent := &Agent{encPriv: key, terminals: make(map[string]*terminalSession)}
+	frames := make(chan tunnel.Envelope, 64)
+	send := func(env tunnel.Envelope) error {
+		frames <- env
+		return nil
+	}
+
+	// 会话 A 连到不做握手的服务端：分发必须立即返回，真正的握手在后台等待超时
+	start := time.Now()
+	agent.handleTerminal(send, encodeTerminalOpen(t, &key.PublicKey, "req-a", "sess-a", blackholeHost, blackholePort, password))
+	if elapsed := time.Since(start); elapsed > 500*time.Millisecond {
+		t.Fatalf("terminal_open 分发耗时 %v，阻塞了隧道读循环", elapsed)
+	}
+
+	// 会话 B 正常建链并在 A 仍卡住时完成一次数据往返
+	agent.handleTerminal(send, encodeTerminalOpen(t, &key.PublicKey, "req-b", "sess-b", echoHost, echoPort, password))
+	opened := waitFrame(t, frames, tunnel.TypeTerminalOpened)
+	if opened.ID != "req-b" {
+		t.Fatalf("terminal_opened ID = %q, 期望 req-b", opened.ID)
+	}
+
+	dataPayload, err := json.Marshal(map[string]string{"data": base64.StdEncoding.EncodeToString([]byte("b\n"))})
+	if err != nil {
+		t.Fatalf("编码终端数据: %v", err)
+	}
+	agent.handleTerminal(send, tunnel.Envelope{Type: tunnel.TypeTerminalData, SessionID: "sess-b", Payload: dataPayload})
+	waitData(t, frames, "sess-b", "echo:b", 2*time.Second)
+
+	t.Cleanup(agent.closeTerminals)
+}
+
+// TestDuplicateOpenRejected 验证同一 session_id 重复打开返回错误且不影响已存在的会话
+func TestDuplicateOpenRejected(t *testing.T) {
+	const password = "terminal-secret"
+	host, port := startTerminalEchoServer(t, password)
+
+	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatalf("生成节点凭据密钥: %v", err)
+	}
+	agent := &Agent{encPriv: key, terminals: make(map[string]*terminalSession)}
+	t.Cleanup(agent.closeTerminals)
+	frames := make(chan tunnel.Envelope, 64)
+	send := func(env tunnel.Envelope) error {
+		frames <- env
+		return nil
+	}
+
+	agent.handleTerminal(send, encodeTerminalOpen(t, &key.PublicKey, "req-1", "sess-1", host, port, password))
+	if opened := waitFrame(t, frames, tunnel.TypeTerminalOpened); opened.ID != "req-1" {
+		t.Fatalf("terminal_opened ID = %q, 期望 req-1", opened.ID)
+	}
+
+	agent.handleTerminal(send, encodeTerminalOpen(t, &key.PublicKey, "req-dup", "sess-1", host, port, password))
+	dup := waitFrame(t, frames, tunnel.TypeError)
+	if dup.ID != "req-dup" {
+		t.Fatalf("重复打开错误帧 ID = %q, 期望 req-dup", dup.ID)
+	}
+	if dup.SessionID != "" {
+		t.Fatalf("重复打开错误帧不应带 session_id，实际 %q", dup.SessionID)
+	}
+	var info terminalErrorPayload
+	if err := json.Unmarshal(dup.Payload, &info); err != nil {
+		t.Fatalf("解析错误载荷: %v", err)
+	}
+	if info.Code != "duplicate_session" {
+		t.Fatalf("错误码 = %q, 期望 duplicate_session", info.Code)
+	}
+
+	// 原会话仍可用：能收发数据且关闭后正常退出
+	dataPayload, err := json.Marshal(map[string]string{"data": base64.StdEncoding.EncodeToString([]byte("ok\n"))})
+	if err != nil {
+		t.Fatalf("编码终端数据: %v", err)
+	}
+	agent.handleTerminal(send, tunnel.Envelope{Type: tunnel.TypeTerminalData, SessionID: "sess-1", Payload: dataPayload})
+	waitData(t, frames, "sess-1", "echo:ok", 5*time.Second)
+
+	agent.handleTerminal(send, tunnel.Envelope{Type: tunnel.TypeTerminalClose, SessionID: "sess-1"})
+	if exit := waitFrame(t, frames, tunnel.TypeTerminalExit); exit.SessionID != "sess-1" {
+		t.Fatalf("terminal_exit session_id = %q, 期望 sess-1", exit.SessionID)
 	}
 }
 
@@ -145,7 +301,7 @@ func TestTerminalOpenShellRoundTrip(t *testing.T) {
 		return nil
 	}
 
-	agent.handleTerminal(send, encodeTerminalOpen(t, &key.PublicKey, host, port, password))
+	agent.handleTerminal(send, encodeTerminalOpen(t, &key.PublicKey, "req-1", "sess-1", host, port, password))
 
 	opened := waitFrame(t, frames, tunnel.TypeTerminalOpened)
 	if opened.ID != "req-1" {
