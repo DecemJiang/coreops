@@ -13,6 +13,8 @@ export interface WebSocketLike {
   onmessage: ((ev: MessageEvent) => void) | null
   onerror: ((ev: Event) => void) | null
   onclose: ((ev: CloseEvent) => void) | null
+  // readyState 用于在握手完成前拦截发送，避免 InvalidStateError
+  readyState: number
 }
 
 // TerminalFrame 中心转发的隧道帧；错误码可能在 payload.code 或帧顶层 code
@@ -24,6 +26,9 @@ interface TerminalFrame {
 
 // defaultError 服务端未给出错误码时的兜底提示
 const defaultError = "connection_error"
+
+// wsOpen 对应 WebSocket.OPEN；握手完成前不发送任何帧
+const wsOpen = 1
 
 /**
  * TerminalSocket 终端连接封装
@@ -58,17 +63,11 @@ export class TerminalSocket {
 
   // send 把键盘输入编码为 base64 后发出
   send(data: string): void {
-    if (this.failed) {
-      return
-    }
     this.write("terminal_data", { data: encodeBase64(data) })
   }
 
   // resize 发送终端窗口尺寸
   resize(cols: number, rows: number): void {
-    if (this.failed) {
-      return
-    }
     this.write("terminal_resize", { cols, rows })
   }
 
@@ -88,8 +87,8 @@ export class TerminalSocket {
       return
     }
     if (frame.type === "terminal_data" && frame.payload?.data) {
-      // shortcut: 帧内解码为字符串后写入 xterm，若多字节字符跨帧出现乱码，改为向 xterm 传 Uint8Array
-      this.dataHandler(this.decoder.decode(decodeBase64(frame.payload.data)))
+      // stream: true 保留帧尾不完整的 UTF-8 序列，与下一帧拼接后再输出
+      this.dataHandler(this.decoder.decode(decodeBase64(frame.payload.data), { stream: true }))
       return
     }
     if (frame.type === "error") {
@@ -102,8 +101,11 @@ export class TerminalSocket {
     }
   }
 
-  // write 统一的帧组装与发送
+  // write 统一的帧组装与发送；连接未 OPEN 或已失败时丢弃
   private write(type: string, payload: unknown): void {
+    if (this.failed || this.socket.readyState !== wsOpen) {
+      return
+    }
     this.socket.send(JSON.stringify({ type, payload }))
   }
 

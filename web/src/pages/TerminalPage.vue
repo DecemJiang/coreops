@@ -30,6 +30,8 @@ let socket: TerminalSocket | null = null
 let terminal: Terminal | null = null
 let fitAddon: FitAddon | null = null
 let observer: ResizeObserver | null = null
+// fitFrame 合并连续的尺寸变化，避免拖拽窗口时每像素都 fit 并发送 resize
+let fitFrame = 0
 
 // socketURL 按当前页面地址拼出同源 WebSocket 地址；会话 Cookie 由浏览器自动携带
 function socketURL(cols: number, rows: number): string {
@@ -69,12 +71,16 @@ onMounted(() => {
   // 尺寸变化（窗口或容器）都同步给节点，fit 后会触发该回调
   terminal.onResize(({ cols, rows }) => socket?.resize(cols, rows))
 
-  observer = new ResizeObserver(() => fitAddon?.fit())
+  observer = new ResizeObserver(() => {
+    cancelAnimationFrame(fitFrame)
+    fitFrame = requestAnimationFrame(() => fitAddon?.fit())
+  })
   observer.observe(el)
   terminal.focus()
 })
 
 onBeforeUnmount(() => {
+  cancelAnimationFrame(fitFrame)
   observer?.disconnect()
   socket?.close()
   terminal?.dispose()

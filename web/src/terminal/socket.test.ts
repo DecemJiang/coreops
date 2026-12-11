@@ -14,6 +14,9 @@ class FakeWebSocket implements WebSocketLike {
   onerror: ((ev: Event) => void) | null = null
   onclose: ((ev: CloseEvent) => void) | null = null
 
+  // readyState 默认 OPEN；测试可传 0 模拟连接尚未建立
+  constructor(public readyState = 1) {}
+
   send(data: string): void {
     this.sent.push(data)
   }
@@ -82,6 +85,28 @@ describe("TerminalSocket", () => {
     socket.resize(120, 40)
 
     expect(JSON.parse(ws.sent[0])).toEqual({ type: "terminal_resize", payload: { cols: 120, rows: 40 } })
+  })
+
+  it("跨帧的多字节字符拼接后渲染为完整字符", () => {
+    const { ws, socket } = connect()
+    const chunks: string[] = []
+    socket.onData((data) => chunks.push(data))
+
+    // "你" = 5L2g，按字节拆分后编码为 5L0= 与 oA== 两帧，模拟 UTF-8 序列被帧边界截断
+    ws.receive({ type: "terminal_data", payload: { data: "5L0=" } })
+    ws.receive({ type: "terminal_data", payload: { data: "oA==" } })
+
+    expect(chunks.join("")).toBe("你")
+    expect(chunks.join("")).not.toContain("\uFFFD")
+  })
+
+  it("连接尚未 OPEN 时发送输入与尺寸不抛错", () => {
+    const ws = new FakeWebSocket(0)
+    const socket = new TerminalSocket("ws://example/api/hosts/1/terminal?account=root", () => ws)
+
+    expect(() => socket.send("a")).not.toThrow()
+    expect(() => socket.resize(80, 24)).not.toThrow()
+    expect(ws.sent).toHaveLength(0)
   })
 
   it("出错后不再发送输入，且只上报一次错误", () => {
