@@ -18,6 +18,7 @@ import (
 	"github.com/coreops/coreops/internal/auth"
 	"github.com/coreops/coreops/internal/db"
 	"github.com/coreops/coreops/internal/inventory"
+	"github.com/coreops/coreops/internal/nodes"
 )
 
 // TestSensitiveActionAbortsWhenAuditFails 校验审计写库失败时删除主机返回 500 且主机仍在
@@ -153,6 +154,11 @@ func TestSuccessfulWritesAppendAudit(t *testing.T) {
 	cookie := newTestSession(t, sessions, adminID)
 	mux := http.NewServeMux()
 	NewInventory(store, audit.New(pool)).Register(mux, sessions)
+	nodeCA, err := nodes.LoadOrCreateCA(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	NewNodes(nodes.NewRegistry(pool, nodeCA), nodeCA, store, audit.New(pool)).Register(mux, sessions)
 
 	accountBody := fmt.Sprintf(`{"alias":"app","username":"app","auth_type":"password","ciphertext_b64":%q}`,
 		base64.StdEncoding.EncodeToString([]byte("cipher")))

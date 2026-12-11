@@ -30,6 +30,10 @@ type Config struct {
 	LDAPBindPassword string
 	// LDAPUserFilter LDAP 用户过滤条件，%s 处替换为用户名，默认 (uid=%s)
 	LDAPUserFilter string
+	// TLSCert HTTPS 证书路径；为空时不启用 TLS（M1 后续任务使用）
+	TLSCert string
+	// TLSKey HTTPS 私钥路径；为空时不启用 TLS（M1 后续任务使用）
+	TLSKey string
 }
 
 // Load 从环境变量加载配置，必填项缺失或格式非法时返回错误
@@ -44,6 +48,9 @@ func Load() (Config, error) {
 		LDAPBindDN:       os.Getenv("COREOPS_LDAP_BIND_DN"),
 		LDAPBindPassword: os.Getenv("COREOPS_LDAP_BIND_PASSWORD"),
 		LDAPUserFilter:   getenv("COREOPS_LDAP_USER_FILTER", "(uid=%s)"),
+
+		TLSCert: os.Getenv("COREOPS_TLS_CERT"),
+		TLSKey:  os.Getenv("COREOPS_TLS_KEY"),
 	}
 
 	// 数据库地址没有合理默认值，缺失时直接拒绝启动

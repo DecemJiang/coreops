@@ -30,7 +30,10 @@ func main() {
 		log.Fatalf("执行数据库迁移失败: %v", err)
 	}
 
-	srv := server.New(cfg, server.Deps{Pool: pool})
+	srv, err := server.New(cfg, server.Deps{Pool: pool})
+	if err != nil {
+		log.Fatalf("构造 HTTP 服务失败: %v", err)
+	}
 	log.Printf("中心节点监听 %s", srv.Addr)
 	if err := srv.ListenAndServe(); err != nil {
 		log.Fatalf("HTTP 服务退出: %v", err)

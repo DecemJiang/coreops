@@ -5,7 +5,9 @@
 package server
 
 import (
+	"fmt"
 	"net/http"
+	"path/filepath"
 
 	"github.com/jackc/pgx/v5/pgxpool"
 
@@ -14,6 +16,7 @@ import (
 	"github.com/coreops/coreops/internal/config"
 	"github.com/coreops/coreops/internal/httpapi"
 	"github.com/coreops/coreops/internal/inventory"
+	"github.com/coreops/coreops/internal/nodes"
 )
 
 // Deps 服务运行依赖；Pool 为空时只注册健康检查
@@ -22,7 +25,7 @@ type Deps struct {
 }
 
 // New 根据配置与依赖构造 HTTP 服务
-func New(cfg config.Config, deps Deps) *http.Server {
+func New(cfg config.Config, deps Deps) (*http.Server, error) {
 	mux := http.NewServeMux()
 	// 健康检查供负载均衡与容器探针使用，固定返回 ok
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
@@ -31,6 +34,11 @@ func New(cfg config.Config, deps Deps) *http.Server {
 	})
 
 	if deps.Pool != nil {
+		// 节点 CA 首次启动生成，之后复用 <DataDir>/ca 下的证书与私钥
+		nodeCA, err := nodes.LoadOrCreateCA(filepath.Join(cfg.DataDir, "ca"))
+		if err != nil {
+			return nil, fmt.Errorf("加载节点 CA: %w", err)
+		}
 		sessions := auth.NewSessions(deps.Pool, cfg.SessionTTL)
 		local := auth.NewLocal(auth.NewPGUserStore(deps.Pool))
 		// 配置了 LDAP 时叠加 LDAP 认证，本地账号仍可保底登录
@@ -52,10 +60,13 @@ func New(cfg config.Config, deps Deps) *http.Server {
 		mux.Handle("GET /api/me", httpapi.RequireUser(sessions)(http.HandlerFunc(httpapi.Me)))
 		// inventory 路由全部要求登录，写操作的权限判定在 handler 内经 rbac 完成
 		httpapi.NewInventory(inventory.NewPGStore(deps.Pool), auditor).Register(mux, sessions)
+		// 节点创建与注册换证：创建走 inventory:manage，注册以一次性令牌为凭据
+		registry := nodes.NewRegistry(deps.Pool, nodeCA)
+		httpapi.NewNodes(registry, nodeCA, inventory.NewPGStore(deps.Pool), auditor).Register(mux, sessions)
 	}
 
 	return &http.Server{
 		Addr:    cfg.Listen,
 		Handler: mux,
-	}
+	}, nil
 }

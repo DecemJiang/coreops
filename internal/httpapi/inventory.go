@@ -38,7 +38,6 @@ func (h *Inventory) Register(mux *http.ServeMux, sessions *auth.Sessions) {
 	mux.Handle("GET /api/sites", require(h.listSites))
 	mux.Handle("POST /api/sites", require(h.createSite))
 	mux.Handle("GET /api/nodes", require(h.listNodes))
-	mux.Handle("POST /api/nodes", require(h.createNode))
 	mux.Handle("GET /api/hosts", require(h.listHosts))
 	mux.Handle("POST /api/hosts", require(h.createHost))
 	mux.Handle("POST /api/hosts/import", require(h.importHosts))
@@ -57,12 +56,6 @@ func (h *Inventory) Register(mux *http.ServeMux, sessions *auth.Sessions) {
 type siteRequest struct {
 	Name        string `json:"name"`
 	Description string `json:"description"`
-}
-
-// nodeRequest 节点请求体
-type nodeRequest struct {
-	SiteID uuid.UUID `json:"site_id"`
-	Name   string    `json:"name"`
 }
 
 // domainRequest 业务域请求体
@@ -114,7 +107,7 @@ func (h *Inventory) listSites(w http.ResponseWriter, r *http.Request) {
 
 // createSite 处理 POST /api/sites；先写审计再落库
 func (h *Inventory) createSite(w http.ResponseWriter, r *http.Request) {
-	if _, ok := requireManager(w, r, h, rbac.ActionInventoryManage); !ok {
+	if _, ok := requireManager(w, r, h.store, rbac.ActionInventoryManage); !ok {
 		return
 	}
 	var req siteRequest
@@ -150,32 +143,6 @@ func (h *Inventory) listNodes(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, nodes)
-}
-
-// createNode 处理 POST /api/nodes；先写审计再落库
-func (h *Inventory) createNode(w http.ResponseWriter, r *http.Request) {
-	if _, ok := requireManager(w, r, h, rbac.ActionInventoryManage); !ok {
-		return
-	}
-	var req nodeRequest
-	if !decodeJSON(w, r, &req) {
-		return
-	}
-	if !writeAudit(w, r, h.auditor, audit.Entry{
-		ActorID:    auditActor(r),
-		Action:     "node.create",
-		TargetType: "node",
-		TargetID:   req.Name,
-		Detail:     map[string]any{"name": req.Name, "site_id": req.SiteID.String()},
-	}) {
-		return
-	}
-	node, err := h.store.CreateNode(r.Context(), req.SiteID, req.Name)
-	if err != nil {
-		writeInventoryErr(w, err)
-		return
-	}
-	writeJSON(w, http.StatusCreated, node)
 }
 
 // listHosts 处理 GET /api/hosts
@@ -480,7 +447,7 @@ func (h *Inventory) listHostAccounts(w http.ResponseWriter, r *http.Request) {
 
 // upsertHostAccount 处理 POST /api/hosts/{id}/accounts
 func (h *Inventory) upsertHostAccount(w http.ResponseWriter, r *http.Request) {
-	if _, ok := requireManager(w, r, h, rbac.ActionInventoryManage); !ok {
+	if _, ok := requireManager(w, r, h.store, rbac.ActionInventoryManage); !ok {
 		return
 	}
 	id, ok := pathUUID(w, r)
@@ -536,7 +503,7 @@ func (h *Inventory) listDomains(w http.ResponseWriter, r *http.Request) {
 
 // createDomain 处理 POST /api/domains
 func (h *Inventory) createDomain(w http.ResponseWriter, r *http.Request) {
-	if _, ok := requireManager(w, r, h, rbac.ActionInventoryManage); !ok {
+	if _, ok := requireManager(w, r, h.store, rbac.ActionInventoryManage); !ok {
 		return
 	}
 	var req domainRequest
@@ -638,7 +605,7 @@ func (h *Inventory) createGrant(w http.ResponseWriter, r *http.Request) {
 }
 
 // requireManager 校验当前用户对指定动作的授权，失败时写回响应
-func requireManager(w http.ResponseWriter, r *http.Request, h *Inventory, action rbac.Action) (auth.User, bool) {
+func requireManager(w http.ResponseWriter, r *http.Request, grants inventory.Store, action rbac.Action) (auth.User, bool) {
 	user, ok := UserFrom(r.Context())
 	if !ok {
 		http.Error(w, "unauthorized", http.StatusUnauthorized)
@@ -648,12 +615,12 @@ func requireManager(w http.ResponseWriter, r *http.Request, h *Inventory, action
 	if user.IsPlatformAdmin {
 		return user, true
 	}
-	grants, err := h.store.ListGrantsForUser(r.Context(), user.ID)
+	userGrants, err := grants.ListGrantsForUser(r.Context(), user.ID)
 	if err != nil {
 		writeInventoryErr(w, err)
 		return auth.User{}, false
 	}
-	if !rbac.Decide(grants, rbac.Request{UserID: user.ID, Action: action}).Allowed {
+	if !rbac.Decide(userGrants, rbac.Request{UserID: user.ID, Action: action}).Allowed {
 		http.Error(w, "forbidden", http.StatusForbidden)
 		return auth.User{}, false
 	}

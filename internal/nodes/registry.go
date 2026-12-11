@@ -1,0 +1,116 @@
+// 文件名: registry.go
+// 描述: 节点注册令牌的生成与一次性消费，以及注册时的证书签发与公钥落库
+// 作者: 江超欢
+// 创建日期: 2026-12-11
+package nodes
+
+import (
+	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/pem"
+	"errors"
+	"fmt"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
+)
+
+// ErrTokenUsed 注册令牌无效、过期或已被使用；对外统一表现为 401，不区分原因
+var ErrTokenUsed = errors.New("注册令牌无效或已使用")
+
+// ErrInvalidCSR 节点提交的 CSR 无法解析或签名校验失败
+var ErrInvalidCSR = errors.New("CSR 无效")
+
+// tokenTTL 注册令牌有效期
+const tokenTTL = 24 * time.Hour
+
+// Registry 节点注册存储，负责令牌签发与消费
+type Registry struct {
+	pool *pgxpool.Pool
+	ca   *CA
+}
+
+// NewRegistry 构造节点注册仓储
+func NewRegistry(pool *pgxpool.Pool, ca *CA) *Registry {
+	return &Registry{pool: pool, ca: ca}
+}
+
+// CreateNodeWithToken 在站点下创建节点并签发一次性注册令牌，返回明文令牌（仅此一次）
+func (r *Registry) CreateNodeWithToken(ctx context.Context, siteID uuid.UUID, name string) (uuid.UUID, string, error) {
+	raw := make([]byte, 32)
+	if _, err := rand.Read(raw); err != nil {
+		return uuid.Nil, "", fmt.Errorf("生成注册令牌: %w", err)
+	}
+	token := base64.RawURLEncoding.EncodeToString(raw)
+	hash := sha256.Sum256([]byte(token))
+
+	tx, err := r.pool.Begin(ctx)
+	if err != nil {
+		return uuid.Nil, "", fmt.Errorf("开启注册事务: %w", err)
+	}
+	defer tx.Rollback(ctx) // 已提交时回滚为空操作
+
+	var nodeID uuid.UUID
+	if err := tx.QueryRow(ctx,
+		`insert into nodes (site_id, name) values ($1, $2) returning id`, siteID, name,
+	).Scan(&nodeID); err != nil {
+		return uuid.Nil, "", fmt.Errorf("创建节点: %w", err)
+	}
+	// 只存令牌哈希，明文不落库
+	if _, err := tx.Exec(ctx,
+		`insert into node_registration_tokens (token_hash, node_id, expires_at) values ($1, $2, $3)`,
+		hash[:], nodeID, time.Now().Add(tokenTTL),
+	); err != nil {
+		return uuid.Nil, "", fmt.Errorf("写入注册令牌: %w", err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return uuid.Nil, "", fmt.Errorf("提交注册事务: %w", err)
+	}
+	return nodeID, token, nil
+}
+
+// Enroll 用一次性令牌换发节点证书，单事务内消费令牌、签发证书并落库公钥与指纹
+// 令牌不存在、过期或已使用时统一返回 ErrTokenUsed
+func (r *Registry) Enroll(ctx context.Context, token string, csrPEM []byte, encPublicKeyPEM string) (uuid.UUID, []byte, error) {
+	hash := sha256.Sum256([]byte(token))
+
+	tx, err := r.pool.Begin(ctx)
+	if err != nil {
+		return uuid.Nil, nil, fmt.Errorf("开启注册事务: %w", err)
+	}
+	defer tx.Rollback(ctx) // 已提交时回滚为空操作
+
+	var nodeID uuid.UUID
+	err = tx.QueryRow(ctx,
+		`update node_registration_tokens set used_at = now()
+		 where token_hash = $1 and used_at is null and expires_at > now()
+		 returning node_id`, hash[:],
+	).Scan(&nodeID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return uuid.Nil, nil, ErrTokenUsed
+	}
+	if err != nil {
+		return uuid.Nil, nil, fmt.Errorf("消费注册令牌: %w", err)
+	}
+
+	der, err := r.ca.SignCSR(csrPEM, nodeID.String())
+	if err != nil {
+		return uuid.Nil, nil, fmt.Errorf("%w: %v", ErrInvalidCSR, err)
+	}
+	if _, err := tx.Exec(ctx,
+		`update nodes set enc_public_key = $2, cert_fingerprint = $3, status = 'pending' where id = $1`,
+		nodeID, encPublicKeyPEM, fingerprint(der),
+	); err != nil {
+		return uuid.Nil, nil, fmt.Errorf("更新节点注册信息: %w", err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return uuid.Nil, nil, fmt.Errorf("提交注册事务: %w", err)
+	}
+
+	certPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
+	return nodeID, certPEM, nil
+}

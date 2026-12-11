@@ -14,7 +14,10 @@ import (
 
 // TestHealthz 校验健康检查返回 200 与固定 JSON 正文
 func TestHealthz(t *testing.T) {
-	s := New(config.Config{}, Deps{})
+	s, err := New(config.Config{}, Deps{})
+	if err != nil {
+		t.Fatal(err)
+	}
 	rec := httptest.NewRecorder()
 	s.Handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/healthz", nil))
 	if rec.Code != 200 || rec.Body.String() != `{"status":"ok"}` {
