@@ -493,6 +493,23 @@ func TestAgentFailsWithoutTrustAnchor(t *testing.T) {
 	}
 }
 
+// TestEnrollFailsWhenExplicitCAFileMissing 验证显式配置的 CA 文件缺失时失败关闭，不回退系统根证书
+func TestEnrollFailsWhenExplicitCAFileMissing(t *testing.T) {
+	missing := filepath.Join(t.TempDir(), "missing.pem")
+	err := Enroll(context.Background(), Config{
+		ServerURL: "https://127.0.0.1:1",
+		Token:     "secret-token",
+		CAFile:    missing,
+		DataDir:   t.TempDir(),
+	})
+	if err == nil {
+		t.Fatal("显式配置的 CA 文件缺失时应失败")
+	}
+	if !strings.Contains(err.Error(), "中心 CA 文件") || !strings.Contains(err.Error(), missing) {
+		t.Fatalf("错误信息未指明缺失的 CA 文件: %v", err)
+	}
+}
+
 // TestEnrollRejectsPlaintextCenter 验证明文中心地址在发出注册令牌前被拒绝
 func TestEnrollRejectsPlaintextCenter(t *testing.T) {
 	var hits atomic.Int32

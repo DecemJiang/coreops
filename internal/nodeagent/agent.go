@@ -96,7 +96,7 @@ func Run(ctx context.Context, cfg Config) error {
 		return fmt.Errorf("加载节点证书: %w", err)
 	}
 	// 中心证书的信任锚与注册时一致：配置的 CA 文件或系统根证书
-	pool, err := trustPool(files.ca)
+	pool, err := trustPool(files.ca, cfg.CAFile != "")
 	if err != nil {
 		return fmt.Errorf("加载中心信任锚: %w", err)
 	}

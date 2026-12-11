@@ -122,7 +122,7 @@ func Enroll(ctx context.Context, cfg Config) error {
 	}
 
 	// 与隧道一致：用配置的 CA 文件或系统根证书校验中心服务端证书
-	pool, err := trustPool(files.ca)
+	pool, err := trustPool(files.ca, cfg.CAFile != "")
 	if err != nil {
 		return err
 	}
@@ -272,10 +272,14 @@ func saveNodeCA(cfg Config, files identityFiles, caPEM []byte) error {
 	return writeFile(ref, caPEM, 0o644)
 }
 
-// trustPool 读取中心 TLS 信任锚；未配置或文件不存在时返回 nil，交由系统根证书校验
-func trustPool(path string) (*x509.CertPool, error) {
+// trustPool 读取中心 TLS 信任锚；显式配置但文件缺失时失败关闭（fail closed），
+// 仅隐式默认路径缺失时返回 nil，交由系统根证书校验
+func trustPool(path string, explicit bool) (*x509.CertPool, error) {
 	pool, err := loadCertPool(path)
 	if errors.Is(err, os.ErrNotExist) {
+		if explicit {
+			return nil, fmt.Errorf("中心 CA 文件 %s 不存在，请检查 COREOPS_NODE_CA_FILE", path)
+		}
 		return nil, nil
 	}
 	return pool, err
