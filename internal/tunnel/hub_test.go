@@ -6,6 +6,7 @@ package tunnel
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -548,5 +549,75 @@ func TestReplacedPeerDoesNotMarkNodeOffline(t *testing.T) {
 	}
 	if status != "online" || version != "7.7.7" {
 		t.Fatalf("节点状态 = %q/%q, 期望 online/7.7.7", status, version)
+	}
+}
+
+// blockingRecordingSink 阻塞的上传实现，用于验证录像落库不占用隧道读循环
+type blockingRecordingSink struct {
+	started chan struct{}
+	release chan struct{}
+}
+
+// Upload 通知已开始后阻塞到 release 或上下文取消
+func (b *blockingRecordingSink) Upload(ctx context.Context, _ uuid.UUID, _ string, _ uint64, _ bool, _ []byte) error {
+	select {
+	case b.started <- struct{}{}:
+	default:
+	}
+	select {
+	case <-b.release:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+// TestRecordingUploadDoesNotBlockReadLoop 校验慢上传期间心跳仍能被读循环及时处理
+func TestRecordingUploadDoesNotBlockReadLoop(t *testing.T) {
+	hub := NewHub()
+	sink := &blockingRecordingSink{started: make(chan struct{}, 1), release: make(chan struct{})}
+	hub.Recordings = sink
+	nodeID := uuid.New()
+	conn := attachTestPeer(t, hub, nodeID)
+
+	payload, err := json.Marshal(map[string]any{
+		"session_id": uuid.NewString(),
+		"seq":        1,
+		"last":       true,
+		"data_b64":   base64.StdEncoding.EncodeToString([]byte("chunk")),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := conn.WriteJSON(Envelope{Type: TypeRecordingUpload, ID: "rec-1", Payload: payload}); err != nil {
+		t.Fatalf("发送录像分块: %v", err)
+	}
+
+	select {
+	case <-sink.started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("录像上传未开始")
+	}
+
+	// 上传仍阻塞时，心跳必须照常应答
+	if err := conn.WriteJSON(Envelope{Type: TypeHeartbeat}); err != nil {
+		t.Fatalf("发送心跳: %v", err)
+	}
+	if err := conn.SetReadDeadline(time.Now().Add(2 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	var heartbeat Envelope
+	if err := conn.ReadJSON(&heartbeat); err != nil || heartbeat.Type != TypeHeartbeat {
+		t.Fatalf("心跳应答 = %+v (err=%v)", heartbeat, err)
+	}
+
+	// 放行上传后应收到 ack
+	close(sink.release)
+	if err := conn.SetReadDeadline(time.Now().Add(2 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	var ack Envelope
+	if err := conn.ReadJSON(&ack); err != nil || ack.Type != TypeRecordingAck || ack.ID != "rec-1" {
+		t.Fatalf("录像 ack = %+v (err=%v)", ack, err)
 	}
 }

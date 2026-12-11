@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 // TestLocalStorageRoundTrip 校验 Put 后可 Get 到相同内容，且 key 映射到跨目录的真实路径
@@ -88,5 +89,38 @@ func TestRecordingUploadAssemblesChunksInOrder(t *testing.T) {
 	}
 	if !bytes.Equal(got, want) {
 		t.Fatalf("组装内容长度 = %d, 期望 %d 且字节一致", len(got), len(want))
+	}
+}
+
+// TestAssemblerSweepsAbandonedPartial 校验超过空闲期的半成品被关闭并删除
+func TestAssemblerSweepsAbandonedPartial(t *testing.T) {
+	asm := NewAssembler(t.TempDir())
+	// 只发首块，永远不结束，模拟节点放弃上传
+	if _, done, err := asm.Chunk("sess-abandon", 1, false, []byte("half")); err != nil || done {
+		t.Fatalf("首块: done=%v err=%v", done, err)
+	}
+
+	asm.mu.Lock()
+	part := asm.parts["sess-abandon"]
+	path := part.file.Name()
+	asm.mu.Unlock()
+	if _, err := os.Stat(path); err != nil {
+		t.Fatalf("临时文件应存在: %v", err)
+	}
+
+	asm.Sweep(time.Now().Add(assemblyIdleTimeout + time.Minute))
+
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Fatalf("超期半成品应被删除，stat err = %v", err)
+	}
+	// 文件句柄应已关闭：再次 Close 返回错误
+	if err := part.file.Close(); err == nil {
+		t.Fatal("超期半成品的文件句柄应已关闭")
+	}
+	asm.mu.Lock()
+	_, still := asm.parts["sess-abandon"]
+	asm.mu.Unlock()
+	if still {
+		t.Fatal("超期半成品应从组装表移除")
 	}
 }

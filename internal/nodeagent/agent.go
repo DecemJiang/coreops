@@ -95,6 +95,8 @@ func Run(ctx context.Context, cfg Config) error {
 	if cfg.ServerURL == "" {
 		return fmt.Errorf("中心地址不能为空")
 	}
+	// 启动时清理过期的孤儿录像，避免隧道断开后文件无限增长
+	cleanupRecordings(cfg.DataDir, time.Now())
 	files := resolveIdentity(cfg)
 	enc, err := EnsureIdentity(cfg)
 	if err != nil {

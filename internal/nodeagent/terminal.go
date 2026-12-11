@@ -11,6 +11,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 
@@ -29,6 +30,8 @@ const (
 	terminalOpenTimeout = 8 * time.Second
 	// recordingAckTimeout 单块录像上传等待中心 ack 的时长
 	recordingAckTimeout = 15 * time.Second
+	// recordingMaxAge 启动清理本地录像的保留期
+	recordingMaxAge = 7 * 24 * time.Hour
 )
 
 // terminalOpenPayload 节点收到的 terminal_open 载荷；凭据只以密文下发
@@ -153,22 +156,22 @@ func (a *Agent) openTerminal(gen uint64, send func(tunnel.Envelope) error, env t
 	}
 
 	ts := &terminalSession{client: client, shell: shell}
-	// 终端建立后立即开始录制，输出与输入都写本地临时文件
-	ts.rec, ts.recFile = a.startRecorder(req.SessionID, cols, rows)
 	a.termMu.Lock()
 	// 隧道已换代：本次打开属于旧连接，直接丢弃，避免把 shell 挂到新连接上
 	if a.termGen != gen {
 		a.termMu.Unlock()
-		ts.once.Do(func() { ts.closeConns(); ts.closeRecording() })
+		ts.once.Do(func() { ts.closeConns() })
 		return
 	}
 	// 同一会话 ID 已有活动连接时拒绝重复打开，不改动现有会话
 	if _, exists := a.terminals[req.SessionID]; exists {
 		a.termMu.Unlock()
-		ts.once.Do(func() { ts.closeConns(); ts.closeRecording() })
+		ts.once.Do(func() { ts.closeConns() })
 		a.replyTerminalError(send, env.ID, req.SessionID, "duplicate_session", "终端会话已存在")
 		return
 	}
+	// 通过两项检查后才创建录制文件：被拒绝的打开不得截断在用会话的 .cast
+	ts.rec, ts.recFile = a.startRecorder(req.SessionID, cols, rows)
 	a.terminals[req.SessionID] = ts
 	a.termMu.Unlock()
 
@@ -360,6 +363,36 @@ func (a *Agent) replyTerminalError(send func(tunnel.Envelope) error, id, session
 	}
 	if err := send(tunnel.Envelope{Type: tunnel.TypeError, ID: id, Payload: payload}); err != nil {
 		log.Printf("节点终端 %s 错误帧发送失败: %v", sessionID, err)
+	}
+}
+
+// cleanupRecordings 清理 <DataDir>/rec 下超过保留期的录制文件；启动时无活动会话，不会删除正在写/传的文件
+// shortcut: 孤儿录像不重传，M1 只按保留期清理，需要重传时改为启动扫描并上传
+func cleanupRecordings(dataDir string, now time.Time) {
+	if dataDir == "" {
+		return
+	}
+	dir := filepath.Join(dataDir, "rec")
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		// 目录不存在或不可读都属正常，不影响启动
+		return
+	}
+	for _, entry := range entries {
+		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".cast") {
+			continue
+		}
+		info, err := entry.Info()
+		if err != nil {
+			continue
+		}
+		if now.Sub(info.ModTime()) <= recordingMaxAge {
+			continue
+		}
+		path := filepath.Join(dir, entry.Name())
+		if err := os.Remove(path); err != nil {
+			log.Printf("节点启动清理旧录像 %s 失败: %v", path, err)
+		}
 	}
 }
 

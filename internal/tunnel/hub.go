@@ -24,6 +24,9 @@ var ErrPeerClosed = errors.New("节点隧道已关闭")
 // subBuffer 单个会话订阅的缓冲帧数；缓冲满时丢弃帧（M1 不回放）
 const subBuffer = 64
 
+// recordingUploadTimeout 单个录像分块的落存储/落库上限，超时不影响隧道
+const recordingUploadTimeout = 60 * time.Second
+
 // NodeStatusStore 节点在线状态落库接口，由 nodes.Registry 实现
 type NodeStatusStore interface {
 	// SetNodeOnline 节点注册后置在线，记录版本与最后在线时间
@@ -313,11 +316,17 @@ func (p *Peer) touchSeen() {
 	}
 }
 
-// receiveRecording 解析录像分块，交给录像服务；成功才回 ack，节点收到 ack 后才会删除本地文件
+// receiveRecording 在独立协程处理录像分块，避免 Storage/数据库写阻塞隧道读循环
 func (h *Hub) receiveRecording(p *Peer, env Envelope) {
 	if h.Recordings == nil {
 		return
 	}
+	go h.storeRecording(p, env)
+}
+
+// storeRecording 解析并落库一个分块；成功才回 ack，节点收到 ack 后才会删除本地文件。
+// 失败只记录日志，不影响隧道与其他会话。
+func (h *Hub) storeRecording(p *Peer, env Envelope) {
 	var payload struct {
 		SessionID string `json:"session_id"`
 		Seq       uint64 `json:"seq"`
@@ -333,7 +342,9 @@ func (h *Hub) receiveRecording(p *Peer, env Envelope) {
 		log.Printf("节点 %s 录像分块 base64 非法: %v", p.nodeID, err)
 		return
 	}
-	if err := h.Recordings.Upload(context.Background(), p.nodeID, payload.SessionID, payload.Seq, payload.Last, data); err != nil {
+	ctx, cancel := context.WithTimeout(context.Background(), recordingUploadTimeout)
+	defer cancel()
+	if err := h.Recordings.Upload(ctx, p.nodeID, payload.SessionID, payload.Seq, payload.Last, data); err != nil {
 		log.Printf("节点 %s 录像分块 %s/%d 处理失败: %v", p.nodeID, payload.SessionID, payload.Seq, err)
 		return
 	}
