@@ -1,0 +1,260 @@
+// 文件名: agent.go
+// 描述: 控制节点 Agent 运行时：身份加载、WebSocket 注册、心跳与指数退避重连
+// 作者: 江超欢
+// 创建日期: 2026-12-11
+package nodeagent
+
+import (
+	"context"
+	"crypto/rsa"
+	"crypto/tls"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log"
+	"net/url"
+	"os"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/gorilla/websocket"
+
+	"github.com/coreops/coreops/internal/tunnel"
+)
+
+// Version 节点版本号，注册时上报给中心
+const Version = "dev"
+
+const (
+	// heartbeatInterval 心跳间隔
+	heartbeatInterval = 30 * time.Second
+	// minBackoff 重连初始退避
+	minBackoff = time.Second
+	// maxBackoff 重连退避上限
+	maxBackoff = 60 * time.Second
+	// dialTimeout WebSocket 握手超时
+	dialTimeout = 10 * time.Second
+)
+
+// Config 控制节点启动配置
+type Config struct {
+	// ServerURL 中心地址，如 https://center.example.com:8443
+	ServerURL string
+	// Token 一次性注册令牌，仅首次注册需要
+	Token string
+	// CAFile 中心 CA 证书路径，默认 <DataDir>/ca.crt
+	CAFile string
+	// CertFile 节点证书路径，默认 <DataDir>/node.crt
+	CertFile string
+	// KeyFile 节点 TLS 私钥路径，默认 <DataDir>/node.key
+	KeyFile string
+	// EncKeyFile 凭据解密私钥路径，默认 <DataDir>/enc.key
+	EncKeyFile string
+	// DataDir 身份文件目录
+	DataDir string
+	// NodeName 日志中标识本节点的名称
+	NodeName string
+}
+
+// Agent 控制节点运行时
+type Agent struct {
+	cfg       Config
+	encPriv   *rsa.PrivateKey
+	tlsConfig *tls.Config
+
+	// writeMu 串行化隧道写帧，避免心跳与后续任务响应并发写
+	writeMu sync.Mutex
+
+	// HandleFrame 处理注册控制帧之外的隧道帧；后续任务的终端/SFTP 帧从这里接入
+	HandleFrame func(tunnel.Envelope)
+}
+
+// Run 加载（必要时注册）节点身份并阻塞维持与中心的隧道连接，直到 ctx 取消
+func Run(ctx context.Context, cfg Config) error {
+	if cfg.ServerURL == "" {
+		return fmt.Errorf("中心地址不能为空")
+	}
+	files := resolveIdentity(cfg)
+	enc, err := EnsureIdentity(cfg)
+	if err != nil {
+		return err
+	}
+	if _, err := os.Stat(files.cert); errors.Is(err, os.ErrNotExist) {
+		if err := Enroll(ctx, cfg); err != nil {
+			return fmt.Errorf("节点首次注册: %w", err)
+		}
+	} else if err != nil {
+		return fmt.Errorf("检查节点证书: %w", err)
+	}
+
+	cert, err := tls.LoadX509KeyPair(files.cert, files.key)
+	if err != nil {
+		return fmt.Errorf("加载节点证书: %w", err)
+	}
+	pool, err := loadCertPool(files.ca)
+	if err != nil {
+		return fmt.Errorf("加载中心 CA: %w", err)
+	}
+
+	a := &Agent{
+		cfg:     cfg,
+		encPriv: enc,
+		tlsConfig: &tls.Config{
+			Certificates: []tls.Certificate{cert},
+			RootCAs:      pool,
+			MinVersion:   tls.VersionTLS12,
+		},
+	}
+	logNode(cfg, "启动，连接 %s", cfg.ServerURL)
+	return a.run(ctx)
+}
+
+// run 维持连接循环，断线后按指数退避重试，ctx 取消时立即退出
+func (a *Agent) run(ctx context.Context) error {
+	backoff := minBackoff
+	for {
+		registered, err := a.session(ctx)
+		if ctx.Err() != nil {
+			return nil
+		}
+		if !registered {
+			logNode(a.cfg, "连接中心失败: %v", err)
+		} else {
+			logNode(a.cfg, "与中心的连接断开: %v", err)
+			// 注册成功过说明网络与凭据可用，下次立即重试
+			backoff = minBackoff
+		}
+
+		timer := time.NewTimer(backoff)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return nil
+		case <-timer.C:
+		}
+		backoff *= 2
+		if backoff > maxBackoff {
+			backoff = maxBackoff
+		}
+	}
+}
+
+// session 建立一次隧道连接：发送 register，收到 register_ack 后开始心跳，读到连接结束返回
+func (a *Agent) session(ctx context.Context) (registered bool, err error) {
+	conn, err := a.dial(ctx)
+	if err != nil {
+		return false, err
+	}
+	defer conn.Close()
+	// ctx 取消时关闭连接，让阻塞的读循环尽快返回
+	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
+	defer stop()
+
+	payload, err := json.Marshal(map[string]string{"version": Version})
+	if err != nil {
+		return false, fmt.Errorf("编码注册帧: %w", err)
+	}
+	if err := a.send(conn, tunnel.Envelope{Type: tunnel.TypeRegister, Payload: payload}); err != nil {
+		return false, err
+	}
+
+	// stopBeat 在本次连接结束时通知心跳协程退出
+	stopBeat := make(chan struct{})
+	defer close(stopBeat)
+
+	for {
+		var env tunnel.Envelope
+		if err := conn.ReadJSON(&env); err != nil {
+			return registered, fmt.Errorf("读取隧道帧: %w", err)
+		}
+		if env.Type == tunnel.TypeRegisterAck {
+			if registered {
+				continue
+			}
+			registered = true
+			logNode(a.cfg, "注册成功，开始心跳")
+			// 先补一次心跳，让中心立即刷新在线时间
+			if err := a.send(conn, tunnel.Envelope{Type: tunnel.TypeHeartbeat}); err != nil {
+				return registered, err
+			}
+			go a.heartbeat(conn, stopBeat)
+			continue
+		}
+		if a.HandleFrame != nil {
+			a.HandleFrame(env)
+		}
+	}
+}
+
+// heartbeat 按固定间隔发送心跳，连接关闭或发送失败时退出
+func (a *Agent) heartbeat(conn *websocket.Conn, stop <-chan struct{}) {
+	ticker := time.NewTicker(heartbeatInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-stop:
+			return
+		case <-ticker.C:
+			if err := a.send(conn, tunnel.Envelope{Type: tunnel.TypeHeartbeat}); err != nil {
+				return
+			}
+		}
+	}
+}
+
+// dial 用节点 mTLS 证书连接中心隧道入口
+func (a *Agent) dial(ctx context.Context) (*websocket.Conn, error) {
+	endpoint, err := connectURL(a.cfg.ServerURL)
+	if err != nil {
+		return nil, err
+	}
+	dialer := &websocket.Dialer{
+		TLSClientConfig:  a.tlsConfig.Clone(),
+		HandshakeTimeout: dialTimeout,
+	}
+	conn, _, err := dialer.DialContext(ctx, endpoint, nil)
+	if err != nil {
+		return nil, fmt.Errorf("连接中心隧道: %w", err)
+	}
+	return conn, nil
+}
+
+// send 串行写出一帧
+func (a *Agent) send(conn *websocket.Conn, env tunnel.Envelope) error {
+	a.writeMu.Lock()
+	defer a.writeMu.Unlock()
+	if err := conn.WriteJSON(env); err != nil {
+		return fmt.Errorf("写隧道帧: %w", err)
+	}
+	return nil
+}
+
+// connectURL 把中心 HTTP 地址转换为隧道 WebSocket 地址
+func connectURL(serverURL string) (string, error) {
+	u, err := url.Parse(serverURL)
+	if err != nil {
+		return "", fmt.Errorf("解析中心地址: %w", err)
+	}
+	switch u.Scheme {
+	case "https":
+		u.Scheme = "wss"
+	case "http":
+		u.Scheme = "ws"
+	default:
+		return "", fmt.Errorf("中心地址不支持协议 %q", u.Scheme)
+	}
+	u.Path = strings.TrimSuffix(u.Path, "/") + "/api/node/connect"
+	u.RawQuery = ""
+	u.Fragment = ""
+	return u.String(), nil
+}
+
+// logNode 打印带节点名的日志；不输出令牌与私钥
+func logNode(cfg Config, format string, args ...any) {
+	name := cfg.NodeName
+	if name == "" {
+		name = "coreops-node"
+	}
+	log.Printf("节点 %s: "+format, append([]any{name}, args...)...)
+}
