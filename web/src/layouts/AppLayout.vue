@@ -15,7 +15,11 @@ const router = useRouter()
 const me = ref<MeResponse | null>(null)
 
 onMounted(async () => {
-  me.value = await api.get<MeResponse>("/api/me")
+  try {
+    me.value = await api.get<MeResponse>("/api/me")
+  } catch {
+    // 401 已由客户端跳转登录页；其余错误忽略，避免未处理的 Promise 拒绝
+  }
 })
 
 // logout 清除会话后回到登录页

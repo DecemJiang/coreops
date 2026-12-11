@@ -26,6 +26,14 @@ describe("api client", () => {
     expect(location.href).toBe("/login")
   })
 
+  it("登录接口 401 不跳转，交由登录页展示错误", async () => {
+    const location = stubLocation()
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response(null, { status: 401 })))
+
+    await expect(api.post("/api/login", { username: "admin", password: "bad" })).rejects.toThrow("Unauthorized")
+    expect(location.href).toBe("")
+  })
+
   it("请求携带 credentials include", async () => {
     stubLocation()
     const fetchMock = vi.fn().mockResolvedValue(
