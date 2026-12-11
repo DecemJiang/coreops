@@ -7,10 +7,10 @@ import { defineConfig } from "vitest/config"
 
 export default defineConfig({
   plugins: [vue()],
-  // 开发时把 API 请求转发到中心服务，避免跨域
+  // 开发时把 API 请求（含终端 WebSocket）转发到中心服务，避免跨域
   server: {
     proxy: {
-      "/api": "http://localhost:8080",
+      "/api": { target: "http://localhost:8080", ws: true },
     },
   },
   test: {

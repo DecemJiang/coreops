@@ -8,6 +8,7 @@ import AppLayout from "./layouts/AppLayout.vue"
 import HostDetailPage from "./pages/HostDetailPage.vue"
 import HostsPage from "./pages/HostsPage.vue"
 import LoginPage from "./pages/LoginPage.vue"
+import TerminalPage from "./pages/TerminalPage.vue"
 
 const router = createRouter({
   history: createWebHistory(),
@@ -20,6 +21,7 @@ const router = createRouter({
         { path: "", redirect: "/hosts" },
         { path: "hosts", component: HostsPage },
         { path: "hosts/:id", component: HostDetailPage },
+        { path: "hosts/:id/terminal", component: TerminalPage },
       ],
     },
   ],

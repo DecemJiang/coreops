@@ -33,6 +33,9 @@ const loading = ref(false)
 const canWrite = ref(false)
 const dialogVisible = ref(false)
 const saving = ref(false)
+// terminalVisible/terminalAccount 多账户时先选别名再进终端
+const terminalVisible = ref(false)
+const terminalAccount = ref("")
 const form = reactive({ alias: "", username: "", auth_type: "password", password: "" })
 
 // formatTime 把 RFC3339 时间渲染为本地时间
@@ -119,6 +122,35 @@ async function submit() {
   }
 }
 
+// openTerminal 账户唯一时直接进入终端，多账户先弹出选择
+function openTerminal() {
+  if (accounts.value.length === 0) {
+    ElMessage.error("暂无可用账户")
+    return
+  }
+  if (accounts.value.length === 1) {
+    enterTerminal(accounts.value[0].alias)
+    return
+  }
+  terminalAccount.value = ""
+  terminalVisible.value = true
+}
+
+// enterTerminal 跳转到终端页，账户别名作为查询参数
+function enterTerminal(alias: string) {
+  terminalVisible.value = false
+  void router.push({ path: `/hosts/${hostId}/terminal`, query: { account: alias } })
+}
+
+// confirmTerminal 校验选择后进入终端
+function confirmTerminal() {
+  if (!terminalAccount.value) {
+    ElMessage.error("请选择账户")
+    return
+  }
+  enterTerminal(terminalAccount.value)
+}
+
 onMounted(async () => {
   void probeWrite()
   await load()
@@ -150,7 +182,10 @@ onMounted(async () => {
     <el-card class="card">
       <div class="card-header">
         <span>账户</span>
-        <el-button v-if="canWrite" type="primary" @click="openDialog">添加账户</el-button>
+        <div class="header-actions">
+          <el-button :disabled="accounts.length === 0" @click="openTerminal">打开终端</el-button>
+          <el-button v-if="canWrite" type="primary" @click="openDialog">添加账户</el-button>
+        </div>
       </div>
       <el-table :data="accounts" row-key="alias">
         <el-table-column prop="alias" label="别名" />
@@ -185,6 +220,21 @@ onMounted(async () => {
         <el-button type="primary" :loading="saving" @click="submit">保存</el-button>
       </template>
     </el-dialog>
+
+    <el-dialog v-model="terminalVisible" title="选择账户" width="360px">
+      <el-select v-model="terminalAccount" placeholder="选择登录账户" style="width: 100%">
+        <el-option
+          v-for="item in accounts"
+          :key="item.alias"
+          :label="`${item.alias}（${item.username}）`"
+          :value="item.alias"
+        />
+      </el-select>
+      <template #footer>
+        <el-button @click="terminalVisible = false">取消</el-button>
+        <el-button type="primary" @click="confirmTerminal">打开</el-button>
+      </template>
+    </el-dialog>
   </div>
 </template>
 
@@ -197,6 +247,10 @@ onMounted(async () => {
   align-items: center;
   justify-content: space-between;
   margin-bottom: 12px;
+}
+.header-actions {
+  display: flex;
+  gap: 8px;
 }
 .tag {
   margin-right: 4px;
