@@ -105,23 +105,55 @@ func Decide(grants []Grant, req Request) Decision {
 }
 
 // CanDelegate 判断授权者能否把 target 授出：动作与范围均不得超出自身
+// 逐动作、逐资源复用 Decide，使 deny 同样生效，授不出自己被拒绝的权限
 func CanDelegate(actorGrants []Grant, target Grant) bool {
+	if len(actorGrants) == 0 {
+		return false
+	}
+	// actorGrants 应只包含授权者本人的授权，取该主体 ID 做有效权限判定
+	actorID := actorGrants[0].SubjectID
+	reqs := targetRequests(target)
+	if len(reqs) == 0 {
+		return false
+	}
 	for _, action := range target.Actions {
-		held := false
-		for _, g := range actorGrants {
-			if g.Effect != "allow" || !hasAction(g.Actions, action) {
-				continue
+		for _, req := range reqs {
+			req.UserID = actorID
+			req.Action = action
+			req.AccountAlias = target.AccountAlias
+			if !Decide(actorGrants, req).Allowed {
+				return false
 			}
-			if coversScope(g, target) && coversAlias(g.AccountAlias, target.AccountAlias) {
-				held = true
-				break
-			}
-		}
-		if !held {
-			return false
 		}
 	}
 	return true
+}
+
+// targetRequests 把目标授权的资源范围展开为逐个资源的判定请求
+func targetRequests(target Grant) []Request {
+	switch target.ScopeType {
+	case "global":
+		return []Request{{}}
+	case "domain":
+		reqs := make([]Request, 0, len(target.ScopeIDs))
+		for _, id := range target.ScopeIDs {
+			reqs = append(reqs, Request{DomainID: id})
+		}
+		return reqs
+	case "host":
+		reqs := make([]Request, 0, len(target.ScopeIDs))
+		for _, id := range target.ScopeIDs {
+			reqs = append(reqs, Request{HostID: id})
+		}
+		return reqs
+	case "tag":
+		// 空标签范围不覆盖任何资源
+		if len(target.ScopeTags) == 0 {
+			return nil
+		}
+		return []Request{{Tags: target.ScopeTags}}
+	}
+	return nil
 }
 
 // hasAction 判断动作集合是否包含目标动作
@@ -139,7 +171,8 @@ func scopeMatches(g Grant, req Request) bool {
 	case "host":
 		return slices.Contains(g.ScopeIDs, req.HostID)
 	case "tag":
-		return tagsContain(req.Tags, g.ScopeTags)
+		// 空标签范围视为无效授权，不匹配任何请求
+		return len(g.ScopeTags) > 0 && tagsContain(req.Tags, g.ScopeTags)
 	}
 	return false
 }
@@ -153,37 +186,6 @@ func accountMatches(g Grant, alias string) bool {
 func tagsContain(have, want map[string]string) bool {
 	for k, v := range want {
 		if hv, ok := have[k]; !ok || hv != v {
-			return false
-		}
-	}
-	return true
-}
-
-// coversScope 判断授权者范围能否覆盖目标授权范围
-func coversScope(actor, target Grant) bool {
-	switch actor.ScopeType {
-	case "global":
-		return true
-	case "domain":
-		return target.ScopeType == "domain" && isSubset(target.ScopeIDs, actor.ScopeIDs)
-	case "host":
-		return target.ScopeType == "host" && isSubset(target.ScopeIDs, actor.ScopeIDs)
-	case "tag":
-		// 授权者标签要求更少才覆盖更窄的目标标签范围
-		return target.ScopeType == "tag" && tagsContain(target.ScopeTags, actor.ScopeTags)
-	}
-	return false
-}
-
-// coversAlias 判断授权者账户约束能否覆盖目标账户约束，空别名表示任意账户
-func coversAlias(actorAlias, targetAlias string) bool {
-	return actorAlias == "" || actorAlias == targetAlias
-}
-
-// isSubset 判断 want 中的 ID 是否全部出现在 have 中
-func isSubset(want, have []uuid.UUID) bool {
-	for _, id := range want {
-		if !slices.Contains(have, id) {
 			return false
 		}
 	}

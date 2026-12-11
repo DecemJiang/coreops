@@ -136,6 +136,14 @@ func TestDecide(t *testing.T) {
 			false, "default-deny",
 		},
 		{
+			"empty tag scope matches nothing", []Grant{{
+				ID: grantAllow1, SubjectID: testUser, Actions: []Action{ActionHostTerminal},
+				ScopeType: "tag", Effect: "allow",
+			}},
+			Request{UserID: testUser, Action: ActionHostTerminal, Tags: map[string]string{}},
+			false, "default-deny",
+		},
+		{
 			"allow union across grants", []Grant{
 				{
 					ID: grantAllow1, SubjectID: testUser, Actions: []Action{ActionHostTerminal},
@@ -265,6 +273,62 @@ func TestCanDelegate(t *testing.T) {
 			Grant{
 				SubjectID: testOtherUser, Actions: []Action{ActionHostTerminal},
 				ScopeType: "global", Effect: "allow",
+			}, false,
+		},
+		{
+			"allow plus deny for same scope", []Grant{
+				{
+					ID: grantAllow1, SubjectID: testUser, Actions: []Action{ActionHostTerminal},
+					ScopeType: "global", Effect: "allow",
+				},
+				{
+					ID: grantDeny1, SubjectID: testUser, Actions: []Action{ActionHostTerminal},
+					ScopeType: "global", Effect: "deny",
+				},
+			}, target, false,
+		},
+		{
+			"deny in target domain", []Grant{
+				{
+					ID: grantAllow2, SubjectID: testUser, Actions: []Action{ActionHostTerminal},
+					ScopeType: "domain", ScopeIDs: []uuid.UUID{testDomain2}, Effect: "allow",
+				},
+				{
+					ID: grantDeny1, SubjectID: testUser, Actions: []Action{ActionHostTerminal},
+					ScopeType: "domain", ScopeIDs: []uuid.UUID{testDomain1}, Effect: "deny",
+				},
+			}, target, false,
+		},
+		{
+			"allow in non-denied domain", []Grant{
+				{
+					ID: grantAllow2, SubjectID: testUser, Actions: []Action{ActionHostTerminal},
+					ScopeType: "domain", ScopeIDs: []uuid.UUID{testDomain2}, Effect: "allow",
+				},
+				{
+					ID: grantDeny1, SubjectID: testUser, Actions: []Action{ActionHostTerminal},
+					ScopeType: "domain", ScopeIDs: []uuid.UUID{testDomain1}, Effect: "deny",
+				},
+			}, Grant{
+				SubjectID: testOtherUser, Actions: []Action{ActionHostTerminal},
+				ScopeType: "domain", ScopeIDs: []uuid.UUID{testDomain2}, Effect: "allow",
+			}, true,
+		},
+		{
+			"domain actor cannot cover global target", actorGrant(func(*Grant) {}),
+			Grant{
+				SubjectID: testOtherUser, Actions: []Action{ActionHostTerminal},
+				ScopeType: "global", Effect: "allow",
+			}, false,
+		},
+		{
+			"empty tag target cannot be delegated", actorGrant(func(g *Grant) {
+				g.ScopeType = "global"
+				g.ScopeIDs = nil
+			}),
+			Grant{
+				SubjectID: testOtherUser, Actions: []Action{ActionHostTerminal},
+				ScopeType: "tag", Effect: "allow",
 			}, false,
 		},
 	}
