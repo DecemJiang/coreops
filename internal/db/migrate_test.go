@@ -1,0 +1,47 @@
+// 文件名: migrate_test.go
+// 描述: 数据库迁移的集成测试，验证迁移可重复执行且表结构可用
+// 作者: 江超欢
+// 创建日期: 2026-12-11
+
+package db
+
+import (
+	"context"
+	"os"
+	"testing"
+)
+
+// TestMigrateIsIdempotent 验证迁移可重复执行，且 migrations 记录与表结构正确
+func TestMigrateIsIdempotent(t *testing.T) {
+	url := os.Getenv("TEST_DATABASE_URL")
+	if url == "" {
+		t.Skip("TEST_DATABASE_URL not set")
+	}
+	ctx := context.Background()
+	pool, err := Connect(ctx, url)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pool.Close()
+
+	if err := Migrate(ctx, pool); err != nil {
+		t.Fatal(err)
+	}
+	if err := Migrate(ctx, pool); err != nil {
+		t.Fatalf("second run: %v", err)
+	}
+
+	var n int
+	if err := pool.QueryRow(ctx, "select count(*) from users").Scan(&n); err != nil {
+		t.Fatal(err)
+	}
+
+	// 每个迁移文件在 schema_migrations 中只记录一次
+	var applied int
+	if err := pool.QueryRow(ctx, "select count(*) from schema_migrations where filename = '0001_init.sql'").Scan(&applied); err != nil {
+		t.Fatal(err)
+	}
+	if applied != 1 {
+		t.Fatalf("schema_migrations 记录数 = %d, 期望 1", applied)
+	}
+}
