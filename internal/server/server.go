@@ -1,5 +1,5 @@
 // 文件名: server.go
-// 描述: 中心节点的 HTTP 服务构造与健康检查路由
+// 描述: 中心节点的 HTTP 服务构造与路由注册
 // 作者: 江超欢
 // 创建日期: 2026-12-11
 package server
@@ -7,17 +7,34 @@ package server
 import (
 	"net/http"
 
+	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/coreops/coreops/internal/auth"
 	"github.com/coreops/coreops/internal/config"
+	"github.com/coreops/coreops/internal/httpapi"
 )
 
-// New 根据配置构造 HTTP 服务，路由暂只有健康检查
-func New(cfg config.Config) *http.Server {
+// Deps 服务运行依赖；Pool 为空时只注册健康检查
+type Deps struct {
+	Pool *pgxpool.Pool
+}
+
+// New 根据配置与依赖构造 HTTP 服务
+func New(cfg config.Config, deps Deps) *http.Server {
 	mux := http.NewServeMux()
 	// 健康检查供负载均衡与容器探针使用，固定返回 ok
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		w.Write([]byte(`{"status":"ok"}`))
 	})
+
+	if deps.Pool != nil {
+		sessions := auth.NewSessions(deps.Pool, cfg.SessionTTL)
+		local := auth.NewLocal(auth.NewPGUserStore(deps.Pool))
+		mux.HandleFunc("POST /api/login", httpapi.Login(local, sessions))
+		mux.HandleFunc("POST /api/logout", httpapi.Logout(sessions))
+		mux.Handle("GET /api/me", httpapi.RequireUser(sessions)(http.HandlerFunc(httpapi.Me)))
+	}
 
 	return &http.Server{
 		Addr:    cfg.Listen,
