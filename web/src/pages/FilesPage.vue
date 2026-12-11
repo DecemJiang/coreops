@@ -171,13 +171,7 @@ onMounted(load)
     >
       <el-table-column label="名称">
         <template #default="{ row }">
-          <span
-            class="name"
-            :class="{ dir: row.is_dir }"
-            @click="row.is_dir && open(joinPath(currentPath, row.name))"
-          >
-            {{ row.name }}
-          </span>
+          <span class="name" :class="{ dir: row.is_dir }">{{ row.name }}</span>
         </template>
       </el-table-column>
       <el-table-column label="大小" width="120">
@@ -188,6 +182,7 @@ onMounted(load)
       </el-table-column>
       <el-table-column label="操作" width="100">
         <template #default="{ row }">
+          <!-- shortcut: 下载必须走 <a href> 由浏览器流式处理，后端错误只能显示为浏览器原始响应，需要页面内提示时改为先 fetch 预检 -->
           <a
             v-if="!row.is_dir"
             :href="downloadURL(hostId, account, joinPath(currentPath, row.name))"
@@ -226,6 +221,5 @@ onMounted(load)
 }
 .name.dir {
   color: var(--el-color-primary);
-  cursor: pointer;
 }
 </style>
