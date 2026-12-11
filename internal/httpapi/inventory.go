@@ -5,7 +5,6 @@
 package httpapi
 
 import (
-	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -46,6 +45,8 @@ func (h *Inventory) Register(mux *http.ServeMux, sessions *auth.Sessions) {
 	mux.Handle("DELETE /api/hosts/{id}", require(h.deleteHost))
 	mux.Handle("GET /api/hosts/{id}/accounts", require(h.listHostAccounts))
 	mux.Handle("POST /api/hosts/{id}/accounts", require(h.upsertHostAccount))
+	mux.Handle("PUT /api/hosts/{id}/accounts/{alias}", require(h.putHostAccount))
+	mux.Handle("GET /api/hosts/{id}/node-public-key", require(h.getNodePublicKey))
 	mux.Handle("GET /api/domains", require(h.listDomains))
 	mux.Handle("POST /api/domains", require(h.createDomain))
 	mux.Handle("GET /api/grants", require(h.listGrants))
@@ -445,7 +446,7 @@ func (h *Inventory) listHostAccounts(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, accounts)
 }
 
-// upsertHostAccount 处理 POST /api/hosts/{id}/accounts
+// upsertHostAccount 处理 POST /api/hosts/{id}/accounts，别名取自请求体
 func (h *Inventory) upsertHostAccount(w http.ResponseWriter, r *http.Request) {
 	if _, ok := requireManager(w, r, h.store, rbac.ActionInventoryManage); !ok {
 		return
@@ -458,37 +459,7 @@ func (h *Inventory) upsertHostAccount(w http.ResponseWriter, r *http.Request) {
 	if !decodeJSON(w, r, &req) {
 		return
 	}
-	ciphertext, err := base64.StdEncoding.DecodeString(req.CiphertextB64)
-	if err != nil {
-		http.Error(w, "invalid base64 ciphertext", http.StatusBadRequest)
-		return
-	}
-	account := inventory.HostAccount{
-		HostID:               id,
-		Alias:                req.Alias,
-		Username:             req.Username,
-		AuthType:             req.AuthType,
-		CredentialCiphertext: ciphertext,
-	}
-	// 只记录账户元信息，绝不写入凭据密文
-	if err := inventory.ValidateHostAccount(account); err != nil {
-		writeInventoryErr(w, err)
-		return
-	}
-	if !writeAudit(w, r, h.auditor, audit.Entry{
-		ActorID:    auditActor(r),
-		Action:     "host_account.create",
-		TargetType: "host",
-		TargetID:   id.String(),
-		Detail:     map[string]any{"alias": req.Alias, "username": req.Username, "auth_type": req.AuthType},
-	}) {
-		return
-	}
-	if err := h.svc.UpsertHostAccount(r.Context(), account); err != nil {
-		writeInventoryErr(w, err)
-		return
-	}
-	w.WriteHeader(http.StatusNoContent)
+	h.storeHostAccount(w, r, id, req.Alias, req)
 }
 
 // listDomains 处理 GET /api/domains

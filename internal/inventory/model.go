@@ -88,6 +88,8 @@ type Store interface {
 	CreateSite(ctx context.Context, name, desc string) (Site, error)
 	// ListNodes 列出节点，siteID 为 uuid.Nil 时返回全部
 	ListNodes(ctx context.Context, siteID uuid.UUID) ([]Node, error)
+	// NodePublicKey 返回节点的凭据加密公钥 PEM，节点未注册公钥时返回空串
+	NodePublicKey(ctx context.Context, nodeID uuid.UUID) (string, error)
 	// CreateNode 在站点下创建节点
 	CreateNode(ctx context.Context, siteID uuid.UUID, name string) (Node, error)
 	// ListHosts 按筛选条件列出主机

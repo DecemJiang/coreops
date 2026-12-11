@@ -66,6 +66,11 @@ type Agent struct {
 	encPriv   *rsa.PrivateKey
 	tlsConfig *tls.Config
 
+	// encOnce 保证凭据解密私钥只懒加载一次
+	encOnce sync.Once
+	// encErr 懒加载解密私钥的错误，加载成功后保持 nil
+	encErr error
+
 	// writeMu 串行化隧道写帧，避免心跳与后续任务响应并发写
 	writeMu sync.Mutex
 

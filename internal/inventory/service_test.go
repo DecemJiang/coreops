@@ -35,6 +35,11 @@ func (s *stubStore) CreateSite(_ context.Context, name, desc string) (Site, erro
 // ListNodes 返回空节点列表
 func (s *stubStore) ListNodes(context.Context, uuid.UUID) ([]Node, error) { return nil, nil }
 
+// NodePublicKey 返回未找到
+func (s *stubStore) NodePublicKey(context.Context, uuid.UUID) (string, error) {
+	return "", ErrNotFound
+}
+
 // CreateNode 返回新建节点
 func (s *stubStore) CreateNode(_ context.Context, siteID uuid.UUID, name string) (Node, error) {
 	return Node{SiteID: siteID, Name: name}, nil

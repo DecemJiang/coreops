@@ -87,6 +87,19 @@ func (s *PGStore) ListNodes(ctx context.Context, siteID uuid.UUID) ([]Node, erro
 	return nodes, rows.Err()
 }
 
+// NodePublicKey 读取节点的凭据加密公钥 PEM，原样返回库中保存的文本
+func (s *PGStore) NodePublicKey(ctx context.Context, nodeID uuid.UUID) (string, error) {
+	var pem string
+	err := s.pool.QueryRow(ctx, `select enc_public_key from nodes where id = $1`, nodeID).Scan(&pem)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return "", ErrNotFound
+	}
+	if err != nil {
+		return "", fmt.Errorf("查询节点公钥: %w", err)
+	}
+	return pem, nil
+}
+
 // CreateNode 在站点下创建节点
 func (s *PGStore) CreateNode(ctx context.Context, siteID uuid.UUID, name string) (Node, error) {
 	node := Node{SiteID: siteID, Name: name, Status: "pending"}

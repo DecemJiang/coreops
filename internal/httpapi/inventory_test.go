@@ -43,6 +43,11 @@ func (stubInventoryStore) ListNodes(context.Context, uuid.UUID) ([]inventory.Nod
 	return nil, nil
 }
 
+// NodePublicKey 返回未找到
+func (stubInventoryStore) NodePublicKey(context.Context, uuid.UUID) (string, error) {
+	return "", inventory.ErrNotFound
+}
+
 // CreateNode 返回节点
 func (stubInventoryStore) CreateNode(_ context.Context, siteID uuid.UUID, name string) (inventory.Node, error) {
 	return inventory.Node{SiteID: siteID, Name: name}, nil
