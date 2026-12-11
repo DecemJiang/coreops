@@ -1,0 +1,45 @@
+// 文件名: config_test.go
+// 描述: 配置加载的单元测试，校验必填项与默认值
+// 作者: 江超欢
+// 创建日期: 2026-12-11
+package config
+
+import (
+	"testing"
+	"time"
+)
+
+// TestLoadRequiresDatabaseURL 校验缺少数据库地址时 Load 返回错误
+func TestLoadRequiresDatabaseURL(t *testing.T) {
+	t.Setenv("COREOPS_DATABASE_URL", "")
+	_, err := Load()
+	if err == nil {
+		t.Fatal("expected error")
+	}
+}
+
+// TestLoadDefaults 校验未设置可选变量时使用默认值
+func TestLoadDefaults(t *testing.T) {
+	t.Setenv("COREOPS_DATABASE_URL", "postgres://localhost/coreops")
+	t.Setenv("COREOPS_LISTEN", "")
+	t.Setenv("COREOPS_DATA_DIR", "")
+	t.Setenv("COREOPS_SESSION_TTL", "")
+
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.Listen != ":8080" || cfg.DataDir != "./data" || cfg.SessionTTL != 8*time.Hour {
+		t.Fatalf("unexpected defaults: %+v", cfg)
+	}
+}
+
+// TestLoadRejectsInvalidSessionTTL 校验会话时长格式非法时报错
+func TestLoadRejectsInvalidSessionTTL(t *testing.T) {
+	t.Setenv("COREOPS_DATABASE_URL", "postgres://localhost/coreops")
+	t.Setenv("COREOPS_SESSION_TTL", "not-a-duration")
+
+	if _, err := Load(); err == nil {
+		t.Fatal("expected error")
+	}
+}

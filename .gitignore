@@ -1,0 +1,10 @@
+# 构建产物与本地运行时数据（录像等）
+bin/
+data/
+
+# 前端依赖与构建产物
+web/node_modules/
+web/dist/
+
+# Superpowers 工作目录
+.superpowers/
