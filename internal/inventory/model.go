@@ -7,6 +7,7 @@ package inventory
 import (
 	"context"
 	"errors"
+	"fmt"
 	"time"
 
 	"github.com/google/uuid"
@@ -22,6 +23,8 @@ var (
 	ErrNotFound = errors.New("资源不存在")
 	// ErrConflict 唯一约束冲突
 	ErrConflict = errors.New("资源已存在")
+	// ErrHostHasSessions 主机仍被终端会话引用，删除被外键拒绝
+	ErrHostHasSessions = fmt.Errorf("%w: 主机存在会话历史，无法删除", ErrConflict)
 )
 
 // Site 站点

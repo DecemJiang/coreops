@@ -235,6 +235,8 @@ func TestAccountBodyRejectsOversizedAndInvalid(t *testing.T) {
 			`{"username":"app","auth_type":"password","ciphertext_b64":""}`, http.StatusBadRequest},
 		{"非法认证类型", http.MethodPut, putPath,
 			fmt.Sprintf(`{"username":"app","auth_type":"token","ciphertext_b64":%q}`, ct), http.StatusBadRequest},
+		{"密钥认证暂不支持", http.MethodPut, putPath,
+			fmt.Sprintf(`{"username":"app","auth_type":"key","ciphertext_b64":%q}`, ct), http.StatusBadRequest},
 		{"空用户名", http.MethodPost, postPath,
 			fmt.Sprintf(`{"alias":"app","username":"","auth_type":"password","ciphertext_b64":%q}`, ct), http.StatusBadRequest},
 	}

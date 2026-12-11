@@ -5,6 +5,7 @@
 package httpapi
 
 import (
+	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
@@ -12,6 +13,7 @@ import (
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/pem"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -21,9 +23,22 @@ import (
 	"github.com/google/uuid"
 	"github.com/gorilla/websocket"
 
+	"github.com/coreops/coreops/internal/audit"
+	"github.com/coreops/coreops/internal/inventory"
 	"github.com/coreops/coreops/internal/nodes"
 	"github.com/coreops/coreops/internal/tunnel"
 )
+
+// stubNodeStatus 内存版节点状态查询
+type stubNodeStatus struct {
+	status string
+	err    error
+}
+
+// NodeStatus 返回预置状态
+func (s stubNodeStatus) NodeStatus(context.Context, uuid.UUID) (string, error) {
+	return s.status, s.err
+}
 
 // waitGatewayPeer 轮询等待节点挂载到 Hub
 func waitGatewayPeer(t *testing.T, hub *tunnel.Hub, nodeID uuid.UUID) {
@@ -61,7 +76,7 @@ func clientCertFor(t *testing.T, ca *nodes.CA, cn string) tls.Certificate {
 // TestConnectRequiresClientCert 校验未携带客户端证书的连接返回 401
 func TestConnectRequiresClientCert(t *testing.T) {
 	mux := http.NewServeMux()
-	NewNodeGateway(tunnel.NewHub()).Register(mux)
+	NewNodeGateway(tunnel.NewHub(), stubNodeStatus{status: "online"}).Register(mux)
 	srv := httptest.NewTLSServer(mux)
 	defer srv.Close()
 
@@ -85,7 +100,7 @@ func TestConnectRejectsNonUUIDSubjectCN(t *testing.T) {
 
 	hub := tunnel.NewHub()
 	mux := http.NewServeMux()
-	NewNodeGateway(hub).Register(mux)
+	NewNodeGateway(hub, stubNodeStatus{status: "online"}).Register(mux)
 
 	srv := httptest.NewUnstartedServer(mux)
 	srv.TLS = &tls.Config{ClientCAs: ca.CertPool(), ClientAuth: tls.VerifyClientCertIfGiven}
@@ -119,7 +134,7 @@ func TestConnectAttachesPeerFromClientCert(t *testing.T) {
 
 	hub := tunnel.NewHub()
 	mux := http.NewServeMux()
-	NewNodeGateway(hub).Register(mux)
+	NewNodeGateway(hub, stubNodeStatus{status: "online"}).Register(mux)
 
 	srv := httptest.NewUnstartedServer(mux)
 	srv.TLS = &tls.Config{ClientCAs: ca.CertPool(), ClientAuth: tls.VerifyClientCertIfGiven}
@@ -144,5 +159,60 @@ func TestConnectAttachesPeerFromClientCert(t *testing.T) {
 	waitGatewayPeer(t, hub, nodeID)
 	if _, ok := hub.Peer(spoofed); ok {
 		t.Fatal("不应使用请求参数中的节点 ID")
+	}
+}
+
+// TestConnectRejectsDisabledNode 集成：已禁用的节点即使证书有效也不能建立隧道
+func TestConnectRejectsDisabledNode(t *testing.T) {
+	ctx, pool := integrationPool(t)
+	ca, err := nodes.LoadOrCreateCA(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	store := inventory.NewPGStore(pool)
+	suffix := fmt.Sprintf("%d", time.Now().UnixNano())
+	site, err := store.CreateSite(ctx, "禁用节点站点-"+suffix, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	node, err := store.CreateNode(ctx, site.ID, "禁用节点-"+suffix)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		b := context.Background()
+		pool.Exec(b, `delete from nodes where id = $1`, node.ID)
+		pool.Exec(b, `delete from sites where id = $1`, site.ID)
+	})
+	if _, err := pool.Exec(ctx, `update nodes set status = 'disabled' where id = $1`, node.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	clientCert := clientCertFor(t, ca, node.ID.String())
+	hub := tunnel.NewHub()
+	mux := http.NewServeMux()
+	NewNodeGateway(hub, nodes.NewRegistry(pool, ca, audit.New(pool))).Register(mux)
+
+	srv := httptest.NewUnstartedServer(mux)
+	srv.TLS = &tls.Config{ClientCAs: ca.CertPool(), ClientAuth: tls.VerifyClientCertIfGiven}
+	srv.StartTLS()
+	defer srv.Close()
+
+	roots := x509.NewCertPool()
+	roots.AddCert(srv.Certificate())
+	dialer := websocket.Dialer{TLSClientConfig: &tls.Config{
+		RootCAs:      roots,
+		Certificates: []tls.Certificate{clientCert},
+	}}
+	conn, resp, err := dialer.Dial("wss"+strings.TrimPrefix(srv.URL, "https")+"/api/node/connect", nil)
+	if err == nil {
+		conn.Close()
+		t.Fatal("禁用节点不应升级成功")
+	}
+	if resp == nil || resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("状态码 = %v, 期望 403", resp)
+	}
+	if _, ok := hub.Peer(node.ID); ok {
+		t.Fatal("禁用节点不应挂载到 Hub")
 	}
 }

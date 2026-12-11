@@ -211,7 +211,6 @@ onMounted(async () => {
         <el-form-item label="认证方式">
           <el-select v-model="form.auth_type">
             <el-option label="密码" value="password" />
-            <el-option label="密钥" value="key" />
           </el-select>
         </el-form-item>
         <el-form-item label="密码">

@@ -7,13 +7,123 @@ package httpapi
 import (
 	"encoding/json"
 	"errors"
+	"net"
 	"net/http"
+	"sync"
+	"time"
 
 	"github.com/google/uuid"
 
 	"github.com/coreops/coreops/internal/audit"
 	"github.com/coreops/coreops/internal/auth"
 )
+
+// 登录失败限流参数：5 分钟内失败 5 次后锁定 5 分钟
+const (
+	maxLoginFailures   = 5
+	loginFailureWindow = 5 * time.Minute
+	loginLockout       = 5 * time.Minute
+)
+
+// loginAttempt 单个 username+客户端 IP 的失败计数
+type loginAttempt struct {
+	failures    int
+	windowStart time.Time
+	lockedUntil time.Time
+}
+
+// LoginThrottle 进程内登录失败限流，键为用户名+客户端 IP
+type LoginThrottle struct {
+	mu      sync.Mutex
+	entries map[string]*loginAttempt
+}
+
+// NewLoginThrottle 构造登录限流器
+func NewLoginThrottle() *LoginThrottle {
+	return &LoginThrottle{entries: make(map[string]*loginAttempt)}
+}
+
+// Locked 判断键是否处于锁定期；访问时顺带清理已过期条目
+func (t *LoginThrottle) Locked(key string) bool {
+	if t == nil {
+		return false
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	now := time.Now()
+	t.cleanupLocked(now)
+	e, ok := t.entries[key]
+	if !ok {
+		return false
+	}
+	return !e.lockedUntil.IsZero() && now.Before(e.lockedUntil)
+}
+
+// Fail 记录一次失败；达到阈值后在 5 分钟内锁定该键
+func (t *LoginThrottle) Fail(key string) {
+	if t == nil {
+		return
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	now := time.Now()
+	e, ok := t.entries[key]
+	if !ok || now.Sub(e.windowStart) > loginFailureWindow {
+		e = &loginAttempt{windowStart: now}
+		t.entries[key] = e
+	}
+	e.failures++
+	if e.failures >= maxLoginFailures {
+		e.lockedUntil = now.Add(loginLockout)
+	}
+	t.cleanupLocked(now)
+}
+
+// Reset 登录成功后清除该键的失败计数
+func (t *LoginThrottle) Reset(key string) {
+	if t == nil {
+		return
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	delete(t.entries, key)
+}
+
+// cleanupLocked 删除锁定期已过或失败窗口已过期的条目，避免 map 无限增长
+func (t *LoginThrottle) cleanupLocked(now time.Time) {
+	for key, e := range t.entries {
+		if !e.lockedUntil.IsZero() {
+			if !now.Before(e.lockedUntil) {
+				delete(t.entries, key)
+			}
+			continue
+		}
+		if now.Sub(e.windowStart) > loginFailureWindow {
+			delete(t.entries, key)
+		}
+	}
+}
+
+// loginThrottleKey 用用户名与客户端 IP 组成限流键
+func loginThrottleKey(r *http.Request, username string) string {
+	ip := r.RemoteAddr
+	if host, _, err := net.SplitHostPort(r.RemoteAddr); err == nil {
+		ip = host
+	}
+	return username + "|" + ip
+}
+
+// cookieSecure 按 COREOPS_COOKIE_SECURE 决定 Cookie 是否设置 Secure
+func cookieSecure(r *http.Request, mode string) bool {
+	switch mode {
+	case "true":
+		return true
+	case "false":
+		return false
+	default:
+		return r.TLS != nil // 本地 HTTP 开发不启用 Secure
+	}
+}
 
 // loginRequest 登录请求体
 type loginRequest struct {
@@ -29,17 +139,24 @@ type meResponse struct {
 	IsPlatformAdmin bool   `json:"is_platform_admin"`
 }
 
-// Login 处理登录：校验凭据、先写审计再创建会话并下发 Cookie
-func Login(authn auth.Authenticator, sessions *auth.Sessions, auditor *audit.Service) http.HandlerFunc {
+// Login 处理登录：校验限流与凭据、先写审计再创建会话并下发 Cookie
+func Login(authn auth.Authenticator, sessions *auth.Sessions, auditor *audit.Service, secureMode string, throttle *LoginThrottle) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
+		r.Body = http.MaxBytesReader(w, r.Body, 8<<10)
 		var req loginRequest
-		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-			http.Error(w, "invalid request", http.StatusBadRequest)
+		if !decodeJSON(w, r, &req) {
+			return
+		}
+
+		key := loginThrottleKey(r, req.Username)
+		if throttle.Locked(key) {
+			http.Error(w, "too many login attempts", http.StatusTooManyRequests)
 			return
 		}
 
 		principal, err := authn.Authenticate(r.Context(), req.Username, req.Password)
 		if errors.Is(err, auth.ErrInvalidCredentials) {
+			throttle.Fail(key)
 			http.Error(w, "unauthorized", http.StatusUnauthorized)
 			return
 		}
@@ -47,6 +164,7 @@ func Login(authn auth.Authenticator, sessions *auth.Sessions, auditor *audit.Ser
 			http.Error(w, "internal server error", http.StatusInternalServerError)
 			return
 		}
+		throttle.Reset(key)
 
 		// 先写审计，失败则不创建会话
 		if !writeAudit(w, r, auditor, audit.Entry{
@@ -70,7 +188,7 @@ func Login(authn auth.Authenticator, sessions *auth.Sessions, auditor *audit.Ser
 			Value:    token,
 			Path:     "/",
 			HttpOnly: true,
-			Secure:   r.TLS != nil, // 本地 HTTP 开发不启用 Secure
+			Secure:   cookieSecure(r, secureMode),
 			SameSite: http.SameSiteLaxMode,
 		})
 		writeJSON(w, http.StatusOK, map[string]string{"username": principal.Username})
@@ -78,7 +196,7 @@ func Login(authn auth.Authenticator, sessions *auth.Sessions, auditor *audit.Ser
 }
 
 // Logout 删除当前会话并清除 Cookie；先写审计，失败则不删除会话
-func Logout(sessions *auth.Sessions, auditor *audit.Service) http.HandlerFunc {
+func Logout(sessions *auth.Sessions, auditor *audit.Service, secureMode string) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if cookie, err := r.Cookie(sessionCookieName); err == nil {
 			// 会话有效时以对应用户为审计主体；无效会话直接清理 Cookie
@@ -109,7 +227,7 @@ func Logout(sessions *auth.Sessions, auditor *audit.Service) http.HandlerFunc {
 			Path:     "/",
 			MaxAge:   -1,
 			HttpOnly: true,
-			Secure:   r.TLS != nil,
+			Secure:   cookieSecure(r, secureMode),
 			SameSite: http.SameSiteLaxMode,
 		})
 		w.WriteHeader(http.StatusNoContent)

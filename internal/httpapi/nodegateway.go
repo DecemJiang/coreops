@@ -5,25 +5,35 @@
 package httpapi
 
 import (
+	"context"
+	"errors"
 	"log"
 	"net/http"
 
 	"github.com/google/uuid"
 	"github.com/gorilla/websocket"
 
+	"github.com/coreops/coreops/internal/nodes"
 	"github.com/coreops/coreops/internal/tunnel"
 )
+
+// NodeStatusLookup 查询节点状态；节点不存在时返回 nodes.ErrNodeNotFound
+type NodeStatusLookup interface {
+	NodeStatus(ctx context.Context, id uuid.UUID) (string, error)
+}
 
 // NodeGateway 节点隧道入口
 type NodeGateway struct {
 	hub      *tunnel.Hub
+	status   NodeStatusLookup
 	upgrader websocket.Upgrader
 }
 
-// NewNodeGateway 构造节点隧道入口
-func NewNodeGateway(hub *tunnel.Hub) *NodeGateway {
+// NewNodeGateway 构造节点隧道入口；status 用于拒绝已禁用或不存在的节点
+func NewNodeGateway(hub *tunnel.Hub, status NodeStatusLookup) *NodeGateway {
 	return &NodeGateway{
-		hub: hub,
+		hub:    hub,
+		status: status,
 		upgrader: websocket.Upgrader{
 			// 节点主动连入，身份由 mTLS 证书决定，不做浏览器同源校验
 			CheckOrigin: func(*http.Request) bool { return true },
@@ -45,6 +55,21 @@ func (g *NodeGateway) Connect(w http.ResponseWriter, r *http.Request) {
 	nodeID, err := uuid.Parse(r.TLS.VerifiedChains[0][0].Subject.CommonName)
 	if err != nil {
 		http.Error(w, "unauthorized", http.StatusUnauthorized)
+		return
+	}
+
+	// 已禁用或不存在的节点不得建立隧道；此处在升级 WebSocket 之前拒绝
+	status, err := g.status.NodeStatus(r.Context(), nodeID)
+	if errors.Is(err, nodes.ErrNodeNotFound) {
+		http.Error(w, "forbidden", http.StatusForbidden)
+		return
+	}
+	if err != nil {
+		http.Error(w, "internal server error", http.StatusInternalServerError)
+		return
+	}
+	if status == "disabled" {
+		http.Error(w, "forbidden", http.StatusForbidden)
 		return
 	}
 

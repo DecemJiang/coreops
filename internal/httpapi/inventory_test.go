@@ -265,6 +265,63 @@ func TestHostWritesRespectDomainScope(t *testing.T) {
 	}
 }
 
+// TestDeleteHostWithSessionHistoryReturnsConflict 集成：有终端会话历史的主机删除返回 409，无历史仍可删除
+func TestDeleteHostWithSessionHistoryReturnsConflict(t *testing.T) {
+	ctx, pool := integrationPool(t)
+	store := inventory.NewPGStore(pool)
+	suffix := fmt.Sprintf("%d", time.Now().UnixNano())
+
+	site, err := store.CreateSite(ctx, "删除主机测试站点-"+suffix, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	node, err := store.CreateNode(ctx, site.ID, "删除主机测试节点-"+suffix)
+	if err != nil {
+		t.Fatal(err)
+	}
+	withSessions, err := store.CreateHost(ctx, inventory.Host{
+		NodeID: node.ID, Name: "with-session-" + suffix, Address: "10.20.0.1", Port: 22, OS: "linux",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	plain, err := store.CreateHost(ctx, inventory.Host{
+		NodeID: node.ID, Name: "no-session-" + suffix, Address: "10.20.0.2", Port: 22, OS: "linux",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sessionUser := insertTestUser(t, pool, false)
+	t.Cleanup(func() {
+		b := context.Background()
+		pool.Exec(b, `delete from terminal_sessions where host_id = $1`, withSessions.ID)
+		pool.Exec(b, `delete from hosts where node_id = $1`, node.ID)
+		pool.Exec(b, `delete from nodes where id = $1`, node.ID)
+		pool.Exec(b, `delete from sites where id = $1`, site.ID)
+	})
+	if _, err := pool.Exec(ctx,
+		`insert into terminal_sessions (user_id, host_id, node_id, account_alias, cols, rows)
+		 values ($1, $2, $3, 'app', 80, 24)`,
+		sessionUser, withSessions.ID, node.ID,
+	); err != nil {
+		t.Fatal(err)
+	}
+
+	sessions := auth.NewSessions(pool, time.Hour)
+	mux := http.NewServeMux()
+	NewInventory(store, audit.New(pool)).Register(mux, sessions)
+	cookie := newTestSession(t, sessions, insertTestUser(t, pool, true))
+
+	rec := doJSON(mux, http.MethodDelete, "/api/hosts/"+withSessions.ID.String(), cookie, "")
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("有会话历史删除状态码 = %d, 期望 409，响应 %s", rec.Code, rec.Body.String())
+	}
+	rec = doJSON(mux, http.MethodDelete, "/api/hosts/"+plain.ID.String(), cookie, "")
+	if rec.Code != http.StatusNoContent {
+		t.Fatalf("无会话历史删除状态码 = %d, 期望 204，响应 %s", rec.Code, rec.Body.String())
+	}
+}
+
 // TestImportHostsCSV 集成：按行导入主机，逐行判定业务域权限并按 (node_id,address,port) 幂等写入
 func TestImportHostsCSV(t *testing.T) {
 	ctx, pool := integrationPool(t)

@@ -19,6 +19,7 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"github.com/coreops/coreops/internal/audit"
 	"github.com/coreops/coreops/internal/inventory"
 )
 
@@ -28,18 +29,35 @@ var ErrTokenUsed = errors.New("注册令牌无效或已使用")
 // ErrInvalidCSR 节点提交的 CSR 无法解析或签名校验失败
 var ErrInvalidCSR = errors.New("CSR 无效")
 
+// ErrNodeNotFound 节点不存在
+var ErrNodeNotFound = errors.New("节点不存在")
+
 // tokenTTL 注册令牌有效期
 const tokenTTL = 24 * time.Hour
 
 // Registry 节点注册存储，负责令牌签发与消费
 type Registry struct {
-	pool *pgxpool.Pool
-	ca   *CA
+	pool    *pgxpool.Pool
+	ca      *CA
+	auditor *audit.Service
 }
 
-// NewRegistry 构造节点注册仓储
-func NewRegistry(pool *pgxpool.Pool, ca *CA) *Registry {
-	return &Registry{pool: pool, ca: ca}
+// NewRegistry 构造节点注册仓储；auditor 用于注册换证时在同一事务内写审计
+func NewRegistry(pool *pgxpool.Pool, ca *CA, auditor *audit.Service) *Registry {
+	return &Registry{pool: pool, ca: ca, auditor: auditor}
+}
+
+// NodeStatus 查询节点状态；节点不存在时返回 ErrNodeNotFound
+func (r *Registry) NodeStatus(ctx context.Context, nodeID uuid.UUID) (string, error) {
+	var status string
+	err := r.pool.QueryRow(ctx, `select status from nodes where id = $1`, nodeID).Scan(&status)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return "", ErrNodeNotFound
+	}
+	if err != nil {
+		return "", fmt.Errorf("查询节点状态: %w", err)
+	}
+	return status, nil
 }
 
 // CreateNodeWithToken 在站点下创建节点并签发一次性注册令牌，返回明文令牌（仅此一次）
@@ -100,15 +118,30 @@ func (r *Registry) Enroll(ctx context.Context, token string, csrPEM []byte, encP
 		return uuid.Nil, nil, fmt.Errorf("消费注册令牌: %w", err)
 	}
 
+	var name string
+	if err := tx.QueryRow(ctx, `select name from nodes where id = $1`, nodeID).Scan(&name); err != nil {
+		return uuid.Nil, nil, fmt.Errorf("查询注册节点名称: %w", err)
+	}
+
 	der, err := r.ca.SignCSR(csrPEM, nodeID.String())
 	if err != nil {
 		return uuid.Nil, nil, fmt.Errorf("%w: %v", ErrInvalidCSR, err)
 	}
+	fp := fingerprint(der)
 	if _, err := tx.Exec(ctx,
 		`update nodes set enc_public_key = $2, cert_fingerprint = $3, status = 'pending' where id = $1`,
-		nodeID, encPublicKeyPEM, fingerprint(der),
+		nodeID, encPublicKeyPEM, fp,
 	); err != nil {
 		return uuid.Nil, nil, fmt.Errorf("更新节点注册信息: %w", err)
+	}
+	// 注册换证与审计必须在同一事务内完成，审计失败则整体回滚
+	if err := r.auditor.LogTx(ctx, tx, audit.Entry{
+		Action:     "node.enroll",
+		TargetType: "node",
+		TargetID:   nodeID.String(),
+		Detail:     map[string]any{"name": name, "fingerprint": fp},
+	}); err != nil {
+		return uuid.Nil, nil, fmt.Errorf("写入注册审计: %w", err)
 	}
 	if err := tx.Commit(ctx); err != nil {
 		return uuid.Nil, nil, fmt.Errorf("提交注册事务: %w", err)

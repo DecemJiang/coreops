@@ -130,9 +130,9 @@ docker run --rm --entrypoint /usr/local/bin/coreops-node `
 
 ## 已知限制
 
-- **删除有会话历史的主机返回 500**：`terminal_sessions.host_id` 外键没有 `ON DELETE` 级联，删除主机时若存在终端会话会被拒绝，以免丢失审计关联。需要后续任务定义归档或级联策略；当前冒烟测试会保留这类主机并打印 `cleanup skipped: host has session history (known FK limitation)`。
+- **删除有会话历史的主机返回 409**：`terminal_sessions.host_id` 外键没有 `ON DELETE` 级联，删除主机时若存在终端会话会被拒绝并返回 409 与“主机存在会话历史，无法删除”，以免丢失审计关联。需要后续任务定义归档或级联策略；当前冒烟测试会保留这类主机并打印 `cleanup skipped: host has session history (known FK limitation)`。
 - 冒烟测试每次运行会创建新节点与主机，重复运行会在数据库中累积资源。
-- M1 的录像落本地磁盘，磁带/对象存储与跨节点重传不在范围内。
+- M1 的录像落本地磁盘；隧道断开时未上传完的录像保留在节点本地，由节点在 M1.1 中重试上传，磁带/对象存储等长期存储不在 M1 范围内。
 
 ## 常用命令
 

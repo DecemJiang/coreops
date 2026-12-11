@@ -96,6 +96,7 @@ func (h *Nodes) createNode(w http.ResponseWriter, r *http.Request) {
 
 // enroll 处理 POST /api/node/enroll；令牌无效、过期或已使用统一返回 401，不泄露具体原因
 func (h *Nodes) enroll(w http.ResponseWriter, r *http.Request) {
+	r.Body = http.MaxBytesReader(w, r.Body, 64<<10)
 	var req enrollRequest
 	if !decodeJSON(w, r, &req) {
 		return

@@ -22,6 +22,7 @@ import (
 	"github.com/gorilla/websocket"
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"github.com/coreops/coreops/internal/audit"
 	"github.com/coreops/coreops/internal/db"
 	"github.com/coreops/coreops/internal/nodes"
 )
@@ -352,7 +353,7 @@ func TestRegisterAndHeartbeatPersistNodeState(t *testing.T) {
 	}
 
 	hub := NewHub()
-	hub.Status = nodes.NewRegistry(pool, ca)
+	hub.Status = nodes.NewRegistry(pool, ca, audit.New(pool))
 
 	conn := attachTestPeer(t, hub, nodeID)
 	if _, ok := hub.Peer(nodeID); !ok {
@@ -435,7 +436,7 @@ func TestStaleOfflineWriteDoesNotOverwriteReconnect(t *testing.T) {
 		t.Fatal(err)
 	}
 	store := &blockingOffline{
-		NodeStatusStore: nodes.NewRegistry(pool, ca),
+		NodeStatusStore: nodes.NewRegistry(pool, ca, audit.New(pool)),
 		started:         make(chan struct{}),
 		release:         make(chan struct{}),
 		finished:        make(chan struct{}),
@@ -498,7 +499,7 @@ func TestReplacedPeerDoesNotMarkNodeOffline(t *testing.T) {
 		t.Fatal(err)
 	}
 	hub := NewHub()
-	hub.Status = nodes.NewRegistry(pool, ca)
+	hub.Status = nodes.NewRegistry(pool, ca, audit.New(pool))
 
 	// 先挂 A 并订阅一个会话
 	attachTestPeer(t, hub, nodeID)

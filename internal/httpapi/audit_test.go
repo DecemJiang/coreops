@@ -158,7 +158,7 @@ func TestSuccessfulWritesAppendAudit(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	NewNodes(nodes.NewRegistry(pool, nodeCA), nodeCA, store, audit.New(pool)).Register(mux, sessions)
+	NewNodes(nodes.NewRegistry(pool, nodeCA, audit.New(pool)), nodeCA, store, audit.New(pool)).Register(mux, sessions)
 
 	accountBody := fmt.Sprintf(`{"alias":"app","username":"app","auth_type":"password","ciphertext_b64":%q}`,
 		base64.StdEncoding.EncodeToString([]byte("cipher")))

@@ -63,7 +63,8 @@ func TestLoginHandlerSetsCookie(t *testing.T) {
 	})
 
 	sessions := auth.NewSessions(pool, time.Hour)
-	handler := Login(auth.NewLocal(auth.NewPGUserStore(pool)), sessions, audit.New(pool))
+	authn := auth.NewLocal(auth.NewPGUserStore(pool))
+	handler := Login(authn, sessions, audit.New(pool), "auto", NewLoginThrottle())
 
 	req := httptest.NewRequest(http.MethodPost, "/api/login",
 		strings.NewReader(`{"username":"`+username+`","password":"secret-password"}`))
@@ -87,6 +88,21 @@ func TestLoginHandlerSetsCookie(t *testing.T) {
 	}
 	if cookie.Secure {
 		t.Fatal("非 TLS 请求不应设置 Secure")
+	}
+
+	// 强制 Secure 时，即使请求走明文 HTTP 也应设置 Secure
+	secureHandler := Login(authn, sessions, audit.New(pool), "true", NewLoginThrottle())
+	secureReq := httptest.NewRequest(http.MethodPost, "/api/login",
+		strings.NewReader(`{"username":"`+username+`","password":"secret-password"}`))
+	secureRec := httptest.NewRecorder()
+	secureHandler.ServeHTTP(secureRec, secureReq)
+	if secureRec.Code != http.StatusOK {
+		t.Fatalf("强制 Secure 登录状态码 = %d, 期望 200，响应 %s", secureRec.Code, secureRec.Body.String())
+	}
+	for _, c := range secureRec.Result().Cookies() {
+		if c.Name == sessionCookieName && !c.Secure {
+			t.Fatal("强制 Secure 时 Cookie 未设置 Secure")
+		}
 	}
 
 	// 携带 Cookie 访问 /api/me 应识别出当前用户
@@ -113,7 +129,7 @@ func TestLoginRejectsUnicodePasswordMismatch(t *testing.T) {
 		hash: string(hash),
 	})
 
-	handler := Login(local, nil, nil)
+	handler := Login(local, nil, nil, "auto", NewLoginThrottle())
 	req := httptest.NewRequest(http.MethodPost, "/api/login",
 		strings.NewReader(`{"username":"alice","password":"密码 含空格 \"引号\""}`))
 	rec := httptest.NewRecorder()
@@ -121,5 +137,81 @@ func TestLoginRejectsUnicodePasswordMismatch(t *testing.T) {
 
 	if rec.Code != http.StatusUnauthorized {
 		t.Fatalf("状态码 = %d, 期望 401，响应 %s", rec.Code, rec.Body.String())
+	}
+}
+
+// TestCookieSecureForcedTrueOverHTTP 校验强制 Secure 时明文 HTTP 请求也设置 Secure
+func TestCookieSecureForcedTrueOverHTTP(t *testing.T) {
+	req := httptest.NewRequest(http.MethodPost, "/api/login", nil)
+	if req.TLS != nil {
+		t.Fatal("测试请求应为明文 HTTP")
+	}
+	if !cookieSecure(req, "true") {
+		t.Fatal("secure=true 时明文请求也应设置 Secure")
+	}
+	if cookieSecure(req, "auto") {
+		t.Fatal("auto 模式下明文请求不应设置 Secure")
+	}
+	if cookieSecure(req, "false") {
+		t.Fatal("secure=false 时不应设置 Secure")
+	}
+}
+
+// TestLoginRejectsOversizedBody 校验登录请求体超过 8 KiB 时返回 413
+func TestLoginRejectsOversizedBody(t *testing.T) {
+	handler := Login(nil, nil, nil, "auto", NewLoginThrottle())
+	body := `{"username":"alice","password":"` + strings.Repeat("a", 9<<10) + `"}`
+	req := httptest.NewRequest(http.MethodPost, "/api/login", strings.NewReader(body))
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("状态码 = %d, 期望 413，响应 %s", rec.Code, rec.Body.String())
+	}
+}
+
+// TestLoginThrottleLocksAfterFiveFailures 校验同一用户名+IP 连续失败 5 次后返回 429
+func TestLoginThrottleLocksAfterFiveFailures(t *testing.T) {
+	hash, err := bcrypt.GenerateFromPassword([]byte("right-password"), 12)
+	if err != nil {
+		t.Fatal(err)
+	}
+	local := auth.NewLocal(fakeStore{
+		user: auth.User{Username: "alice", Source: "local"},
+		hash: string(hash),
+	})
+	handler := Login(local, nil, nil, "auto", NewLoginThrottle())
+	body := `{"username":"alice","password":"wrong-password"}`
+
+	for i := 0; i < maxLoginFailures; i++ {
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/login", strings.NewReader(body)))
+		if rec.Code != http.StatusUnauthorized {
+			t.Fatalf("第 %d 次失败状态码 = %d, 期望 401", i+1, rec.Code)
+		}
+	}
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/login", strings.NewReader(body)))
+	if rec.Code != http.StatusTooManyRequests {
+		t.Fatalf("锁定后状态码 = %d, 期望 429，响应 %s", rec.Code, rec.Body.String())
+	}
+}
+
+// TestLoginThrottleReset 校验登录成功后清除失败计数
+func TestLoginThrottleReset(t *testing.T) {
+	throttle := NewLoginThrottle()
+	key := "alice|192.0.2.1"
+	for i := 0; i < maxLoginFailures; i++ {
+		throttle.Fail(key)
+	}
+	if !throttle.Locked(key) {
+		t.Fatal("5 次失败后应处于锁定状态")
+	}
+	throttle.Reset(key)
+	if throttle.Locked(key) {
+		t.Fatal("Reset 后不应再锁定")
+	}
+	throttle.Fail(key)
+	if throttle.Locked(key) {
+		t.Fatal("Reset 后单次失败不应锁定")
 	}
 }

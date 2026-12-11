@@ -34,6 +34,8 @@ type Config struct {
 	TLSCert string
 	// TLSKey HTTPS 私钥路径；与 TLSCert 同时配置时启用 HTTPS
 	TLSKey string
+	// CookieSecure 会话 Cookie 的 Secure 策略：auto（默认，按请求 TLS 判断）、true、false
+	CookieSecure string
 	// WebDir 前端构建产物目录；index.html 不存在时跳过静态服务
 	WebDir string
 }
@@ -51,14 +53,26 @@ func Load() (Config, error) {
 		LDAPBindPassword: os.Getenv("COREOPS_LDAP_BIND_PASSWORD"),
 		LDAPUserFilter:   getenv("COREOPS_LDAP_USER_FILTER", "(uid=%s)"),
 
-		TLSCert: os.Getenv("COREOPS_TLS_CERT"),
-		TLSKey:  os.Getenv("COREOPS_TLS_KEY"),
-		WebDir:  getenv("COREOPS_WEB_DIR", "./web/dist"),
+		TLSCert:      os.Getenv("COREOPS_TLS_CERT"),
+		TLSKey:       os.Getenv("COREOPS_TLS_KEY"),
+		CookieSecure: getenv("COREOPS_COOKIE_SECURE", "auto"),
+		WebDir:       getenv("COREOPS_WEB_DIR", "./web/dist"),
 	}
 
 	// 数据库地址没有合理默认值，缺失时直接拒绝启动
 	if cfg.DatabaseURL == "" {
 		return Config{}, fmt.Errorf("COREOPS_DATABASE_URL 不能为空")
+	}
+
+	// 证书与私钥必须成对配置，半配置直接拒绝启动而不是退回明文 HTTP
+	if (cfg.TLSCert == "") != (cfg.TLSKey == "") {
+		return Config{}, fmt.Errorf("COREOPS_TLS_CERT 与 COREOPS_TLS_KEY 必须同时配置")
+	}
+
+	switch cfg.CookieSecure {
+	case "auto", "true", "false":
+	default:
+		return Config{}, fmt.Errorf("COREOPS_COOKIE_SECURE 只能是 auto、true 或 false")
 	}
 
 	ttl, err := time.ParseDuration(getenv("COREOPS_SESSION_TTL", "8h"))

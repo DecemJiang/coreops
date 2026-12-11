@@ -12,16 +12,19 @@ import (
 	"crypto/sha256"
 	"crypto/x509"
 	"encoding/hex"
+	"encoding/json"
 	"encoding/pem"
 	"errors"
 	"fmt"
 	"os"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"github.com/coreops/coreops/internal/audit"
 	"github.com/coreops/coreops/internal/db"
 )
 
@@ -74,7 +77,7 @@ func testCSR(t *testing.T) []byte {
 func TestRegistrationTokenIsSingleUse(t *testing.T) {
 	ctx, pool := integrationPool(t)
 	ca := newTestCA(t)
-	reg := NewRegistry(pool, ca)
+	reg := NewRegistry(pool, ca, audit.New(pool))
 	suffix := fmt.Sprintf("%d", time.Now().UnixNano())
 	siteID := insertSite(t, pool, "令牌站点-"+suffix)
 
@@ -103,7 +106,7 @@ func TestRegistrationTokenIsSingleUse(t *testing.T) {
 func TestEnrollStoresEncryptionPublicKey(t *testing.T) {
 	ctx, pool := integrationPool(t)
 	ca := newTestCA(t)
-	reg := NewRegistry(pool, ca)
+	reg := NewRegistry(pool, ca, audit.New(pool))
 	suffix := fmt.Sprintf("%d", time.Now().UnixNano())
 	siteID := insertSite(t, pool, "公钥站点-"+suffix)
 
@@ -146,5 +149,101 @@ func TestEnrollStoresEncryptionPublicKey(t *testing.T) {
 	}
 	if gotStat != "pending" {
 		t.Fatalf("status = %q, 期望 pending", gotStat)
+	}
+}
+
+// TestEnrollWritesAuditEntry 校验注册成功时在同一事务内写入 node.enroll 审计，且详情不含令牌或公钥
+func TestEnrollWritesAuditEntry(t *testing.T) {
+	ctx, pool := integrationPool(t)
+	ca := newTestCA(t)
+	reg := NewRegistry(pool, ca, audit.New(pool))
+	suffix := fmt.Sprintf("%d", time.Now().UnixNano())
+	siteID := insertSite(t, pool, "审计节点站点-"+suffix)
+	nodeName := "审计节点-" + suffix
+
+	nodeID, token, err := reg.CreateNodeWithToken(ctx, siteID, nodeName)
+	if err != nil {
+		t.Fatalf("CreateNodeWithToken: %v", err)
+	}
+	t.Cleanup(func() {
+		pool.Exec(context.Background(), `delete from nodes where id = $1`, nodeID)
+		pool.Exec(context.Background(), `delete from sites where id = $1`, siteID)
+	})
+
+	encKey := "-----BEGIN PUBLIC KEY-----\nZmFrZQ==\n-----END PUBLIC KEY-----"
+	if _, _, err := reg.Enroll(ctx, token, testCSR(t), encKey); err != nil {
+		t.Fatalf("Enroll: %v", err)
+	}
+
+	var (
+		actor      *uuid.UUID
+		action     string
+		targetType string
+		targetID   string
+		detail     []byte
+	)
+	if err := pool.QueryRow(ctx,
+		`select actor_id, action, target_type, target_id, detail
+		 from audit_logs where action = 'node.enroll' and target_id = $1 order by id desc limit 1`,
+		nodeID.String(),
+	).Scan(&actor, &action, &targetType, &targetID, &detail); err != nil {
+		t.Fatalf("查询注册审计: %v", err)
+	}
+	if actor != nil {
+		t.Fatalf("actor_id = %v, 期望 NULL", actor)
+	}
+	if targetType != "node" || targetID != nodeID.String() {
+		t.Fatalf("审计目标 = %s/%s, 期望 node/%s", targetType, targetID, nodeID)
+	}
+	var fields map[string]any
+	if err := json.Unmarshal(detail, &fields); err != nil {
+		t.Fatalf("解析审计详情: %v", err)
+	}
+	if fields["name"] != nodeName {
+		t.Fatalf("审计详情 name = %v, 期望 %q", fields["name"], nodeName)
+	}
+	if fp, _ := fields["fingerprint"].(string); fp == "" {
+		t.Fatal("审计详情缺少 fingerprint")
+	}
+	raw := string(detail)
+	if strings.Contains(raw, token) || strings.Contains(raw, encKey) {
+		t.Fatal("审计详情不应包含注册令牌或公钥")
+	}
+}
+
+// TestEnrollAbortsWhenAuditFails 校验审计不可用时注册回滚，令牌仍可重试
+func TestEnrollAbortsWhenAuditFails(t *testing.T) {
+	ctx, pool := integrationPool(t)
+	ca := newTestCA(t)
+	suffix := fmt.Sprintf("%d", time.Now().UnixNano())
+	siteID := insertSite(t, pool, "审计失败站点-"+suffix)
+
+	broken := NewRegistry(pool, ca, nil)
+	nodeID, token, err := broken.CreateNodeWithToken(ctx, siteID, "审计失败节点-"+suffix)
+	if err != nil {
+		t.Fatalf("CreateNodeWithToken: %v", err)
+	}
+	t.Cleanup(func() {
+		pool.Exec(context.Background(), `delete from nodes where id = $1`, nodeID)
+		pool.Exec(context.Background(), `delete from sites where id = $1`, siteID)
+	})
+
+	encKey := "-----BEGIN PUBLIC KEY-----\nZmFrZQ==\n-----END PUBLIC KEY-----"
+	if _, _, err := broken.Enroll(ctx, token, testCSR(t), encKey); err == nil {
+		t.Fatal("审计不可用时注册应失败")
+	}
+	var used bool
+	if err := pool.QueryRow(ctx,
+		`select used_at is not null from node_registration_tokens where node_id = $1`, nodeID,
+	).Scan(&used); err != nil {
+		t.Fatal(err)
+	}
+	if used {
+		t.Fatal("注册失败后令牌不应被消费")
+	}
+
+	reg := NewRegistry(pool, ca, audit.New(pool))
+	if _, _, err := reg.Enroll(ctx, token, testCSR(t), encKey); err != nil {
+		t.Fatalf("恢复审计后重试注册: %v", err)
 	}
 }

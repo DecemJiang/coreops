@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"strings"
 	"testing"
 	"time"
 
@@ -167,6 +168,24 @@ func TestUpsertHostAccountRejectsEmptyAlias(t *testing.T) {
 	err := svc.UpsertHostAccount(context.Background(), HostAccount{HostID: uuid.New(), Username: "root"})
 	if !errors.Is(err, ErrInvalid) {
 		t.Fatalf("err = %v, 期望 ErrInvalid", err)
+	}
+}
+
+// TestUpsertHostAccountRejectsKeyAuth 校验证书认证在 M1 被明确拒绝
+func TestUpsertHostAccountRejectsKeyAuth(t *testing.T) {
+	svc := NewService(&stubStore{})
+	err := svc.UpsertHostAccount(context.Background(), HostAccount{
+		HostID:               uuid.New(),
+		Alias:                "app",
+		Username:             "root",
+		AuthType:             "key",
+		CredentialCiphertext: []byte("cipher"),
+	})
+	if !errors.Is(err, ErrInvalid) {
+		t.Fatalf("err = %v, 期望 ErrInvalid", err)
+	}
+	if !strings.Contains(err.Error(), "M1 仅支持密码认证") {
+		t.Fatalf("错误信息 = %q, 期望提示仅支持密码认证", err.Error())
 	}
 }
 

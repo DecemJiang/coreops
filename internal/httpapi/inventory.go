@@ -426,6 +426,11 @@ func (h *Inventory) deleteHost(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := h.store.DeleteHost(r.Context(), id); err != nil {
+		// 会话历史外键阻止删除时给出明确提示，而不是 500
+		if errors.Is(err, inventory.ErrHostHasSessions) {
+			http.Error(w, "主机存在会话历史，无法删除", http.StatusConflict)
+			return
+		}
 		writeInventoryErr(w, err)
 		return
 	}

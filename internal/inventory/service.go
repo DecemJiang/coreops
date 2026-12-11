@@ -146,10 +146,11 @@ func ValidateHostAccount(a HostAccount) error {
 	if strings.TrimSpace(a.Username) == "" {
 		return fmt.Errorf("%w: 用户名不能为空", ErrInvalid)
 	}
+	// M1 仅实现密码认证；key 保留字段类型但入口直接拒绝，避免存入无法使用的凭据
 	switch a.AuthType {
-	case "password", "key":
+	case "password":
 	default:
-		return fmt.Errorf("%w: 认证类型需为 password 或 key", ErrInvalid)
+		return fmt.Errorf("%w: M1 仅支持密码认证", ErrInvalid)
 	}
 	if len(a.CredentialCiphertext) == 0 {
 		return fmt.Errorf("%w: 凭据密文不能为空", ErrInvalid)

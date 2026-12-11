@@ -53,7 +53,7 @@ func TestEnrollRejectsReusedAndUnknownTokenUniformly(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	registry := nodes.NewRegistry(pool, ca)
+	registry := nodes.NewRegistry(pool, ca, audit.New(pool))
 	nodeID, token, err := registry.CreateNodeWithToken(ctx, site.ID, "注册接口节点-"+suffix)
 	if err != nil {
 		t.Fatal(err)
@@ -107,6 +107,17 @@ func TestEnrollRejectsReusedAndUnknownTokenUniformly(t *testing.T) {
 	}
 }
 
+// TestEnrollRejectsOversizedBody 校验注册请求体超过 64 KiB 时返回 413
+func TestEnrollRejectsOversizedBody(t *testing.T) {
+	mux := http.NewServeMux()
+	NewNodes(nil, nil, nil, nil).Register(mux, nil)
+	body := `{"token":"` + strings.Repeat("a", 65<<10) + `"}`
+	rec := doJSON(mux, http.MethodPost, "/api/node/enroll", nil, body)
+	if rec.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("状态码 = %d, 期望 413，响应 %s", rec.Code, rec.Body.String())
+	}
+}
+
 // TestCreateNodeDuplicateNameReturnsConflict 校验同名节点第二次创建返回 409
 func TestCreateNodeDuplicateNameReturnsConflict(t *testing.T) {
 	ctx, pool := integrationPool(t)
@@ -128,7 +139,7 @@ func TestCreateNodeDuplicateNameReturnsConflict(t *testing.T) {
 	}
 	sessions := auth.NewSessions(pool, time.Hour)
 	mux := http.NewServeMux()
-	NewNodes(nodes.NewRegistry(pool, ca), ca, store, audit.New(pool)).Register(mux, sessions)
+	NewNodes(nodes.NewRegistry(pool, ca, audit.New(pool)), ca, store, audit.New(pool)).Register(mux, sessions)
 	cookie := newTestSession(t, sessions, insertTestUser(t, pool, true))
 
 	body := fmt.Sprintf(`{"site_id":%q,"name":%q}`, site.ID, "重名节点-"+suffix)
@@ -161,7 +172,7 @@ func TestCreateNodeRequiresInventoryManage(t *testing.T) {
 	}
 	sessions := auth.NewSessions(pool, time.Hour)
 	mux := http.NewServeMux()
-	NewNodes(nodes.NewRegistry(pool, ca), ca, store, audit.New(pool)).Register(mux, sessions)
+	NewNodes(nodes.NewRegistry(pool, ca, audit.New(pool)), ca, store, audit.New(pool)).Register(mux, sessions)
 	cookie := newTestSession(t, sessions, insertTestUser(t, pool, false))
 
 	body := fmt.Sprintf(`{"site_id":%q,"name":%q}`, site.ID, "无权限节点-"+suffix)

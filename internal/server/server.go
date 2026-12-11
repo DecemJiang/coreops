@@ -12,6 +12,7 @@ import (
 	"path"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
 
@@ -57,8 +58,11 @@ func New(cfg config.Config, deps Deps) (*http.Server, error) {
 	}
 
 	srv := &http.Server{
-		Addr:    cfg.Listen,
-		Handler: mux,
+		Addr:              cfg.Listen,
+		Handler:           mux,
+		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       120 * time.Second,
+		// 不设置全局 WriteTimeout：WebSocket 连接自行管理读写截止时间
 	}
 	// 配置了证书即启用 HTTPS；节点注册前无证书，因此客户端证书为“有则校验”
 	if cfg.TLSCert != "" && cfg.TLSKey != "" && nodeCA != nil {
@@ -86,22 +90,24 @@ func New(cfg config.Config, deps Deps) (*http.Server, error) {
 			authn = auth.Multi{local, provisioned}
 		}
 		auditor := audit.New(deps.Pool)
-		mux.HandleFunc("POST /api/login", httpapi.Login(authn, sessions, auditor))
-		mux.HandleFunc("POST /api/logout", httpapi.Logout(sessions, auditor))
+		loginThrottle := httpapi.NewLoginThrottle()
+		mux.HandleFunc("POST /api/login",
+			httpapi.Login(authn, sessions, auditor, cfg.CookieSecure, loginThrottle))
+		mux.HandleFunc("POST /api/logout", httpapi.Logout(sessions, auditor, cfg.CookieSecure))
 		mux.Handle("GET /api/me", httpapi.RequireUser(sessions)(http.HandlerFunc(httpapi.Me)))
 		// inventory 路由全部要求登录，写操作的权限判定在 handler 内经 rbac 完成
 		invStore := inventory.NewPGStore(deps.Pool)
 		httpapi.NewInventory(invStore, auditor).Register(mux, sessions)
 		// 节点创建与注册换证：创建走 inventory:manage，注册以一次性令牌为凭据
-		registry := nodes.NewRegistry(deps.Pool, nodeCA)
+		registry := nodes.NewRegistry(deps.Pool, nodeCA, auditor)
 		httpapi.NewNodes(registry, nodeCA, invStore, auditor).Register(mux, sessions)
-		// 节点隧道：注册/心跳落库由 Registry 完成，连接入口要求 mTLS 客户端证书
+		// 节点隧道：注册/心跳落库由 Registry 完成，连接入口要求 mTLS 客户端证书并校验节点未被禁用
 		hub := tunnel.NewHub()
 		hub.Status = registry
 		// 录像分块由中心组装后落到 <DataDir>，key 前缀 recordings/yyyy/mm
 		recStorage := recording.NewLocalStorage(cfg.DataDir)
 		hub.Recordings = recording.NewUploadSink(deps.Pool, recStorage, filepath.Join(cfg.DataDir, "rec-tmp"))
-		httpapi.NewNodeGateway(hub).Register(mux)
+		httpapi.NewNodeGateway(hub, registry).Register(mux)
 		// 终端网关：升级前完成授权与节点在线检查，通过后经隧道桥接浏览器与节点
 		terminalGW := terminal.NewGateway(invStore, terminal.NewPGSessions(deps.Pool),
 			terminal.HubPeers(hub), auditor, httpapi.UserFrom)

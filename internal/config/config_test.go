@@ -43,3 +43,43 @@ func TestLoadRejectsInvalidSessionTTL(t *testing.T) {
 		t.Fatal("expected error")
 	}
 }
+
+// TestLoadRejectsHalfTLSConfig 校验证书与私钥只配置一个时启动失败，避免静默退回明文
+func TestLoadRejectsHalfTLSConfig(t *testing.T) {
+	cases := []struct {
+		name string
+		cert string
+		key  string
+	}{
+		{"只有证书", "server.crt", ""},
+		{"只有私钥", "", "server.key"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("COREOPS_DATABASE_URL", "postgres://localhost/coreops")
+			t.Setenv("COREOPS_TLS_CERT", tc.cert)
+			t.Setenv("COREOPS_TLS_KEY", tc.key)
+			if _, err := Load(); err == nil {
+				t.Fatal("半配置 TLS 应返回错误")
+			}
+		})
+	}
+}
+
+// TestLoadCookieSecure 校验 Cookie Secure 默认 auto 且拒绝非法取值
+func TestLoadCookieSecure(t *testing.T) {
+	t.Setenv("COREOPS_DATABASE_URL", "postgres://localhost/coreops")
+	t.Setenv("COREOPS_COOKIE_SECURE", "")
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.CookieSecure != "auto" {
+		t.Fatalf("CookieSecure = %q, 期望 auto", cfg.CookieSecure)
+	}
+
+	t.Setenv("COREOPS_COOKIE_SECURE", "sometimes")
+	if _, err := Load(); err == nil {
+		t.Fatal("非法 CookieSecure 应返回错误")
+	}
+}

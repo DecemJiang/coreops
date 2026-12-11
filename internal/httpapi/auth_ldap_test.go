@@ -52,7 +52,7 @@ func TestLDAPLoginCreatesSessionAndReusesUser(t *testing.T) {
 
 	sessions := auth.NewSessions(pool, time.Hour)
 	authn := auth.NewLDAPProvisioner(stubLDAPAuth{username: username}, auth.NewLDAPUserStore(pool))
-	handler := Login(authn, sessions, audit.New(pool))
+	handler := Login(authn, sessions, audit.New(pool), "auto", NewLoginThrottle())
 
 	body := `{"username":"` + username + `","password":"secret-password"}`
 	for i := 0; i < 2; i++ {

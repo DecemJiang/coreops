@@ -252,9 +252,14 @@ func (s *PGStore) UpsertHost(ctx context.Context, h Host) (Host, error) {
 }
 
 // DeleteHost 删除主机，不存在时返回 ErrNotFound
+// 仍被终端会话引用时 PG 返回 23503，映射为 ErrHostHasSessions 供 HTTP 层返回 409
 func (s *PGStore) DeleteHost(ctx context.Context, id uuid.UUID) error {
 	tag, err := s.pool.Exec(ctx, `delete from hosts where id = $1`, id)
 	if err != nil {
+		var pgErr *pgconn.PgError
+		if errors.As(err, &pgErr) && pgErr.Code == "23503" {
+			return ErrHostHasSessions
+		}
 		return fmt.Errorf("删除主机: %w", err)
 	}
 	if tag.RowsAffected() == 0 {
