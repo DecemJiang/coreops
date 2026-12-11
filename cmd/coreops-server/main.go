@@ -35,7 +35,15 @@ func main() {
 		log.Fatalf("构造 HTTP 服务失败: %v", err)
 	}
 	log.Printf("中心节点监听 %s", srv.Addr)
-	if err := srv.ListenAndServe(); err != nil {
-		log.Fatalf("HTTP 服务退出: %v", err)
+	// 未配置证书时以明文运行，仅限开发环境
+	if cfg.TLSCert == "" || cfg.TLSKey == "" {
+		log.Printf("警告: 未配置 TLS 证书，以明文 HTTP 运行（仅限开发环境）")
+		if err := srv.ListenAndServe(); err != nil {
+			log.Fatalf("HTTP 服务退出: %v", err)
+		}
+		return
+	}
+	if err := srv.ListenAndServeTLS(cfg.TLSCert, cfg.TLSKey); err != nil {
+		log.Fatalf("HTTPS 服务退出: %v", err)
 	}
 }

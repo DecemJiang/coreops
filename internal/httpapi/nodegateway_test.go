@@ -1,0 +1,115 @@
+// 文件名: nodegateway_test.go
+// 描述: 节点隧道入口的测试：无客户端证书拒绝、按证书 CN 挂载 Peer
+// 作者: 江超欢
+// 创建日期: 2026-12-11
+package httpapi
+
+import (
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/pem"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/gorilla/websocket"
+
+	"github.com/coreops/coreops/internal/nodes"
+	"github.com/coreops/coreops/internal/tunnel"
+)
+
+// waitGatewayPeer 轮询等待节点挂载到 Hub
+func waitGatewayPeer(t *testing.T, hub *tunnel.Hub, nodeID uuid.UUID) {
+	t.Helper()
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if _, ok := hub.Peer(nodeID); ok {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("节点 %s 未挂载到 Hub", nodeID)
+}
+
+// clientCertFor 用节点 CA 为指定 CN 签发客户端证书
+func clientCertFor(t *testing.T, ca *nodes.CA, cn string) tls.Certificate {
+	t.Helper()
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	csrDER, err := x509.CreateCertificateRequest(rand.Reader,
+		&x509.CertificateRequest{Subject: pkix.Name{CommonName: cn}}, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	der, err := ca.SignCSR(
+		pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE REQUEST", Bytes: csrDER}), cn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return tls.Certificate{Certificate: [][]byte{der}, PrivateKey: key}
+}
+
+// TestConnectRequiresClientCert 校验未携带客户端证书的连接返回 401
+func TestConnectRequiresClientCert(t *testing.T) {
+	mux := http.NewServeMux()
+	NewNodeGateway(tunnel.NewHub()).Register(mux)
+	srv := httptest.NewTLSServer(mux)
+	defer srv.Close()
+
+	resp, err := srv.Client().Get(srv.URL + "/api/node/connect")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("状态码 = %d, 期望 401", resp.StatusCode)
+	}
+}
+
+// TestConnectAttachesPeerFromClientCert 校验按证书 CN 挂载 Peer，忽略请求参数里的节点 ID
+func TestConnectAttachesPeerFromClientCert(t *testing.T) {
+	ca, err := nodes.LoadOrCreateCA(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	nodeID := uuid.New()
+	clientCert := clientCertFor(t, ca, nodeID.String())
+
+	hub := tunnel.NewHub()
+	mux := http.NewServeMux()
+	NewNodeGateway(hub).Register(mux)
+
+	srv := httptest.NewUnstartedServer(mux)
+	srv.TLS = &tls.Config{ClientCAs: ca.CertPool(), ClientAuth: tls.VerifyClientCertIfGiven}
+	srv.StartTLS()
+	defer srv.Close()
+
+	roots := x509.NewCertPool()
+	roots.AddCert(srv.Certificate())
+	dialer := websocket.Dialer{TLSClientConfig: &tls.Config{
+		RootCAs:      roots,
+		Certificates: []tls.Certificate{clientCert},
+	}}
+	// 请求参数里塞一个伪造节点 ID，服务端必须忽略它
+	spoofed := uuid.New()
+	conn, _, err := dialer.Dial(
+		"wss"+strings.TrimPrefix(srv.URL, "https")+"/api/node/connect?node_id="+spoofed.String(), nil)
+	if err != nil {
+		t.Fatalf("连接: %v", err)
+	}
+	defer conn.Close()
+
+	waitGatewayPeer(t, hub, nodeID)
+	if _, ok := hub.Peer(spoofed); ok {
+		t.Fatal("不应使用请求参数中的节点 ID")
+	}
+}

@@ -30,9 +30,9 @@ type Config struct {
 	LDAPBindPassword string
 	// LDAPUserFilter LDAP 用户过滤条件，%s 处替换为用户名，默认 (uid=%s)
 	LDAPUserFilter string
-	// TLSCert HTTPS 证书路径；为空时不启用 TLS（M1 后续任务使用）
+	// TLSCert HTTPS 证书路径；与 TLSKey 同时配置时启用 HTTPS
 	TLSCert string
-	// TLSKey HTTPS 私钥路径；为空时不启用 TLS（M1 后续任务使用）
+	// TLSKey HTTPS 私钥路径；与 TLSCert 同时配置时启用 HTTPS
 	TLSKey string
 }
 

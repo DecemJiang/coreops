@@ -118,6 +118,37 @@ func (r *Registry) Enroll(ctx context.Context, token string, csrPEM []byte, encP
 	return nodeID, certPEM, nil
 }
 
+// SetNodeOnline 节点注册后置在线，并记录版本与最后在线时间
+func (r *Registry) SetNodeOnline(ctx context.Context, nodeID uuid.UUID, version string) error {
+	if _, err := r.pool.Exec(ctx,
+		`update nodes set status = 'online', version = $2, last_seen_at = now() where id = $1`,
+		nodeID, version,
+	); err != nil {
+		return fmt.Errorf("更新节点在线状态: %w", err)
+	}
+	return nil
+}
+
+// TouchNodeSeen 心跳时刷新节点的最后在线时间
+func (r *Registry) TouchNodeSeen(ctx context.Context, nodeID uuid.UUID) error {
+	if _, err := r.pool.Exec(ctx,
+		`update nodes set last_seen_at = now() where id = $1`, nodeID,
+	); err != nil {
+		return fmt.Errorf("更新节点最后在线时间: %w", err)
+	}
+	return nil
+}
+
+// SetNodeOffline 节点断线时置离线
+func (r *Registry) SetNodeOffline(ctx context.Context, nodeID uuid.UUID) error {
+	if _, err := r.pool.Exec(ctx,
+		`update nodes set status = 'offline' where id = $1`, nodeID,
+	); err != nil {
+		return fmt.Errorf("更新节点离线状态: %w", err)
+	}
+	return nil
+}
+
 // mapNodeErr 把节点写入的唯一约束冲突映射为 inventory.ErrConflict，供 HTTP 层返回 409
 func mapNodeErr(err error) error {
 	var pgErr *pgconn.PgError

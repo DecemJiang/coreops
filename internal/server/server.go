@@ -5,6 +5,7 @@
 package server
 
 import (
+	"crypto/tls"
 	"fmt"
 	"net/http"
 	"path/filepath"
@@ -17,6 +18,7 @@ import (
 	"github.com/coreops/coreops/internal/httpapi"
 	"github.com/coreops/coreops/internal/inventory"
 	"github.com/coreops/coreops/internal/nodes"
+	"github.com/coreops/coreops/internal/tunnel"
 )
 
 // Deps 服务运行依赖；Pool 为空时只注册健康检查
@@ -33,12 +35,30 @@ func New(cfg config.Config, deps Deps) (*http.Server, error) {
 		w.Write([]byte(`{"status":"ok"}`))
 	})
 
-	if deps.Pool != nil {
-		// 节点 CA 首次启动生成，之后复用 <DataDir>/ca 下的证书与私钥
-		nodeCA, err := nodes.LoadOrCreateCA(filepath.Join(cfg.DataDir, "ca"))
+	// 节点 CA 首次启动生成，之后复用 <DataDir>/ca 下的证书与私钥；TLS 也需要它校验客户端证书
+	var nodeCA *nodes.CA
+	if deps.Pool != nil || (cfg.TLSCert != "" && cfg.TLSKey != "") {
+		loaded, err := nodes.LoadOrCreateCA(filepath.Join(cfg.DataDir, "ca"))
 		if err != nil {
 			return nil, fmt.Errorf("加载节点 CA: %w", err)
 		}
+		nodeCA = loaded
+	}
+
+	srv := &http.Server{
+		Addr:    cfg.Listen,
+		Handler: mux,
+	}
+	// 配置了证书即启用 HTTPS；节点注册前无证书，因此客户端证书为“有则校验”
+	if cfg.TLSCert != "" && cfg.TLSKey != "" && nodeCA != nil {
+		srv.TLSConfig = &tls.Config{
+			ClientCAs:  nodeCA.CertPool(),
+			ClientAuth: tls.VerifyClientCertIfGiven,
+			MinVersion: tls.VersionTLS12,
+		}
+	}
+
+	if deps.Pool != nil {
 		sessions := auth.NewSessions(deps.Pool, cfg.SessionTTL)
 		local := auth.NewLocal(auth.NewPGUserStore(deps.Pool))
 		// 配置了 LDAP 时叠加 LDAP 认证，本地账号仍可保底登录
@@ -63,10 +83,11 @@ func New(cfg config.Config, deps Deps) (*http.Server, error) {
 		// 节点创建与注册换证：创建走 inventory:manage，注册以一次性令牌为凭据
 		registry := nodes.NewRegistry(deps.Pool, nodeCA)
 		httpapi.NewNodes(registry, nodeCA, inventory.NewPGStore(deps.Pool), auditor).Register(mux, sessions)
+		// 节点隧道：注册/心跳落库由 Registry 完成，连接入口要求 mTLS 客户端证书
+		hub := tunnel.NewHub()
+		hub.Status = registry
+		httpapi.NewNodeGateway(hub).Register(mux)
 	}
 
-	return &http.Server{
-		Addr:    cfg.Listen,
-		Handler: mux,
-	}, nil
+	return srv, nil
 }
