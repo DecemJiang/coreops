@@ -4,7 +4,10 @@
 // 创建日期: 2026-12-11
 package tunnel
 
-import "encoding/json"
+import (
+	"encoding/json"
+	"time"
+)
 
 // 隧道消息类型
 const (
@@ -19,14 +22,83 @@ const (
 	TypeTerminalClose  = "terminal_close"
 	TypeTerminalExit   = "terminal_exit"
 
-	TypeSFTPList        = "sftp_list"
-	TypeSFTPDownload    = "sftp_download"
-	TypeSFTPUpload      = "sftp_upload"
-	TypeRecordingUpload = "recording_upload"
-	TypeRecordingAck    = "recording_ack"
+	TypeSFTPOpen          = "sftp_open"
+	TypeSFTPClose         = "sftp_close"
+	TypeSFTPList          = "sftp_list"
+	TypeSFTPListResult    = "sftp_list_result"
+	TypeSFTPDownload      = "sftp_download"
+	TypeSFTPDownloadChunk = "sftp_download_chunk"
+	TypeSFTPUpload        = "sftp_upload"
+	TypeSFTPOK            = "sftp_ok"
+	TypeSFTPError         = "sftp_error"
+	TypeRecordingUpload   = "recording_upload"
+	TypeRecordingAck      = "recording_ack"
 
 	TypeError = "error"
 )
+
+// SFTP 分块与单文件上限；中心与节点共用
+const (
+	// SFTPChunkSize 单个下载/上传帧的数据上限
+	SFTPChunkSize = 64 * 1024
+	// SFTPMaxFileSize 单文件大小上限，超过按 413 拒绝
+	SFTPMaxFileSize int64 = 200 << 20
+)
+
+// SFTPOpenPayload sftp_open 载荷；凭据只以密文下发，与 terminal_open 一致
+type SFTPOpenPayload struct {
+	SessionID     string `json:"session_id"`
+	Address       string `json:"address"`
+	Port          int    `json:"port"`
+	Username      string `json:"username"`
+	CiphertextB64 string `json:"ciphertext_b64"`
+}
+
+// SFTPEntry 目录项
+type SFTPEntry struct {
+	Name    string    `json:"name"`
+	Size    int64     `json:"size"`
+	IsDir   bool      `json:"is_dir"`
+	ModTime time.Time `json:"mod_time"`
+}
+
+// SFTPListRequest 列目录请求
+type SFTPListRequest struct {
+	Path string `json:"path"`
+}
+
+// SFTPListResult 列目录结果
+type SFTPListResult struct {
+	Entries []SFTPEntry `json:"entries"`
+}
+
+// SFTPDownloadRequest 下载分块请求
+type SFTPDownloadRequest struct {
+	Path   string `json:"path"`
+	Offset int64  `json:"offset"`
+	MaxLen int    `json:"max_len"`
+}
+
+// SFTPDownloadChunk 下载分块响应；Size 为文件总大小，中心据此在写响应前判定 200MB 限制
+type SFTPDownloadChunk struct {
+	DataB64 string `json:"data_b64"`
+	EOF     bool   `json:"eof"`
+	Size    int64  `json:"size"`
+}
+
+// SFTPUploadRequest 上传分块请求；Last 为真时节点把临时文件重命名为目标
+type SFTPUploadRequest struct {
+	Path    string `json:"path"`
+	Offset  int64  `json:"offset"`
+	DataB64 string `json:"data_b64"`
+	Last    bool   `json:"last"`
+}
+
+// SFTPErrorPayload 节点 SFTP 错误载荷
+type SFTPErrorPayload struct {
+	Code    string `json:"code"`
+	Message string `json:"message"`
+}
 
 // Envelope 隧道帧；ID 用于请求/响应关联，SessionID 用于把终端帧路由到会话订阅者
 // shortcut: terminal frames base64 in JSON, switch to binary framing if CPU/bandwidth becomes an issue

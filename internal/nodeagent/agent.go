@@ -81,6 +81,13 @@ type Agent struct {
 	// terminals 当前隧道连接上的终端会话，按 session_id 索引
 	terminals map[string]*terminalSession
 
+	// sftpMu 串行化 SFTP 会话表读写
+	sftpMu sync.Mutex
+	// sftpGen 隧道连接代号；换代后旧连接上迟到的打开结果会被丢弃
+	sftpGen uint64
+	// sftps 当前隧道连接上的 SFTP 会话，按 session_id 索引
+	sftps map[string]*sftpSession
+
 	// recAckMu 串行化录像分块 ack 等待表
 	recAckMu sync.Mutex
 	// recAcks 录像分块 ack 等待表，按上传帧 ID 索引
@@ -124,6 +131,7 @@ func Run(ctx context.Context, cfg Config) error {
 		cfg:       cfg,
 		encPriv:   enc,
 		terminals: make(map[string]*terminalSession),
+		sftps:     make(map[string]*sftpSession),
 		tlsConfig: &tls.Config{
 			Certificates: []tls.Certificate{cert},
 			RootCAs:      pool,
@@ -173,8 +181,11 @@ func (a *Agent) session(ctx context.Context) (registered bool, err error) {
 	defer conn.Close()
 	// 连接结束时关闭该连接上的全部终端，避免 shell 泄漏
 	defer a.closeTerminals()
+	// 连接结束时关闭该连接上的全部 SFTP 会话，避免连接泄漏
+	defer a.closeSFTPs()
 	// 新连接换代，清空上一连接遗留的会话表
 	a.beginTerminals()
+	a.beginSFTP()
 	// ctx 取消时关闭连接，让阻塞的读循环尽快返回
 	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
 	defer stop()
@@ -211,6 +222,10 @@ func (a *Agent) session(ctx context.Context) (registered bool, err error) {
 		}
 		if isTerminalFrame(env.Type) {
 			a.handleTerminal(func(env tunnel.Envelope) error { return a.send(conn, env) }, env)
+			continue
+		}
+		if isSFTPFrame(env.Type) {
+			a.handleSFTP(func(env tunnel.Envelope) error { return a.send(conn, env) }, env)
 			continue
 		}
 		if env.Type == tunnel.TypeRecordingAck {

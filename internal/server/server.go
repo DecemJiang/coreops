@@ -22,6 +22,7 @@ import (
 	"github.com/coreops/coreops/internal/inventory"
 	"github.com/coreops/coreops/internal/nodes"
 	"github.com/coreops/coreops/internal/recording"
+	"github.com/coreops/coreops/internal/sftp"
 	"github.com/coreops/coreops/internal/terminal"
 	"github.com/coreops/coreops/internal/tunnel"
 )
@@ -105,6 +106,9 @@ func New(cfg config.Config, deps Deps) (*http.Server, error) {
 		terminalGW := terminal.NewGateway(invStore, terminal.NewPGSessions(deps.Pool),
 			terminal.HubPeers(hub), auditor, httpapi.UserFrom)
 		mux.Handle("GET /api/hosts/{id}/terminal", httpapi.RequireUser(sessions)(terminalGW))
+		// SFTP：授权与审计在 handler 内完成，文件内容分块经隧道转发
+		sftpSvc := sftp.NewService(invStore, sftp.HubPeers(hub), auditor, httpapi.UserFrom)
+		httpapi.NewSFTP(sftpSvc).Register(mux, sessions)
 		// 会话列表与录像回放：属主或 audit:view 可见
 		httpapi.NewRecordings(deps.Pool, invStore, recStorage).Register(mux, sessions)
 	}
