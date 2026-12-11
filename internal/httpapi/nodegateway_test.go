@@ -75,6 +75,39 @@ func TestConnectRequiresClientCert(t *testing.T) {
 	}
 }
 
+// TestConnectRejectsNonUUIDSubjectCN 校验证书 CN 不是合法 UUID 时返回 401 而不 panic
+func TestConnectRejectsNonUUIDSubjectCN(t *testing.T) {
+	ca, err := nodes.LoadOrCreateCA(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	clientCert := clientCertFor(t, ca, "not-a-uuid")
+
+	hub := tunnel.NewHub()
+	mux := http.NewServeMux()
+	NewNodeGateway(hub).Register(mux)
+
+	srv := httptest.NewUnstartedServer(mux)
+	srv.TLS = &tls.Config{ClientCAs: ca.CertPool(), ClientAuth: tls.VerifyClientCertIfGiven}
+	srv.StartTLS()
+	defer srv.Close()
+
+	roots := x509.NewCertPool()
+	roots.AddCert(srv.Certificate())
+	dialer := websocket.Dialer{TLSClientConfig: &tls.Config{
+		RootCAs:      roots,
+		Certificates: []tls.Certificate{clientCert},
+	}}
+	conn, resp, err := dialer.Dial("wss"+strings.TrimPrefix(srv.URL, "https")+"/api/node/connect", nil)
+	if err == nil {
+		conn.Close()
+		t.Fatal("CN 非 UUID 时不应升级成功")
+	}
+	if resp == nil || resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("状态码 = %v, 期望 401", resp)
+	}
+}
+
 // TestConnectAttachesPeerFromClientCert 校验按证书 CN 挂载 Peer，忽略请求参数里的节点 ID
 func TestConnectAttachesPeerFromClientCert(t *testing.T) {
 	ca, err := nodes.LoadOrCreateCA(t.TempDir())

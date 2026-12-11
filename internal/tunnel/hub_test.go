@@ -19,6 +19,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/gorilla/websocket"
+	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/coreops/coreops/internal/db"
 	"github.com/coreops/coreops/internal/nodes"
@@ -302,8 +303,9 @@ func TestRegisterHeartbeatDisconnectUpdateStore(t *testing.T) {
 	})
 }
 
-// TestRegisterAndHeartbeatPersistNodeState 校验注册置在线并记录版本、心跳刷新 last_seen_at、断线置离线
-func TestRegisterAndHeartbeatPersistNodeState(t *testing.T) {
+// insertTunnelTestNode 建测试站点与节点，返回上下文、连接池与节点 ID；未配置测试库时跳过
+func insertTunnelTestNode(t *testing.T) (context.Context, *pgxpool.Pool, uuid.UUID) {
+	t.Helper()
 	dbURL := os.Getenv("TEST_DATABASE_URL")
 	if dbURL == "" {
 		t.Skip("TEST_DATABASE_URL not set")
@@ -315,11 +317,6 @@ func TestRegisterAndHeartbeatPersistNodeState(t *testing.T) {
 	}
 	t.Cleanup(pool.Close)
 	if err := db.Migrate(ctx, pool); err != nil {
-		t.Fatal(err)
-	}
-
-	ca, err := nodes.LoadOrCreateCA(t.TempDir())
-	if err != nil {
 		t.Fatal(err)
 	}
 
@@ -341,6 +338,17 @@ func TestRegisterAndHeartbeatPersistNodeState(t *testing.T) {
 		pool.Exec(b, `delete from nodes where id = $1`, nodeID)
 		pool.Exec(b, `delete from sites where id = $1`, siteID)
 	})
+	return ctx, pool, nodeID
+}
+
+// TestRegisterAndHeartbeatPersistNodeState 校验注册置在线并记录版本、心跳刷新 last_seen_at、断线置离线
+func TestRegisterAndHeartbeatPersistNodeState(t *testing.T) {
+	ctx, pool, nodeID := insertTunnelTestNode(t)
+
+	ca, err := nodes.LoadOrCreateCA(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
 
 	hub := NewHub()
 	hub.Status = nodes.NewRegistry(pool, ca)
@@ -397,4 +405,148 @@ func TestRegisterAndHeartbeatPersistNodeState(t *testing.T) {
 		err := pool.QueryRow(ctx, `select status from nodes where id = $1`, nodeID).Scan(&status)
 		return err == nil && status == "offline"
 	})
+}
+
+// blockingOffline 在写离线状态前阻塞，用于构造“旧连接的离线写晚于新连接上线”的时序
+type blockingOffline struct {
+	NodeStatusStore
+	startOnce  sync.Once
+	finishOnce sync.Once
+	started    chan struct{}
+	release    chan struct{}
+	finished   chan struct{}
+}
+
+// SetNodeOffline 首次进入时通知测试，等待放行后落库，完成后关闭 finished
+func (b *blockingOffline) SetNodeOffline(ctx context.Context, nodeID uuid.UUID) error {
+	b.startOnce.Do(func() { close(b.started) })
+	<-b.release
+	err := b.NodeStatusStore.SetNodeOffline(ctx, nodeID)
+	b.finishOnce.Do(func() { close(b.finished) })
+	return err
+}
+
+// TestStaleOfflineWriteDoesNotOverwriteReconnect 构造旧连接离线写晚到的时序，校验最终状态仍为在线
+func TestStaleOfflineWriteDoesNotOverwriteReconnect(t *testing.T) {
+	ctx, pool, nodeID := insertTunnelTestNode(t)
+	ca, err := nodes.LoadOrCreateCA(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	store := &blockingOffline{
+		NodeStatusStore: nodes.NewRegistry(pool, ca),
+		started:         make(chan struct{}),
+		release:         make(chan struct{}),
+		finished:        make(chan struct{}),
+	}
+	hub := NewHub()
+	hub.Status = store
+
+	// A 挂载后开始断开，离线写被卡住
+	attachTestPeer(t, hub, nodeID)
+	peerA, ok := hub.Peer(nodeID)
+	if !ok {
+		t.Fatal("节点 A 未挂载")
+	}
+	chA, unsubscribe := peerA.Subscribe("s1")
+	defer unsubscribe()
+
+	go hub.Disconnect(nodeID)
+	select {
+	case <-store.started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("A 的离线写未开始")
+	}
+
+	// B 在 A 的离线写落库前重连并注册
+	connB := attachTestPeer(t, hub, nodeID)
+	if err := connB.WriteJSON(Envelope{Type: TypeRegister, Payload: json.RawMessage(`{"version":"8.8.8"}`)}); err != nil {
+		t.Fatalf("发送 register: %v", err)
+	}
+	// 给未修复实现留出把 B 写成在线的时间
+	time.Sleep(200 * time.Millisecond)
+
+	close(store.release)
+	select {
+	case <-store.finished:
+	case <-time.After(2 * time.Second):
+		t.Fatal("A 的离线写未完成")
+	}
+	waitFor(t, "重连后仍在线", func() bool {
+		var status, version string
+		err := pool.QueryRow(ctx, `select status, version from nodes where id = $1`, nodeID).
+			Scan(&status, &version)
+		return err == nil && status == "online" && version == "8.8.8"
+	})
+
+	select {
+	case env := <-chA:
+		if env.Type != TypeError {
+			t.Fatalf("A 订阅者收到 type = %q, 期望 %q", env.Type, TypeError)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("A 订阅者未收到离线错误")
+	}
+}
+
+// TestReplacedPeerDoesNotMarkNodeOffline 校验旧连接断开不会把已重连上线的节点写回离线
+func TestReplacedPeerDoesNotMarkNodeOffline(t *testing.T) {
+	ctx, pool, nodeID := insertTunnelTestNode(t)
+	ca, err := nodes.LoadOrCreateCA(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	hub := NewHub()
+	hub.Status = nodes.NewRegistry(pool, ca)
+
+	// 先挂 A 并订阅一个会话
+	attachTestPeer(t, hub, nodeID)
+	peerA, ok := hub.Peer(nodeID)
+	if !ok {
+		t.Fatal("节点 A 未挂载")
+	}
+	chA, unsubscribe := peerA.Subscribe("s1")
+	defer unsubscribe()
+
+	// B 重连接管；A 的会话订阅者应收到离线错误
+	connB := attachTestPeer(t, hub, nodeID)
+	select {
+	case env := <-chA:
+		if env.Type != TypeError {
+			t.Fatalf("A 订阅者收到 type = %q, 期望 %q", env.Type, TypeError)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("A 订阅者未收到离线错误")
+	}
+
+	if err := connB.WriteJSON(Envelope{Type: TypeRegister, Payload: json.RawMessage(`{"version":"7.7.7"}`)}); err != nil {
+		t.Fatalf("发送 register: %v", err)
+	}
+	var ack Envelope
+	if err := connB.SetReadDeadline(time.Now().Add(2 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	if err := connB.ReadJSON(&ack); err != nil || ack.Type != TypeRegisterAck {
+		t.Fatalf("register_ack = %+v (err=%v)", ack, err)
+	}
+	waitFor(t, "B 注册置在线", func() bool {
+		var status, version string
+		err := pool.QueryRow(ctx, `select status, version from nodes where id = $1`, nodeID).
+			Scan(&status, &version)
+		return err == nil && status == "online" && version == "7.7.7"
+	})
+
+	// 再跑 A 的断开清理，不得把 B 的在线状态覆盖为离线
+	hub.disconnect(peerA)
+	peerA.shutdown()
+
+	var status, version string
+	if err := pool.QueryRow(ctx,
+		`select status, version from nodes where id = $1`, nodeID,
+	).Scan(&status, &version); err != nil {
+		t.Fatal(err)
+	}
+	if status != "online" || version != "7.7.7" {
+		t.Fatalf("节点状态 = %q/%q, 期望 online/7.7.7", status, version)
+	}
 }

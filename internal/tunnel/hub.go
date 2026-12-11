@@ -40,6 +40,9 @@ type Hub struct {
 
 	mu    sync.Mutex
 	peers map[uuid.UUID]*Peer
+
+	// statusMu 串行化状态落库，保证同一节点的 online/offline 写序不会被旧连接打乱
+	statusMu sync.Mutex
 }
 
 // NewHub 构造空 Hub
@@ -63,11 +66,11 @@ func (h *Hub) Attach(nodeID uuid.UUID, conn *websocket.Conn) *Peer {
 	h.peers[nodeID] = p
 	h.mu.Unlock()
 
-	if old != nil {
-		// 旧连接上的会话订阅者收到离线错误，但节点已由新连接接管，不置离线
-		old.shutdown(false)
-	}
 	go p.readLoop()
+	if old != nil {
+		// 旧连接上的会话订阅者收到离线错误；节点已由新连接接管，旧连接不会把状态写回离线
+		old.shutdown()
+	}
 	return p
 }
 
@@ -81,24 +84,51 @@ func (h *Hub) Peer(nodeID uuid.UUID) (*Peer, bool) {
 
 // Disconnect 主动断开节点：置离线并通知其所有会话订阅者
 func (h *Hub) Disconnect(nodeID uuid.UUID) {
+	p, ok := h.Peer(nodeID)
+	if !ok {
+		return
+	}
+	p.shutdown()
+}
+
+// disconnect 由读循环在连接结束后调用；是否置离线由 shutdown 内的当前连接检查决定
+func (h *Hub) disconnect(p *Peer) {
+	p.shutdown()
+}
+
+// markOnline 仅当该 Peer 仍是节点当前连接时写入在线状态，避免旧连接的写覆盖新连接
+func (h *Hub) markOnline(p *Peer, version string) {
+	h.statusMu.Lock()
+	defer h.statusMu.Unlock()
+
 	h.mu.Lock()
-	p := h.peers[nodeID]
-	delete(h.peers, nodeID)
+	current := h.peers[p.nodeID] == p
 	h.mu.Unlock()
-	if p != nil {
-		p.shutdown(true)
+	if !current || h.Status == nil {
+		return
+	}
+	if err := h.Status.SetNodeOnline(context.Background(), p.nodeID, version); err != nil {
+		log.Printf("节点 %s 上线状态写入失败: %v", p.nodeID, err)
 	}
 }
 
-// disconnect 由读循环在连接结束后调用，只清理仍是当前连接的节点
-func (h *Hub) disconnect(p *Peer) {
+// markOffline 仅当该 Peer 仍是节点当前连接时移除连接并置离线；不跨数据库调用持 h.mu
+func (h *Hub) markOffline(p *Peer) {
+	h.statusMu.Lock()
+	defer h.statusMu.Unlock()
+
 	h.mu.Lock()
 	current := h.peers[p.nodeID] == p
 	if current {
 		delete(h.peers, p.nodeID)
 	}
 	h.mu.Unlock()
-	p.shutdown(current)
+	if !current || h.Status == nil {
+		return
+	}
+	if err := h.Status.SetNodeOffline(context.Background(), p.nodeID); err != nil {
+		log.Printf("节点 %s 离线状态写入失败: %v", p.nodeID, err)
+	}
 }
 
 // Peer 单个节点的隧道连接；读循环把响应帧交给等待方，其余帧分发给会话订阅者
@@ -255,11 +285,7 @@ func (p *Peer) register(env Envelope) {
 	}
 	// 版本允许为空，解析失败不影响连接建立
 	_ = json.Unmarshal(env.Payload, &payload)
-	if p.hub.Status != nil {
-		if err := p.hub.Status.SetNodeOnline(context.Background(), p.nodeID, payload.Version); err != nil {
-			log.Printf("节点 %s 上线状态写入失败: %v", p.nodeID, err)
-		}
-	}
+	p.hub.markOnline(p, payload.Version)
 	if err := p.Send(Envelope{Type: TypeRegisterAck}); err != nil {
 		log.Printf("节点 %s 注册应答失败: %v", p.nodeID, err)
 	}
@@ -292,18 +318,14 @@ func (p *Peer) dispatch(env Envelope) {
 	}
 }
 
-// shutdown 关闭连接、通知订阅者并清理等待方；offline 为真时把节点置离线
-func (p *Peer) shutdown(offline bool) {
+// shutdown 关闭连接、通知订阅者并清理等待方；离线落库前会确认自己仍是当前连接
+func (p *Peer) shutdown() {
 	p.once.Do(func() {
 		close(p.done)
 		_ = p.conn.Close()
 		p.notifyOffline()
 		p.failPending()
-		if offline && p.hub.Status != nil {
-			if err := p.hub.Status.SetNodeOffline(context.Background(), p.nodeID); err != nil {
-				log.Printf("节点 %s 离线状态写入失败: %v", p.nodeID, err)
-			}
-		}
+		p.hub.markOffline(p)
 	})
 }
 
