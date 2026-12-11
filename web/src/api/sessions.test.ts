@@ -74,6 +74,12 @@ describe("sessions api", () => {
     await expect(probeRecording("abc")).rejects.toMatchObject({ name: "ApiError", status: 403 })
   })
 
+  it("reports a missing recording as ApiError 404", async () => {
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response("not found", { status: 404 })))
+
+    await expect(probeRecording("abc")).rejects.toMatchObject({ name: "ApiError", status: 404 })
+  })
+
   it("resolves when the recording is readable", async () => {
     vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response(null, { status: 200 })))
 

@@ -2,7 +2,7 @@
 // 描述: 会话录像接口封装：会话列表、表格模型映射、时长格式化与回放鉴权探测
 // 作者: 江超欢
 // 创建日期: 2026-12-11
-import { ApiError, api } from "./client"
+import { api } from "./client"
 
 /** Session 终端会话元信息，与后端 sessionView JSON 对应 */
 export interface Session {
@@ -77,12 +77,5 @@ export function recordingURL(id: string): string {
  * 只探状态不下载正文，播放器随后自行 GET
  */
 export async function probeRecording(id: string): Promise<void> {
-  const res = await fetch(recordingURL(id), { method: "HEAD", credentials: "include" })
-  if (res.status === 401) {
-    window.location.href = "/login"
-    throw new Error("Unauthorized")
-  }
-  if (!res.ok) {
-    throw new ApiError(res.status)
-  }
+  await api.head(recordingURL(id))
 }

@@ -56,4 +56,33 @@ describe("api client", () => {
     expect(err).toBeInstanceOf(ApiError)
     expect((err as ApiError).status).toBe(403)
   })
+
+  it("HEAD 携带 credentials include 并返回状态码", async () => {
+    stubLocation()
+    const fetchMock = vi.fn().mockResolvedValue(new Response(null, { status: 204 }))
+    vi.stubGlobal("fetch", fetchMock)
+
+    await expect(api.head("/api/sessions/abc/recording")).resolves.toBe(204)
+    expect(fetchMock).toHaveBeenCalledWith(
+      "/api/sessions/abc/recording",
+      expect.objectContaining({ method: "HEAD", credentials: "include" }),
+    )
+  })
+
+  it("HEAD 401 时跳转 /login", async () => {
+    const location = stubLocation()
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response(null, { status: 401 })))
+
+    await expect(api.head("/api/sessions/abc/recording")).rejects.toThrow("Unauthorized")
+    expect(location.href).toBe("/login")
+  })
+
+  it("HEAD 非 2xx 抛出带状态码的 ApiError", async () => {
+    stubLocation()
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response(null, { status: 404 })))
+
+    const err = await api.head("/api/sessions/abc/recording").catch((e: unknown) => e)
+    expect(err).toBeInstanceOf(ApiError)
+    expect((err as ApiError).status).toBe(404)
+  })
 })

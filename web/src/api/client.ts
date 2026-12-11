@@ -17,8 +17,8 @@ export class ApiError extends Error {
   }
 }
 
-// request 发起请求并解析 JSON；401 视为会话失效，统一跳转登录页
-async function request<T>(method: string, path: string, body?: unknown): Promise<T> {
+// send 发起请求并统一处理 401；返回原始响应供各方法按需解析
+async function send(method: string, path: string, body?: unknown): Promise<Response> {
   const init: RequestInit = { method, credentials: "include" }
   if (body !== undefined) {
     // FormData 不设 Content-Type，由浏览器补 multipart/form-data 与 boundary
@@ -37,6 +37,12 @@ async function request<T>(method: string, path: string, body?: unknown): Promise
     }
     throw new Error("Unauthorized")
   }
+  return res
+}
+
+// request 发起请求并解析 JSON；401 视为会话失效，统一跳转登录页
+async function request<T>(method: string, path: string, body?: unknown): Promise<T> {
+  const res = await send(method, path, body)
   if (!res.ok) {
     throw new ApiError(res.status)
   }
@@ -60,5 +66,13 @@ export const api = {
   },
   put<T>(path: string, body?: unknown): Promise<T> {
     return request<T>("PUT", path, body)
+  },
+  // head 探测资源可读性，只返回状态码，不解析正文
+  async head(path: string): Promise<number> {
+    const res = await send("HEAD", path)
+    if (!res.ok) {
+      throw new ApiError(res.status)
+    }
+    return res.status
   },
 }
