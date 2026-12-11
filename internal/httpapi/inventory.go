@@ -39,6 +39,7 @@ func (h *Inventory) Register(mux *http.ServeMux, sessions *auth.Sessions) {
 	mux.Handle("POST /api/nodes", require(h.createNode))
 	mux.Handle("GET /api/hosts", require(h.listHosts))
 	mux.Handle("POST /api/hosts", require(h.createHost))
+	mux.Handle("POST /api/hosts/import", require(h.importHosts))
 	mux.Handle("GET /api/hosts/{id}", require(h.getHost))
 	mux.Handle("PUT /api/hosts/{id}", require(h.updateHost))
 	mux.Handle("DELETE /api/hosts/{id}", require(h.deleteHost))
@@ -198,6 +199,125 @@ func (h *Inventory) createHost(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusCreated, created)
+}
+
+// importResult 主机导入结果，errors 始终为数组
+type importResult struct {
+	Created int                     `json:"created"`
+	Errors  []inventory.ImportError `json:"errors"`
+}
+
+// importHosts 处理 POST /api/hosts/import
+// 逐行按业务域与标签判定 inventory:manage，越权、无效或未知资源的行记入 errors 而不落库
+func (h *Inventory) importHosts(w http.ResponseWriter, r *http.Request) {
+	user, ok := UserFrom(r.Context())
+	if !ok {
+		http.Error(w, "unauthorized", http.StatusUnauthorized)
+		return
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, 8<<20)
+	if err := r.ParseMultipartForm(8 << 20); err != nil {
+		http.Error(w, "invalid multipart form", http.StatusBadRequest)
+		return
+	}
+	file, _, err := r.FormFile("file")
+	if err != nil {
+		http.Error(w, "missing file field", http.StatusBadRequest)
+		return
+	}
+	defer file.Close()
+
+	var grants []rbac.Grant
+	if !user.IsPlatformAdmin {
+		grants, err = h.store.ListGrantsForUser(r.Context(), user.ID)
+		if err != nil {
+			writeInventoryErr(w, err)
+			return
+		}
+	}
+	nodes, err := h.store.ListNodes(r.Context(), uuid.Nil)
+	if err != nil {
+		writeInventoryErr(w, err)
+		return
+	}
+	domains, err := h.store.ListDomains(r.Context())
+	if err != nil {
+		writeInventoryErr(w, err)
+		return
+	}
+
+	rows, err := inventory.ParseHostCSV(file)
+	result := importResult{Errors: make([]inventory.ImportError, 0)}
+	if err != nil {
+		var perrs inventory.ImportErrors
+		if !errors.As(err, &perrs) {
+			writeInventoryErr(w, err)
+			return
+		}
+		result.Errors = append(result.Errors, perrs...)
+	}
+
+	nodeByName := make(map[string]uuid.UUID, len(nodes))
+	for _, n := range nodes {
+		nodeByName[n.Name] = n.ID
+	}
+	domainByName := make(map[string]uuid.UUID, len(domains))
+	for _, d := range domains {
+		domainByName[d.Name] = d.ID
+	}
+
+	for _, row := range rows {
+		nodeID, ok := nodeByName[row.NodeName]
+		if !ok {
+			result.Errors = append(result.Errors, inventory.ImportError{
+				Line: row.Line, Message: "节点不存在: " + row.NodeName,
+			})
+			continue
+		}
+		var domainID *uuid.UUID
+		if row.DomainName != "" {
+			id, ok := domainByName[row.DomainName]
+			if !ok {
+				result.Errors = append(result.Errors, inventory.ImportError{
+					Line: row.Line, Message: "业务域不存在: " + row.DomainName,
+				})
+				continue
+			}
+			domainID = &id
+		}
+		// 与单台主机写入一致：按目标业务域与标签判定，越权行只报错不落库
+		if !user.IsPlatformAdmin {
+			req := rbac.Request{UserID: user.ID, Action: rbac.ActionInventoryManage, Tags: row.Tags}
+			if domainID != nil {
+				req.DomainID = *domainID
+			}
+			if !rbac.Decide(grants, req).Allowed {
+				result.Errors = append(result.Errors, inventory.ImportError{
+					Line: row.Line, Message: "无权限导入该主机",
+				})
+				continue
+			}
+		}
+		if _, err := h.svc.UpsertHost(r.Context(), inventory.Host{
+			NodeID:   nodeID,
+			Name:     row.Name,
+			Address:  row.Address,
+			Port:     row.Port,
+			OS:       row.OS,
+			DomainID: domainID,
+			Tags:     row.Tags,
+		}); err != nil {
+			// 只向调用方暴露校验错误，避免泄露数据库内部细节
+			msg := "导入失败"
+			if errors.Is(err, inventory.ErrInvalid) {
+				msg = err.Error()
+			}
+			result.Errors = append(result.Errors, inventory.ImportError{Line: row.Line, Message: msg})
+			continue
+		}
+		result.Created++
+	}
+	writeJSON(w, http.StatusOK, result)
 }
 
 // getHost 处理 GET /api/hosts/{id}

@@ -62,6 +62,12 @@ func (s *stubStore) CreateHost(_ context.Context, h Host) (Host, error) {
 // UpdateHost 记录更新主机
 func (s *stubStore) UpdateHost(_ context.Context, h Host) (Host, error) { return h, nil }
 
+// UpsertHost 记录幂等写入主机
+func (s *stubStore) UpsertHost(_ context.Context, h Host) (Host, error) {
+	s.hosts = append(s.hosts, h)
+	return h, nil
+}
+
 // DeleteHost 删除主机
 func (s *stubStore) DeleteHost(context.Context, uuid.UUID) error { return nil }
 

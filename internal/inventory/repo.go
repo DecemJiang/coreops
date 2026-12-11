@@ -199,6 +199,28 @@ func (s *PGStore) UpdateHost(ctx context.Context, h Host) (Host, error) {
 	return host, nil
 }
 
+// UpsertHost 按 (node_id, address, port) 幂等写入主机，冲突时覆盖名称、系统、业务域与标签
+func (s *PGStore) UpsertHost(ctx context.Context, h Host) (Host, error) {
+	tags, err := encodeTags(h.Tags)
+	if err != nil {
+		return Host{}, err
+	}
+	row := s.pool.QueryRow(ctx,
+		`insert into hosts (node_id, name, address, port, os, domain_id, tags)
+		 values ($1, $2, $3, $4, $5, $6, $7::jsonb)
+		 on conflict (node_id, address, port) do update
+		 set name = excluded.name, os = excluded.os, domain_id = excluded.domain_id,
+		     tags = excluded.tags, updated_at = now()
+		 returning `+hostColumns,
+		h.NodeID, h.Name, h.Address, h.Port, h.OS, h.DomainID, tags,
+	)
+	host, err := scanHost(row)
+	if err != nil {
+		return Host{}, mapErr("导入主机", err)
+	}
+	return host, nil
+}
+
 // DeleteHost 删除主机，不存在时返回 ErrNotFound
 func (s *PGStore) DeleteHost(ctx context.Context, id uuid.UUID) error {
 	tag, err := s.pool.Exec(ctx, `delete from hosts where id = $1`, id)

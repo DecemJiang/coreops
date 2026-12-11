@@ -50,6 +50,19 @@ func (s *Service) UpdateHost(ctx context.Context, h Host) (Host, error) {
 	return host, nil
 }
 
+// UpsertHost 校验并幂等写入主机，供 CSV 导入复用同一套字段校验
+func (s *Service) UpsertHost(ctx context.Context, h Host) (Host, error) {
+	if err := validateHost(h); err != nil {
+		return Host{}, err
+	}
+	h.OS = defaultOS(h.OS)
+	host, err := s.store.UpsertHost(ctx, h)
+	if err != nil {
+		return Host{}, fmt.Errorf("导入主机: %w", err)
+	}
+	return host, nil
+}
+
 // ListHosts 校验筛选条件后查询主机
 func (s *Service) ListHosts(ctx context.Context, f HostFilter) ([]Host, error) {
 	if f.Tag != "" {

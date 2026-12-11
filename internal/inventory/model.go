@@ -98,6 +98,8 @@ type Store interface {
 	CreateHost(ctx context.Context, h Host) (Host, error)
 	// UpdateHost 更新主机
 	UpdateHost(ctx context.Context, h Host) (Host, error)
+	// UpsertHost 按 (node_id, address, port) 幂等写入主机
+	UpsertHost(ctx context.Context, h Host) (Host, error)
 	// DeleteHost 删除主机
 	DeleteHost(ctx context.Context, id uuid.UUID) error
 	// UpsertHostAccount 写入或覆盖主机账户

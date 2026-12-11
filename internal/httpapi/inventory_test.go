@@ -5,8 +5,11 @@
 package httpapi
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
+	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -61,6 +64,11 @@ func (stubInventoryStore) CreateHost(_ context.Context, h inventory.Host) (inven
 
 // UpdateHost 返回主机
 func (stubInventoryStore) UpdateHost(_ context.Context, h inventory.Host) (inventory.Host, error) {
+	return h, nil
+}
+
+// UpsertHost 返回主机
+func (stubInventoryStore) UpsertHost(_ context.Context, h inventory.Host) (inventory.Host, error) {
 	return h, nil
 }
 
@@ -244,6 +252,102 @@ func TestHostWritesRespectDomainScope(t *testing.T) {
 	if rec.Code != http.StatusForbidden {
 		t.Fatalf("域外删除状态码 = %d, 期望 403，响应 %s", rec.Code, rec.Body.String())
 	}
+}
+
+// TestImportHostsCSV 集成：按行导入主机，逐行判定业务域权限并按 (node_id,address,port) 幂等写入
+func TestImportHostsCSV(t *testing.T) {
+	ctx, pool := integrationPool(t)
+	store := inventory.NewPGStore(pool)
+	suffix := fmt.Sprintf("%d", time.Now().UnixNano())
+
+	site, err := store.CreateSite(ctx, "导入测试站点-"+suffix, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	node, err := store.CreateNode(ctx, site.ID, "导入测试节点-"+suffix)
+	if err != nil {
+		t.Fatal(err)
+	}
+	domainA, err := store.CreateDomain(ctx, "导入域A-"+suffix, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	domainB, err := store.CreateDomain(ctx, "导入域B-"+suffix, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		ctx := context.Background()
+		pool.Exec(ctx, `delete from hosts where node_id = $1`, node.ID)
+		pool.Exec(ctx, `delete from nodes where id = $1`, node.ID)
+		pool.Exec(ctx, `delete from sites where id = $1`, site.ID)
+		pool.Exec(ctx, `delete from business_domains where id = any($1)`, []uuid.UUID{domainA.ID, domainB.ID})
+	})
+
+	managerID := insertTestUser(t, pool, false)
+	insertTestGrant(t, pool, managerID, []rbac.Action{rbac.ActionInventoryManage}, "domain", []uuid.UUID{domainA.ID})
+
+	sessions := auth.NewSessions(pool, time.Hour)
+	cookie := newTestSession(t, sessions, managerID)
+	mux := http.NewServeMux()
+	NewInventory(store).Register(mux, sessions)
+
+	csv := "name,address,port,os,node,domain,tags\n" +
+		fmt.Sprintf("import-a-%s,10.9.0.1,,,导入测试节点-%s,导入域A-%s,env=prod\n", suffix, suffix, suffix) +
+		fmt.Sprintf("import-b-%s,10.9.0.2,22,linux,不存在节点-%s,,\n", suffix, suffix) +
+		fmt.Sprintf("import-c-%s,10.9.0.3,22,linux,导入测试节点-%s,导入域B-%s,\n", suffix, suffix, suffix)
+
+	rec := doMultipart(mux, "/api/hosts/import", cookie, "file", "hosts.csv", csv)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("状态码 = %d, 期望 200，响应 %s", rec.Code, rec.Body.String())
+	}
+	var result struct {
+		Created int                     `json:"created"`
+		Errors  []inventory.ImportError `json:"errors"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &result); err != nil {
+		t.Fatalf("解析响应失败: %v，响应 %s", err, rec.Body.String())
+	}
+	if result.Created != 1 {
+		t.Fatalf("created = %d, 期望 1，响应 %s", result.Created, rec.Body.String())
+	}
+	if len(result.Errors) != 2 || result.Errors[0].Line != 3 || result.Errors[1].Line != 4 {
+		t.Fatalf("错误行号不符: %+v", result.Errors)
+	}
+
+	// 再次导入同一文件应全部走 upsert，节点下主机数量不增加
+	rec = doMultipart(mux, "/api/hosts/import", cookie, "file", "hosts.csv", csv)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("二次导入状态码 = %d, 期望 200，响应 %s", rec.Code, rec.Body.String())
+	}
+	hosts, err := store.ListHosts(ctx, inventory.HostFilter{NodeID: node.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(hosts) != 1 || hosts[0].Address != "10.9.0.1" || hosts[0].Tags["env"] != "prod" {
+		t.Fatalf("导入结果不符: %+v", hosts)
+	}
+}
+
+// doMultipart 以 multipart/form-data 上传单个文件字段，可携带 Cookie
+func doMultipart(h http.Handler, path string, cookie *http.Cookie, field, filename, content string) *httptest.ResponseRecorder {
+	var buf bytes.Buffer
+	writer := multipart.NewWriter(&buf)
+	part, err := writer.CreateFormFile(field, filename)
+	if err != nil {
+		panic(err)
+	}
+	part.Write([]byte(content))
+	writer.Close()
+
+	req := httptest.NewRequest(http.MethodPost, path, &buf)
+	req.Header.Set("Content-Type", writer.FormDataContentType())
+	if cookie != nil {
+		req.AddCookie(cookie)
+	}
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	return rec
 }
 
 // integrationPool 连接测试库，未配置时跳过
