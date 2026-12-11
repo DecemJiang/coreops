@@ -74,7 +74,12 @@ type Agent struct {
 	// writeMu 串行化隧道写帧，避免心跳与后续任务响应并发写
 	writeMu sync.Mutex
 
-	// HandleFrame 处理注册控制帧之外的隧道帧；后续任务的终端/SFTP 帧从这里接入
+	// termMu 串行化终端会话表读写
+	termMu sync.Mutex
+	// terminals 当前隧道连接上的终端会话，按 session_id 索引
+	terminals map[string]*terminalSession
+
+	// HandleFrame 处理注册控制帧之外的隧道帧；终端帧由 Agent 内部处理，其余从这里接入
 	HandleFrame func(tunnel.Envelope)
 }
 
@@ -107,8 +112,9 @@ func Run(ctx context.Context, cfg Config) error {
 	}
 
 	a := &Agent{
-		cfg:     cfg,
-		encPriv: enc,
+		cfg:       cfg,
+		encPriv:   enc,
+		terminals: make(map[string]*terminalSession),
 		tlsConfig: &tls.Config{
 			Certificates: []tls.Certificate{cert},
 			RootCAs:      pool,
@@ -156,6 +162,8 @@ func (a *Agent) session(ctx context.Context) (registered bool, err error) {
 		return false, err
 	}
 	defer conn.Close()
+	// 连接结束时关闭该连接上的全部终端，避免 shell 泄漏
+	defer a.closeTerminals()
 	// ctx 取消时关闭连接，让阻塞的读循环尽快返回
 	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
 	defer stop()
@@ -188,6 +196,10 @@ func (a *Agent) session(ctx context.Context) (registered bool, err error) {
 				return registered, err
 			}
 			go a.heartbeat(conn, stopBeat)
+			continue
+		}
+		if isTerminalFrame(env.Type) {
+			a.handleTerminal(func(env tunnel.Envelope) error { return a.send(conn, env) }, env)
 			continue
 		}
 		if a.HandleFrame != nil {
