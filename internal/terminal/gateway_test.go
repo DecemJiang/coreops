@@ -390,6 +390,11 @@ func TestTerminalForwardsDataBothWays(t *testing.T) {
 	if payload.SessionID == "" || open.SessionID != payload.SessionID {
 		t.Fatalf("session_id 缺失或与信封不一致: payload=%q envelope=%q", payload.SessionID, open.SessionID)
 	}
+	// 注：fakePeer.Request 不做 ID 关联，证明不了请求/响应关联；这里只能断言出站帧带非空 session_id
+	// 与完整载荷，真实 ID 关联由 tunnel.Hub.Request 的既有测试覆盖
+	if open.SessionID == "" {
+		t.Fatal("terminal_open 信封缺少 session_id")
+	}
 	if payload.Address != "10.0.0.8" || payload.Port != 2222 || payload.Username != "root" {
 		t.Fatalf("terminal_open 载荷 = %+v", payload)
 	}
@@ -457,6 +462,52 @@ func TestTerminalForwardsDataBothWays(t *testing.T) {
 	if n := env.peer.countType(tunnel.TypeTerminalClose); n != 1 {
 		t.Fatalf("节点收到 %d 条 terminal_close, 期望 1", n)
 	}
+}
+
+// TestTerminalForwardsResize 校验浏览器 resize 帧带会话 ID 与 cols/rows 转发到节点
+func TestTerminalForwardsResize(t *testing.T) {
+	env := newTestEnv(t, true)
+	conn := env.dial(t, "&cols=120&rows=30")
+
+	open, ok := env.peer.lastOfType(tunnel.TypeTerminalOpen)
+	if !ok {
+		t.Fatal("节点未收到 terminal_open")
+	}
+	var openPayload struct {
+		SessionID string `json:"session_id"`
+	}
+	if err := json.Unmarshal(open.Payload, &openPayload); err != nil {
+		t.Fatalf("解析 terminal_open 载荷: %v", err)
+	}
+
+	if err := conn.WriteJSON(map[string]any{
+		"type":    tunnel.TypeTerminalResize,
+		"payload": map[string]int{"cols": 100, "rows": 40},
+	}); err != nil {
+		t.Fatalf("浏览器写 resize: %v", err)
+	}
+	waitFor(t, "节点收到 terminal_resize", func() bool {
+		return env.peer.countType(tunnel.TypeTerminalResize) == 1
+	})
+	resize, _ := env.peer.lastOfType(tunnel.TypeTerminalResize)
+	if resize.SessionID != openPayload.SessionID {
+		t.Fatalf("resize session_id = %q, 期望 %q", resize.SessionID, openPayload.SessionID)
+	}
+	var size struct {
+		Cols int `json:"cols"`
+		Rows int `json:"rows"`
+	}
+	if err := json.Unmarshal(resize.Payload, &size); err != nil {
+		t.Fatalf("解析 resize 载荷: %v", err)
+	}
+	if size.Cols != 100 || size.Rows != 40 {
+		t.Fatalf("resize 载荷 = %+v, 期望 100x40", size)
+	}
+
+	conn.Close()
+	waitFor(t, "会话结束落库", func() bool {
+		return len(env.sessions.finishedSnapshot()) == 1
+	})
 }
 
 // TestTerminalClosesBrowserWhenNodeDisconnects 校验节点断线时向浏览器发 error 帧并以 1011 关闭

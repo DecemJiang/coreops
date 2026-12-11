@@ -30,6 +30,9 @@ import (
 // openTimeout 等待节点回 terminal_opened 的时长；超时按网关错误返回 502
 const openTimeout = 10 * time.Second
 
+// browserWriteTimeout 浏览器写超时；浏览器 TCP 缓冲写满且不 RST 时也要能超时退出，避免持锁泄漏
+const browserWriteTimeout = 10 * time.Second
+
 // 终端尺寸缺省值，浏览器未传或传 0 时使用
 const (
 	defaultCols = 80
@@ -290,6 +293,10 @@ func (g *Gateway) bridge(browser *websocket.Conn, peer Peer, sessionID uuid.UUID
 	writeBrowser := func(v any) error {
 		writeMu.Lock()
 		defer writeMu.Unlock()
+		// 每次写都设超时：浏览器卡住时写失败返回，释放 writeMu 让 end 继续
+		if err := browser.SetWriteDeadline(time.Now().Add(browserWriteTimeout)); err != nil {
+			return err
+		}
 		return browser.WriteJSON(v)
 	}
 	// end 统一收尾：通知浏览器、关闭连接、通知节点、结束会话；sync.Once 保证只执行一次
@@ -300,6 +307,8 @@ func (g *Gateway) bridge(browser *websocket.Conn, peer Peer, sessionID uuid.UUID
 			}
 			if closeCode != 0 {
 				writeMu.Lock()
+				// 关闭帧同样带超时，保证 end 不会因写阻塞而无法完成收尾
+				_ = browser.SetWriteDeadline(time.Now().Add(browserWriteTimeout))
 				_ = browser.WriteControl(websocket.CloseMessage,
 					websocket.FormatCloseMessage(closeCode, "node_offline"), time.Now().Add(time.Second))
 				writeMu.Unlock()
