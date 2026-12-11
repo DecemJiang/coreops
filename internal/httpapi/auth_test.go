@@ -6,6 +6,7 @@ package httpapi
 
 import (
 	"context"
+	"crypto/sha256"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -213,5 +214,110 @@ func TestLoginThrottleReset(t *testing.T) {
 	throttle.Fail(key)
 	if throttle.Locked(key) {
 		t.Fatal("Reset 后单次失败不应锁定")
+	}
+}
+
+// throttleSize 在持锁状态下读取限流表大小
+func throttleSize(t *LoginThrottle) int {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return len(t.entries)
+}
+
+// throttleSweepTime 在持锁状态下读取最近一次清理时间
+func throttleSweepTime(t *LoginThrottle) time.Time {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.lastSweep
+}
+
+// TestLoginThrottleBoundedUnderSpray 校验大量不同用户名不会让限流表超过上限，且新键不会被误锁定
+func TestLoginThrottleBoundedUnderSpray(t *testing.T) {
+	throttle := NewLoginThrottle()
+	for i := 0; i < 2*maxThrottleEntries; i++ {
+		throttle.Fail(fmt.Sprintf("user-%d|192.0.2.%d", i, i%256))
+	}
+	if got := throttleSize(throttle); got > maxThrottleEntries {
+		t.Fatalf("限流表大小 = %d, 期望不超过 %d", got, maxThrottleEntries)
+	}
+	if throttle.Locked("fresh-user|192.0.2.9") {
+		t.Fatal("达到上限后新键不应被锁定")
+	}
+}
+
+// TestLoginWorksAtThrottleCap 校验限流表达到上限后正确凭据仍可登录
+func TestLoginWorksAtThrottleCap(t *testing.T) {
+	url := os.Getenv("TEST_DATABASE_URL")
+	if url == "" {
+		t.Skip("TEST_DATABASE_URL not set")
+	}
+	ctx := context.Background()
+	pool, err := db.Connect(ctx, url)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pool.Close()
+
+	username := fmt.Sprintf("login-cap-test-%d", time.Now().UnixNano())
+	hash, err := bcrypt.GenerateFromPassword([]byte("secret-password"), 12)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var userID string
+	if err := pool.QueryRow(ctx,
+		`insert into users (username, display_name, source, password_hash) values ($1, $2, 'local', $3) returning id`,
+		username, "限流上限测试", string(hash),
+	).Scan(&userID); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		pool.Exec(context.Background(), `delete from users where id = $1`, userID)
+	})
+
+	throttle := NewLoginThrottle()
+	for i := 0; i < 2*maxThrottleEntries; i++ {
+		throttle.Fail(fmt.Sprintf("spray-%d|192.0.2.%d", i, i%256))
+	}
+
+	handler := Login(
+		auth.NewLocal(auth.NewPGUserStore(pool)),
+		auth.NewSessions(pool, time.Hour),
+		audit.New(pool),
+		"auto",
+		throttle,
+	)
+	rec := httptest.NewRecorder()
+	body := `{"username":"` + username + `","password":"secret-password"}`
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/login", strings.NewReader(body)))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("达到上限后正确凭据登录状态码 = %d, 期望 200，响应 %s", rec.Code, rec.Body.String())
+	}
+}
+
+// TestLoginThrottleSweepThrottled 校验 30 秒内不会重复执行全表清理
+func TestLoginThrottleSweepThrottled(t *testing.T) {
+	throttle := NewLoginThrottle()
+	throttle.Fail("alice|192.0.2.1")
+	first := throttleSweepTime(throttle)
+	if first.IsZero() {
+		t.Fatal("首次调用应执行清理")
+	}
+	throttle.Fail("bob|192.0.2.2")
+	if got := throttleSweepTime(throttle); !got.Equal(first) {
+		t.Fatalf("30 秒内不应重复清理：first=%v got=%v", first, got)
+	}
+}
+
+// TestLoginThrottleKeyHashed 校验限流键为定长哈希且不含原始用户名
+func TestLoginThrottleKeyHashed(t *testing.T) {
+	long := strings.Repeat("u", 8<<10)
+	req := httptest.NewRequest(http.MethodPost, "/api/login", nil)
+	req.RemoteAddr = "192.0.2.1:1234"
+	key := loginThrottleKey(req, long)
+	if len(key) != sha256.Size*2 {
+		t.Fatalf("键长度 = %d, 期望 %d", len(key), sha256.Size*2)
+	}
+	if strings.Contains(key, "u") {
+		t.Fatal("键中不应包含原始用户名")
 	}
 }

@@ -5,6 +5,8 @@
 package httpapi
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"net"
@@ -25,6 +27,12 @@ const (
 	loginLockout       = 5 * time.Minute
 )
 
+// 限流表容量上限与清理间隔：限制攻击者用不同用户名撑大内存，且清理最多每 30 秒一次
+const (
+	maxThrottleEntries    = 10000
+	throttleSweepInterval = 30 * time.Second
+)
+
 // loginAttempt 单个 username+客户端 IP 的失败计数
 type loginAttempt struct {
 	failures    int
@@ -32,10 +40,11 @@ type loginAttempt struct {
 	lockedUntil time.Time
 }
 
-// LoginThrottle 进程内登录失败限流，键为用户名+客户端 IP
+// LoginThrottle 进程内登录失败限流，键为用户名+客户端 IP 的 SHA-256
 type LoginThrottle struct {
-	mu      sync.Mutex
-	entries map[string]*loginAttempt
+	mu        sync.Mutex
+	entries   map[string]*loginAttempt
+	lastSweep time.Time
 }
 
 // NewLoginThrottle 构造登录限流器
@@ -43,7 +52,7 @@ func NewLoginThrottle() *LoginThrottle {
 	return &LoginThrottle{entries: make(map[string]*loginAttempt)}
 }
 
-// Locked 判断键是否处于锁定期；访问时顺带清理已过期条目
+// Locked 判断键是否处于锁定期
 func (t *LoginThrottle) Locked(key string) bool {
 	if t == nil {
 		return false
@@ -51,7 +60,7 @@ func (t *LoginThrottle) Locked(key string) bool {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	now := time.Now()
-	t.cleanupLocked(now)
+	t.maybeSweepLocked(now)
 	e, ok := t.entries[key]
 	if !ok {
 		return false
@@ -69,6 +78,13 @@ func (t *LoginThrottle) Fail(key string) {
 	now := time.Now()
 	e, ok := t.entries[key]
 	if !ok || now.Sub(e.windowStart) > loginFailureWindow {
+		// 达到容量上限时先尝试回收过期条目；仍满则放弃计数，登录本身不受影响
+		if !ok && len(t.entries) >= maxThrottleEntries {
+			t.maybeSweepLocked(now)
+			if len(t.entries) >= maxThrottleEntries {
+				return
+			}
+		}
 		e = &loginAttempt{windowStart: now}
 		t.entries[key] = e
 	}
@@ -76,7 +92,7 @@ func (t *LoginThrottle) Fail(key string) {
 	if e.failures >= maxLoginFailures {
 		e.lockedUntil = now.Add(loginLockout)
 	}
-	t.cleanupLocked(now)
+	t.maybeSweepLocked(now)
 }
 
 // Reset 登录成功后清除该键的失败计数
@@ -87,6 +103,15 @@ func (t *LoginThrottle) Reset(key string) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	delete(t.entries, key)
+}
+
+// maybeSweepLocked 最多每 30 秒执行一次全表清理，避免每次登录都扫描整张表
+func (t *LoginThrottle) maybeSweepLocked(now time.Time) {
+	if !t.lastSweep.IsZero() && now.Sub(t.lastSweep) < throttleSweepInterval {
+		return
+	}
+	t.lastSweep = now
+	t.cleanupLocked(now)
 }
 
 // cleanupLocked 删除锁定期已过或失败窗口已过期的条目，避免 map 无限增长
@@ -104,13 +129,14 @@ func (t *LoginThrottle) cleanupLocked(now time.Time) {
 	}
 }
 
-// loginThrottleKey 用用户名与客户端 IP 组成限流键
+// loginThrottleKey 用用户名与客户端 IP 的 SHA-256 组成定长限流键，避免保留原始用户名
 func loginThrottleKey(r *http.Request, username string) string {
 	ip := r.RemoteAddr
 	if host, _, err := net.SplitHostPort(r.RemoteAddr); err == nil {
 		ip = host
 	}
-	return username + "|" + ip
+	sum := sha256.Sum256([]byte(username + "|" + ip))
+	return hex.EncodeToString(sum[:])
 }
 
 // cookieSecure 按 COREOPS_COOKIE_SECURE 决定 Cookie 是否设置 Secure
