@@ -116,7 +116,12 @@ func CanDelegate(actorGrants []Grant, target Grant) bool {
 	if len(reqs) == 0 {
 		return false
 	}
+	// global/tag 目标无法枚举具体资源，任一带该动作的 deny 都视为阻止委派（fail closed）
+	checkAnyDeny := target.ScopeType == "global" || target.ScopeType == "tag"
 	for _, action := range target.Actions {
+		if checkAnyDeny && hasAnyDeny(actorGrants, action) {
+			return false
+		}
 		for _, req := range reqs {
 			req.UserID = actorID
 			req.Action = action
@@ -159,6 +164,16 @@ func targetRequests(target Grant) []Request {
 // hasAction 判断动作集合是否包含目标动作
 func hasAction(actions []Action, target Action) bool {
 	return slices.Contains(actions, target)
+}
+
+// hasAnyDeny 判断授权集合中是否存在带目标动作的 deny 授权
+func hasAnyDeny(grants []Grant, action Action) bool {
+	for _, g := range grants {
+		if g.Effect == "deny" && hasAction(g.Actions, action) {
+			return true
+		}
+	}
+	return false
 }
 
 // scopeMatches 判断请求是否落在授权的资源范围内

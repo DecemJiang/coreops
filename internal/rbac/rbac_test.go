@@ -331,6 +331,48 @@ func TestCanDelegate(t *testing.T) {
 				ScopeType: "tag", Effect: "allow",
 			}, false,
 		},
+		{
+			"global target blocked by narrower deny", []Grant{
+				{
+					ID: grantAllow1, SubjectID: testUser, Actions: []Action{ActionHostTerminal},
+					ScopeType: "global", Effect: "allow",
+				},
+				{
+					ID: grantDeny1, SubjectID: testUser, Actions: []Action{ActionHostTerminal},
+					ScopeType: "domain", ScopeIDs: []uuid.UUID{testDomain1}, Effect: "deny",
+				},
+			}, Grant{
+				SubjectID: testOtherUser, Actions: []Action{ActionHostTerminal},
+				ScopeType: "global", Effect: "allow",
+			}, false,
+		},
+		{
+			"tag target blocked by narrower deny", []Grant{
+				{
+					ID: grantAllow1, SubjectID: testUser, Actions: []Action{ActionHostTerminal},
+					ScopeType: "global", Effect: "allow",
+				},
+				{
+					ID: grantDeny1, SubjectID: testUser, Actions: []Action{ActionHostTerminal},
+					ScopeType: "domain", ScopeIDs: []uuid.UUID{testDomain1}, Effect: "deny",
+				},
+			}, Grant{
+				SubjectID: testOtherUser, Actions: []Action{ActionHostTerminal},
+				ScopeType: "tag", ScopeTags: map[string]string{"env": "prod"}, Effect: "allow",
+			}, false,
+		},
+		{
+			"deny in other domain does not block domain target", []Grant{
+				{
+					ID: grantAllow1, SubjectID: testUser, Actions: []Action{ActionHostTerminal},
+					ScopeType: "domain", ScopeIDs: []uuid.UUID{testDomain1}, Effect: "allow",
+				},
+				{
+					ID: grantDeny1, SubjectID: testUser, Actions: []Action{ActionHostTerminal},
+					ScopeType: "domain", ScopeIDs: []uuid.UUID{testDomain2}, Effect: "deny",
+				},
+			}, target, true,
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
