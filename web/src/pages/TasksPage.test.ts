@@ -1,0 +1,135 @@
+// 文件名: TasksPage.test.ts
+// 描述: 批量任务列表与新建任务页交互测试，覆盖列表渲染与提交载荷类型
+// 作者: 江超欢
+// 创建日期: 2026-12-15
+import { flushPromises, mount } from "@vue/test-utils"
+import ElementPlus from "element-plus"
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
+
+// pushMock 记录路由跳转参数
+const pushMock = vi.fn()
+
+vi.mock("vue-router", () => ({
+  useRoute: () => ({ params: {}, query: {} }),
+  useRouter: () => ({ push: pushMock }),
+}))
+
+vi.mock("../api/client", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../api/client")>()
+  return {
+    ...actual,
+    api: {
+      ...actual.api,
+      get: vi.fn(),
+      post: vi.fn(),
+    },
+  }
+})
+
+import { api } from "../api/client"
+
+import TaskNewPage from "./TaskNewPage.vue"
+import TasksPage from "./TasksPage.vue"
+
+// 两条任务记录，覆盖不同状态与类型
+const tasks = [
+  {
+    id: "t-1",
+    kind: "command",
+    status: "succeeded",
+    created_by: "u-11111111",
+    strategy: { batch_size: 10, concurrency: 10, on_failure: "continue", timeout_seconds: 300 },
+    created_at: "2026-12-15T10:00:00Z",
+    targets: [],
+  },
+  {
+    id: "t-2",
+    kind: "deploy",
+    status: "running",
+    created_by: "u-22222222",
+    strategy: { batch_size: 5, concurrency: 2, on_failure: "stop", timeout_seconds: 60 },
+    created_at: "2026-12-15T11:00:00Z",
+    targets: [],
+  },
+]
+
+// stubResizeObserver jsdom 缺失 ResizeObserver，Element Plus 表格依赖
+function stubResizeObserver() {
+  vi.stubGlobal(
+    "ResizeObserver",
+    class {
+      observe() {}
+      unobserve() {}
+      disconnect() {}
+    },
+  )
+}
+
+beforeEach(() => {
+  stubResizeObserver()
+  pushMock.mockReset()
+  vi.mocked(api.get).mockReset()
+  vi.mocked(api.post).mockReset()
+})
+
+afterEach(() => {
+  vi.unstubAllGlobals()
+})
+
+describe("TasksPage", () => {
+  it("renders task rows from GET /api/tasks", async () => {
+    vi.mocked(api.get).mockResolvedValue(tasks)
+    const wrapper = mount(TasksPage, { global: { plugins: [ElementPlus] } })
+    await flushPromises()
+
+    expect(api.get).toHaveBeenCalledWith("/api/tasks?limit=50&offset=0")
+    const rows = wrapper.findAll(".el-table__row")
+    expect(rows).toHaveLength(2)
+    expect(wrapper.text()).toContain("command")
+    expect(wrapper.text()).toContain("deploy")
+    expect(wrapper.text()).toContain("succeeded")
+    expect(wrapper.text()).toContain("u-111111")
+  })
+})
+
+describe("TaskNewPage", () => {
+  it("submits numeric strategy.batch_size and files array", async () => {
+    vi.mocked(api.get).mockImplementation((path: string) => {
+      if (path === "/api/hosts") return Promise.resolve([])
+      if (path === "/api/domains") return Promise.resolve([])
+      return Promise.reject(new Error(`unexpected ${path}`))
+    })
+    vi.mocked(api.post).mockResolvedValue({ ...tasks[0], id: "t-new" })
+
+    const wrapper = mount(TaskNewPage, { global: { plugins: [ElementPlus] } })
+    await flushPromises()
+
+    // 切换到标签目标并填写 k=v，避免依赖主机多选交互
+    const targetGroup = wrapper.findAllComponents({ name: "ElRadioGroup" })[0]
+    await targetGroup.vm.$emit("update:modelValue", "tag")
+    await flushPromises()
+    await wrapper.find("input[placeholder='k=v']").setValue("env=prod")
+    const textarea = wrapper.find("textarea")
+    await textarea.setValue("echo hello")
+    await wrapper.find("button.submit").trigger("click")
+    await flushPromises()
+
+    expect(api.post).toHaveBeenCalledTimes(1)
+    const [path, payload] = vi.mocked(api.post).mock.calls[0]
+    expect(path).toBe("/api/tasks")
+    const body = payload as {
+      kind: string
+      command: string
+      files: unknown[]
+      strategy: { batch_size: number; concurrency: number; timeout_seconds: number; on_failure: string }
+    }
+    expect(body.kind).toBe("command")
+    expect(body.command).toBe("echo hello")
+    expect(Array.isArray(body.files)).toBe(true)
+    expect(typeof body.strategy.batch_size).toBe("number")
+    expect(typeof body.strategy.concurrency).toBe("number")
+    expect(typeof body.strategy.timeout_seconds).toBe("number")
+    expect(body.strategy.on_failure).toBe("continue")
+    expect(pushMock).toHaveBeenCalledWith("/tasks")
+  })
+})
