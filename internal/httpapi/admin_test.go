@@ -161,11 +161,15 @@ func TestAdminCreatesUserAndPasswordNotLeaked(t *testing.T) {
 		t.Fatalf("非法密码后 user.create 审计数 = %d, 期望保持 %d", got, before)
 	}
 
-	// 重复用户名 409
+	// 重复用户名 409 且不新增 user.create 审计
+	beforeDup := adminAuditCount(t, pool, "user.create", username)
 	rec = doJSON(mux, http.MethodPost, "/api/users", adminCookie,
 		fmt.Sprintf(`{"username":%q,"display_name":"重复","password":%q}`, username, password))
 	if rec.Code != http.StatusConflict {
 		t.Fatalf("重复用户名状态码 = %d, 期望 409，响应 %s", rec.Code, rec.Body.String())
+	}
+	if got := adminAuditCount(t, pool, "user.create", username); got != beforeDup {
+		t.Fatalf("重复用户名后 user.create 审计数 = %d, 期望保持 %d", got, beforeDup)
 	}
 }
 
@@ -259,6 +263,25 @@ func TestAdminCannotDisableOrDemoteSelf(t *testing.T) {
 	}
 }
 
+// TestAdminUpdateUnknownUserWritesNoAudit 集成：更新不存在的用户返回 404 且不写 user.update 审计
+func TestAdminUpdateUnknownUserWritesNoAudit(t *testing.T) {
+	_, pool := integrationPool(t)
+	sessions := auth.NewSessions(pool, time.Hour)
+	mux := newAdminTestMux(pool, sessions)
+	adminCookie := newTestSession(t, sessions, insertTestUser(t, pool, true))
+
+	unknownID := uuid.New()
+	before := adminAuditCount(t, pool, "user.update", unknownID.String())
+	rec := doJSON(mux, http.MethodPut, "/api/users/"+unknownID.String(), adminCookie,
+		`{"display_name":"不存在","is_platform_admin":false,"is_active":true}`)
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("更新不存在用户状态码 = %d, 期望 404，响应 %s", rec.Code, rec.Body.String())
+	}
+	if got := adminAuditCount(t, pool, "user.update", unknownID.String()); got != before {
+		t.Fatalf("更新不存在用户后 user.update 审计数 = %d, 期望保持 %d", got, before)
+	}
+}
+
 // TestResetPasswordLocalOnly 集成：本地用户重置后旧密码 401、新密码可登录、旧会话失效；
 // LDAP 用户重置返回 400；审计 detail 不含密码
 func TestResetPasswordLocalOnly(t *testing.T) {
@@ -333,10 +356,14 @@ func TestResetPasswordLocalOnly(t *testing.T) {
 	t.Cleanup(func() {
 		pool.Exec(context.Background(), `delete from users where id = $1`, ldapID)
 	})
+	beforeLDAPReset := adminAuditCount(t, pool, "user.password_reset", ldapID.String())
 	rec = doJSON(mux, http.MethodPut, "/api/users/"+ldapID.String()+"/password", adminCookie,
 		fmt.Sprintf(`{"password":%q}`, newPassword))
 	if rec.Code != http.StatusBadRequest {
 		t.Fatalf("LDAP 用户重置密码状态码 = %d, 期望 400，响应 %s", rec.Code, rec.Body.String())
+	}
+	if got := adminAuditCount(t, pool, "user.password_reset", ldapID.String()); got != beforeLDAPReset {
+		t.Fatalf("LDAP 用户重置密码后 user.password_reset 审计数 = %d, 期望保持 %d", got, beforeLDAPReset)
 	}
 
 	// user.password_reset 审计 detail 不含新密码
@@ -371,11 +398,15 @@ func TestDisabledLDAPUserCannotProvision(t *testing.T) {
 		pool.Exec(context.Background(), `delete from users where id = $1`, userID)
 	})
 
-	// 修改 LDAP 用户显示名返回 400
+	// 修改 LDAP 用户显示名返回 400 且不写 user.update 审计
+	beforeUpdate := adminAuditCount(t, pool, "user.update", userID.String())
 	rec := doJSON(mux, http.MethodPut, "/api/users/"+userID.String(), adminCookie,
 		`{"display_name":"新显示名","is_platform_admin":false,"is_active":true}`)
 	if rec.Code != http.StatusBadRequest {
 		t.Fatalf("修改 LDAP 显示名状态码 = %d, 期望 400，响应 %s", rec.Code, rec.Body.String())
+	}
+	if got := adminAuditCount(t, pool, "user.update", userID.String()); got != beforeUpdate {
+		t.Fatalf("修改 LDAP 显示名后 user.update 审计数 = %d, 期望保持 %d", got, beforeUpdate)
 	}
 
 	// 保留显示名可停用 LDAP 用户
@@ -384,9 +415,25 @@ func TestDisabledLDAPUserCannotProvision(t *testing.T) {
 	if rec.Code != http.StatusOK {
 		t.Fatalf("停用 LDAP 用户状态码 = %d, 期望 200，响应 %s", rec.Code, rec.Body.String())
 	}
+	if got := adminAuditCount(t, pool, "user.update", userID.String()); got != beforeUpdate+1 {
+		t.Fatalf("停用 LDAP 用户后 user.update 审计数 = %d, 期望 %d", got, beforeUpdate+1)
+	}
 
 	store := auth.NewLDAPUserStore(pool)
 	if _, err := store.Upsert(ctx, username, "LDAP 显示名"); !errors.Is(err, auth.ErrInvalidCredentials) {
 		t.Fatalf("停用 LDAP 用户 Upsert 应返回 ErrInvalidCredentials，实际 %v", err)
 	}
+}
+
+// adminAuditCount 统计指定动作与目标（targetID 为空串时不限目标）的审计条数
+func adminAuditCount(t *testing.T, pool *pgxpool.Pool, action, targetID string) int {
+	t.Helper()
+	var n int
+	if err := pool.QueryRow(context.Background(),
+		`select count(*) from audit_logs where action = $1 and ($2 = '' or target_id = $2)`,
+		action, targetID,
+	).Scan(&n); err != nil {
+		t.Fatal(err)
+	}
+	return n
 }

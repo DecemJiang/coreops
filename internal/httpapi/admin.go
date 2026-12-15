@@ -6,7 +6,6 @@ package httpapi
 
 import (
 	"errors"
-	"fmt"
 	"net/http"
 	"strings"
 
@@ -103,6 +102,11 @@ func (h *Admin) createUser(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	displayName := strings.TrimSpace(req.DisplayName)
+	// 数据库相关预检先于审计：重复用户名不留下 user.create 记录
+	if err := h.svc.CheckCreateUser(r.Context(), username); err != nil {
+		writeAdminErr(w, err)
+		return
+	}
 	if !writeAudit(w, r, h.auditor, audit.Entry{
 		ActorID:    auditActor(r),
 		Action:     "user.create",
@@ -140,9 +144,10 @@ func (h *Admin) updateUser(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	displayName := strings.TrimSpace(req.DisplayName)
-	// 禁止停用自己或取消自己的平台管理员，避免锁死管理入口
-	if id == actor.ID && (!req.IsPlatformAdmin || !req.IsActive) {
-		writeAdminErr(w, fmt.Errorf("%w: 不能停用自己或取消自己的平台管理员", admin.ErrInvalid))
+	// 存在性、自我停用/降权与 LDAP 显示名规则先于审计，被拒请求不留下 user.update 记录
+	if err := h.svc.CheckUpdateUser(r.Context(), actor.ID, id, displayName,
+		req.IsPlatformAdmin, req.IsActive); err != nil {
+		writeAdminErr(w, err)
 		return
 	}
 	if !writeAudit(w, r, h.auditor, audit.Entry{
@@ -178,6 +183,11 @@ func (h *Admin) resetPassword(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := admin.ValidatePassword(req.Password); err != nil {
+		writeAdminErr(w, err)
+		return
+	}
+	// 存在性与本地用户来源先于审计，非本地用户不留下 user.password_reset 记录
+	if err := h.svc.CheckResetPassword(r.Context(), id); err != nil {
 		writeAdminErr(w, err)
 		return
 	}

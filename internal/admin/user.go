@@ -64,6 +64,22 @@ func (s *Service) ListUsers(ctx context.Context) ([]User, error) {
 	return users, nil
 }
 
+// CheckCreateUser 在写审计前预检用户名未被占用，避免重复创建留下虚假审计
+func (s *Service) CheckCreateUser(ctx context.Context, username string) error {
+	name, err := ValidateUsername(username)
+	if err != nil {
+		return err
+	}
+	exists, err := s.store.usernameExists(ctx, name)
+	if err != nil {
+		return err
+	}
+	if exists {
+		return fmt.Errorf("%w: 用户名已存在", ErrConflict)
+	}
+	return nil
+}
+
 // CreateUser 校验入参并以 bcrypt cost 12 创建本地用户
 func (s *Service) CreateUser(ctx context.Context, username, displayName, password string, isAdmin bool) (User, error) {
 	name, err := ValidateUsername(username)
@@ -84,16 +100,32 @@ func (s *Service) CreateUser(ctx context.Context, username, displayName, passwor
 	return user, nil
 }
 
+// CheckUpdateUser 在写审计前预检目标用户存在且满足更新规则
+func (s *Service) CheckUpdateUser(ctx context.Context, actorID, targetID uuid.UUID, displayName string, isAdmin, isActive bool) error {
+	existing, err := s.store.getUser(ctx, targetID)
+	if err != nil {
+		return err
+	}
+	_, err = validateUserUpdate(actorID, targetID, existing, strings.TrimSpace(displayName), isAdmin, isActive)
+	return err
+}
+
 // UpdateUser 更新显示名、平台管理员与启用状态；禁止停用或降权自己
 func (s *Service) UpdateUser(ctx context.Context, actorID, targetID uuid.UUID, displayName string, isAdmin, isActive bool) (User, error) {
-	if actorID == targetID && (!isAdmin || !isActive) {
-		return User{}, fmt.Errorf("%w: 不能停用自己或取消自己的平台管理员", ErrInvalid)
-	}
 	user, err := s.store.updateUser(ctx, actorID, targetID, strings.TrimSpace(displayName), isAdmin, isActive)
 	if err != nil {
 		return User{}, err
 	}
 	return user, nil
+}
+
+// CheckResetPassword 在写审计前预检目标用户存在且为本地用户
+func (s *Service) CheckResetPassword(ctx context.Context, id uuid.UUID) error {
+	source, err := s.store.userSource(ctx, id)
+	if err != nil {
+		return err
+	}
+	return validateLocalSource(source)
 }
 
 // ResetPassword 校验密码后重置本地用户密码并删除其全部会话
@@ -109,6 +141,82 @@ func (s *Service) ResetPassword(ctx context.Context, id uuid.UUID, password stri
 		return err
 	}
 	return nil
+}
+
+// validateUserUpdate 校验自我停用/降权与 LDAP 显示名规则，返回最终写入的显示名
+func validateUserUpdate(actorID, targetID uuid.UUID, existing User, displayName string, isAdmin, isActive bool) (string, error) {
+	if actorID == targetID && (!isAdmin || !isActive) {
+		return "", fmt.Errorf("%w: 不能停用自己或取消自己的平台管理员", ErrInvalid)
+	}
+	// LDAP 用户显示名以 LDAP 为准；空串视为未修改，非空且不同则拒绝
+	if existing.Source == "ldap" {
+		if displayName == "" {
+			return existing.DisplayName, nil
+		}
+		if displayName != existing.DisplayName {
+			return "", fmt.Errorf("%w: LDAP 用户显示名由 LDAP 管理", ErrInvalid)
+		}
+	}
+	return displayName, nil
+}
+
+// validateLocalSource 校验用户来源允许本地密码操作
+func validateLocalSource(source string) error {
+	if source != "local" {
+		return fmt.Errorf("%w: 仅本地用户可以重置密码", ErrInvalid)
+	}
+	return nil
+}
+
+// rowScanner pgx.Row 与 pgx.Rows 共用的扫描接口
+type rowScanner interface {
+	Scan(dest ...any) error
+}
+
+// scanUser 按固定列序扫描用户并返回管理视图
+func scanUser(row rowScanner) (User, error) {
+	var u User
+	err := row.Scan(&u.ID, &u.Username, &u.DisplayName, &u.Source,
+		&u.IsPlatformAdmin, &u.IsActive, &u.CreatedAt)
+	return u, err
+}
+
+// usernameExists 判断用户名是否已存在
+func (s *PGStore) usernameExists(ctx context.Context, username string) (bool, error) {
+	var exists bool
+	if err := s.pool.QueryRow(ctx,
+		`select exists(select 1 from users where username = $1)`, username,
+	).Scan(&exists); err != nil {
+		return false, fmt.Errorf("查询用户名: %w", err)
+	}
+	return exists, nil
+}
+
+// getUser 按主键查询用户，不存在返回 ErrNotFound
+func (s *PGStore) getUser(ctx context.Context, id uuid.UUID) (User, error) {
+	u, err := scanUser(s.pool.QueryRow(ctx,
+		`select id, username, display_name, source, is_platform_admin, is_active, created_at
+		 from users where id = $1`, id))
+	if errors.Is(err, pgx.ErrNoRows) {
+		return User{}, ErrNotFound
+	}
+	if err != nil {
+		return User{}, fmt.Errorf("查询用户: %w", err)
+	}
+	return u, nil
+}
+
+// userSource 查询用户来源，不存在返回 ErrNotFound
+func (s *PGStore) userSource(ctx context.Context, id uuid.UUID) (string, error) {
+	var source string
+	err := s.pool.QueryRow(ctx, `select source from users where id = $1`, id).Scan(&source)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return "", ErrNotFound
+	}
+	if err != nil {
+		return "", fmt.Errorf("查询用户: %w", err)
+	}
+	return source, nil
 }
 
 // listUsers 查询全部用户
@@ -157,12 +265,9 @@ func (s *PGStore) updateUser(ctx context.Context, actorID, targetID uuid.UUID, d
 	}
 	defer tx.Rollback(ctx) // 已提交时回滚为空操作
 
-	var existing User
-	err = tx.QueryRow(ctx,
+	existing, err := scanUser(tx.QueryRow(ctx,
 		`select id, username, display_name, source, is_platform_admin, is_active, created_at
-		 from users where id = $1 for update`, targetID,
-	).Scan(&existing.ID, &existing.Username, &existing.DisplayName, &existing.Source,
-		&existing.IsPlatformAdmin, &existing.IsActive, &existing.CreatedAt)
+		 from users where id = $1 for update`, targetID))
 	if errors.Is(err, pgx.ErrNoRows) {
 		return User{}, ErrNotFound
 	}
@@ -170,27 +275,16 @@ func (s *PGStore) updateUser(ctx context.Context, actorID, targetID uuid.UUID, d
 		return User{}, fmt.Errorf("查询用户: %w", err)
 	}
 
-	// LDAP 用户显示名以 LDAP 为准；空串视为未修改，非空且不同则拒绝
-	if existing.Source == "ldap" {
-		if displayName == "" {
-			displayName = existing.DisplayName
-		} else if displayName != existing.DisplayName {
-			return User{}, fmt.Errorf("%w: LDAP 用户显示名由 LDAP 管理", ErrInvalid)
-		}
-	}
-	// 事务内再次校验，避免绕过服务层调用时停用或降权自己
-	if actorID == targetID && (!isAdmin || !isActive) {
-		return User{}, fmt.Errorf("%w: 不能停用自己或取消自己的平台管理员", ErrInvalid)
+	displayName, err = validateUserUpdate(actorID, targetID, existing, displayName, isAdmin, isActive)
+	if err != nil {
+		return User{}, err
 	}
 
-	var updated User
-	err = tx.QueryRow(ctx,
+	updated, err := scanUser(tx.QueryRow(ctx,
 		`update users set display_name = $2, is_platform_admin = $3, is_active = $4
 		 where id = $1
 		 returning id, username, display_name, source, is_platform_admin, is_active, created_at`,
-		targetID, displayName, isAdmin, isActive,
-	).Scan(&updated.ID, &updated.Username, &updated.DisplayName, &updated.Source,
-		&updated.IsPlatformAdmin, &updated.IsActive, &updated.CreatedAt)
+		targetID, displayName, isAdmin, isActive))
 	if err != nil {
 		return User{}, mapErr("更新用户", err)
 	}
@@ -221,8 +315,8 @@ func (s *PGStore) resetPassword(ctx context.Context, id uuid.UUID, hash string) 
 	if err != nil {
 		return fmt.Errorf("查询用户: %w", err)
 	}
-	if source != "local" {
-		return fmt.Errorf("%w: 仅本地用户可以重置密码", ErrInvalid)
+	if err := validateLocalSource(source); err != nil {
+		return err
 	}
 	if _, err := tx.Exec(ctx,
 		`update users set password_hash = $2 where id = $1`, id, hash,
