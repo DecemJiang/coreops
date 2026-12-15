@@ -122,6 +122,16 @@ func (stubInventoryStore) CreateGrant(_ context.Context, g rbac.Grant) (rbac.Gra
 	return g, nil
 }
 
+// SubjectExists 桩实现固定返回不存在
+func (stubInventoryStore) SubjectExists(context.Context, string, uuid.UUID) (bool, error) {
+	return false, nil
+}
+
+// RoleExists 桩实现固定返回不存在
+func (stubInventoryStore) RoleExists(context.Context, uuid.UUID) (bool, error) {
+	return false, nil
+}
+
 // TestHostsEndpointRequiresAuth 校验未登录访问主机列表返回 401
 func TestHostsEndpointRequiresAuth(t *testing.T) {
 	mux := http.NewServeMux()

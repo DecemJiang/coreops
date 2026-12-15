@@ -151,8 +151,16 @@ func (s *Service) ValidateGrant(g rbac.Grant) error {
 	if g.SubjectID == uuid.Nil {
 		return fmt.Errorf("%w: subject_id 不能为空", ErrInvalid)
 	}
-	if len(g.Actions) == 0 {
-		return fmt.Errorf("%w: actions 不能为空", ErrInvalid)
+	if g.SubjectType != "" && g.SubjectType != "user" && g.SubjectType != "group" {
+		return fmt.Errorf("%w: 未知的 subject_type %q", ErrInvalid, g.SubjectType)
+	}
+	if len(g.Actions) == 0 && g.RoleID == nil {
+		return fmt.Errorf("%w: actions 与 role_id 不能同时为空", ErrInvalid)
+	}
+	for _, a := range g.Actions {
+		if !rbac.IsAssignableAction(a) {
+			return fmt.Errorf("%w: 不允许分配动作 %q", ErrInvalid, a)
+		}
 	}
 	switch g.ScopeType {
 	case "global":

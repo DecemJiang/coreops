@@ -28,14 +28,39 @@ const (
 	ActionPlatformAdmin   Action = "platform:admin"
 )
 
+// KnownActions 返回允许分配的全部动作常量，不包含仅作保留的 platform:admin
+func KnownActions() []Action {
+	return []Action{
+		ActionHostTerminal,
+		ActionHostSFTP,
+		ActionHostExec,
+		ActionDeployRun,
+		ActionCMDBRead,
+		ActionCMDBManage,
+		ActionMonitorView,
+		ActionAuditView,
+		ActionGrantManage,
+		ActionInventoryManage,
+	}
+}
+
+// IsAssignableAction 判断动作是否允许写入角色或授权，platform:admin 与未知动作返回 false
+func IsAssignableAction(a Action) bool {
+	return slices.Contains(KnownActions(), a)
+}
+
 // Grant 一条授权记录，字段与 grants 表的列对应
 type Grant struct {
 	// ID 授权记录 ID，用于审计结论
 	ID uuid.UUID
-	// SubjectID 被授权用户 ID
+	// SubjectType 主体类型：user / group，空视为 user
+	SubjectType string
+	// SubjectID 被授权主体 ID（用户或用户组）
 	SubjectID uuid.UUID
 	// Actions 授权动作集合
 	Actions []Action
+	// RoleID 可选引用角色，展开有效授权时合并角色动作
+	RoleID *uuid.UUID
 	// ScopeType 资源范围类型：global / domain / host / tag
 	ScopeType string
 	// ScopeIDs domain / host 范围下的目标 ID 集合

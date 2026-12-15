@@ -505,11 +505,24 @@ func (s *PGStore) CreateDomain(ctx context.Context, name string, siteID *uuid.UU
 	return d, nil
 }
 
-// ListGrantsForUser 列出用户的授权记录
+// ListGrantsForUser 列出用户的有效授权：直接授权与所属用户组授权并集，动作合并引用角色
 func (s *PGStore) ListGrantsForUser(ctx context.Context, userID uuid.UUID) ([]rbac.Grant, error) {
 	rows, err := s.pool.Query(ctx,
 		`select id, subject_id, actions, scope_type, scope_ids, scope_tags, account_alias, effect
-		 from grants where subject_id = $1 order by created_at`, userID,
+		 from (
+		   select g.id, $1::uuid as subject_id, g.actions || coalesce(r.actions, '{}') as actions,
+		          g.scope_type, g.scope_ids, g.scope_tags, g.account_alias, g.effect, g.created_at
+		   from grants g
+		   left join roles r on r.id = g.role_id
+		   where g.subject_type = 'user' and g.subject_id = $1
+		   union all
+		   select g.id, $1::uuid as subject_id, g.actions || coalesce(r.actions, '{}') as actions,
+		          g.scope_type, g.scope_ids, g.scope_tags, g.account_alias, g.effect, g.created_at
+		   from grants g
+		   join user_group_members m on m.group_id = g.subject_id
+		   left join roles r on r.id = g.role_id
+		   where g.subject_type = 'group' and m.user_id = $1
+		 ) t order by created_at, id`, userID,
 	)
 	if err != nil {
 		return nil, fmt.Errorf("查询授权: %w", err)
@@ -531,6 +544,9 @@ func (s *PGStore) ListGrantsForUser(ctx context.Context, userID uuid.UUID) ([]rb
 		for _, a := range actions {
 			g.Actions = append(g.Actions, rbac.Action(a))
 		}
+		if g.ScopeIDs == nil {
+			g.ScopeIDs = []uuid.UUID{}
+		}
 		if err := decodeTags(scopeTags, &g.ScopeTags); err != nil {
 			return nil, err
 		}
@@ -539,8 +555,12 @@ func (s *PGStore) ListGrantsForUser(ctx context.Context, userID uuid.UUID) ([]rb
 	return grants, rows.Err()
 }
 
-// CreateGrant 创建授权记录
+// CreateGrant 创建授权记录，SubjectType 为空时按 user 落库
 func (s *PGStore) CreateGrant(ctx context.Context, g rbac.Grant) (rbac.Grant, error) {
+	subjectType := g.SubjectType
+	if subjectType == "" {
+		subjectType = "user"
+	}
 	actions := make([]string, 0, len(g.Actions))
 	for _, a := range g.Actions {
 		actions = append(actions, string(a))
@@ -559,16 +579,49 @@ func (s *PGStore) CreateGrant(ctx context.Context, g rbac.Grant) (rbac.Grant, er
 	}
 
 	created := g
+	created.SubjectType = subjectType
 	err = s.pool.QueryRow(ctx,
-		`insert into grants (id, subject_id, actions, scope_type, scope_ids, scope_tags, account_alias, effect)
-		 values ($1, $2, $3, $4, $5, $6::jsonb, $7, $8)
+		`insert into grants (id, subject_type, subject_id, actions, scope_type, scope_ids, scope_tags, account_alias, effect, role_id)
+		 values ($1, $2, $3, $4, $5, $6, $7::jsonb, $8, $9, $10)
 		 returning id`,
-		id, g.SubjectID, actions, g.ScopeType, scopeIDs, tags, g.AccountAlias, g.Effect,
+		id, subjectType, g.SubjectID, actions, g.ScopeType, scopeIDs, tags, g.AccountAlias, g.Effect, g.RoleID,
 	).Scan(&created.ID)
 	if err != nil {
 		return rbac.Grant{}, mapErr("创建授权", err)
 	}
 	return created, nil
+}
+
+// SubjectExists 判断用户或用户组是否存在，未知主体类型返回 false,nil
+func (s *PGStore) SubjectExists(ctx context.Context, subjectType string, id uuid.UUID) (bool, error) {
+	var table string
+	switch subjectType {
+	case "user":
+		table = "users"
+	case "group":
+		table = "user_groups"
+	default:
+		return false, nil
+	}
+	var exists bool
+	// 表名来自白名单，避免拼入外部输入
+	if err := s.pool.QueryRow(ctx,
+		fmt.Sprintf(`select exists(select 1 from %s where id = $1)`, table), id,
+	).Scan(&exists); err != nil {
+		return false, fmt.Errorf("查询授权主体: %w", err)
+	}
+	return exists, nil
+}
+
+// RoleExists 判断角色是否存在
+func (s *PGStore) RoleExists(ctx context.Context, id uuid.UUID) (bool, error) {
+	var exists bool
+	if err := s.pool.QueryRow(ctx,
+		`select exists(select 1 from roles where id = $1)`, id,
+	).Scan(&exists); err != nil {
+		return false, fmt.Errorf("查询角色: %w", err)
+	}
+	return exists, nil
 }
 
 // rowScanner pgx.Row 与 pgx.Rows 共用的扫描接口

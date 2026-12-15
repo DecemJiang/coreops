@@ -122,6 +122,16 @@ func (s *stubStore) CreateGrant(_ context.Context, g rbac.Grant) (rbac.Grant, er
 	return g, nil
 }
 
+// SubjectExists 桩实现固定返回不存在
+func (s *stubStore) SubjectExists(context.Context, string, uuid.UUID) (bool, error) {
+	return false, nil
+}
+
+// RoleExists 桩实现固定返回不存在
+func (s *stubStore) RoleExists(context.Context, uuid.UUID) (bool, error) {
+	return false, nil
+}
+
 // TestCreateHostRejectsInvalidFields 校验地址为空或端口越界时返回 ErrInvalid
 func TestCreateHostRejectsInvalidFields(t *testing.T) {
 	svc := NewService(&stubStore{})
@@ -154,6 +164,30 @@ func TestCreateGrantRejectsTagScopeWithoutTags(t *testing.T) {
 	}
 	if _, err := svc.CreateGrant(context.Background(), g); !errors.Is(err, ErrInvalid) {
 		t.Fatalf("err = %v, 期望 ErrInvalid", err)
+	}
+}
+
+// TestValidateGrantRejectsUnknownAction 校验未知动作与 platform:admin 均被拒绝
+func TestValidateGrantRejectsUnknownAction(t *testing.T) {
+	svc := NewService(&stubStore{})
+	cases := []struct {
+		name   string
+		action rbac.Action
+	}{
+		{"未知动作", rbac.Action("unknown:action")},
+		{"platform:admin", rbac.ActionPlatformAdmin},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			g := rbac.Grant{
+				SubjectID: uuid.New(),
+				Actions:   []rbac.Action{c.action},
+				ScopeType: "global",
+			}
+			if err := svc.ValidateGrant(g); !errors.Is(err, ErrInvalid) {
+				t.Fatalf("err = %v, 期望 ErrInvalid", err)
+			}
+		})
 	}
 }
 

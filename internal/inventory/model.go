@@ -145,8 +145,12 @@ type Store interface {
 	ListDomains(ctx context.Context) ([]Domain, error)
 	// CreateDomain 创建业务域，siteID 可为空
 	CreateDomain(ctx context.Context, name string, siteID *uuid.UUID) (Domain, error)
-	// ListGrantsForUser 列出用户的授权
+	// ListGrantsForUser 列出用户的有效授权（直接授权与所属用户组授权，合并角色动作）
 	ListGrantsForUser(ctx context.Context, userID uuid.UUID) ([]rbac.Grant, error)
 	// CreateGrant 创建授权
 	CreateGrant(ctx context.Context, g rbac.Grant) (rbac.Grant, error)
+	// SubjectExists 判断用户或用户组是否存在，未知主体类型返回 false,nil
+	SubjectExists(ctx context.Context, subjectType string, id uuid.UUID) (bool, error)
+	// RoleExists 判断角色是否存在
+	RoleExists(ctx context.Context, id uuid.UUID) (bool, error)
 }

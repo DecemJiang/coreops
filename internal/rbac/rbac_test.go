@@ -174,6 +174,42 @@ func TestDecide(t *testing.T) {
 	}
 }
 
+// TestIsAssignableAction 校验可分配动作判定：普通动作允许，platform:admin 与未知动作拒绝
+func TestIsAssignableAction(t *testing.T) {
+	tests := []struct {
+		name   string
+		action Action
+		want   bool
+	}{
+		{"host:terminal 可分配", ActionHostTerminal, true},
+		{"platform:admin 不可分配", ActionPlatformAdmin, false},
+		{"未知动作不可分配", Action("unknown:action"), false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := IsAssignableAction(tt.action); got != tt.want {
+				t.Fatalf("IsAssignableAction(%q) = %v, want %v", tt.action, got, tt.want)
+			}
+		})
+	}
+}
+
+// TestKnownActions 校验可分配动作列表非空且全部可分配、不含 platform:admin
+func TestKnownActions(t *testing.T) {
+	actions := KnownActions()
+	if len(actions) == 0 {
+		t.Fatal("KnownActions 不应为空")
+	}
+	for _, a := range actions {
+		if !IsAssignableAction(a) {
+			t.Fatalf("KnownActions 包含不可分配动作 %q", a)
+		}
+		if a == ActionPlatformAdmin {
+			t.Fatalf("KnownActions 不应包含 platform:admin")
+		}
+	}
+}
+
 // TestCanDelegate 校验委派防提权：动作、范围、账户均不得超过授权者自身
 func TestCanDelegate(t *testing.T) {
 	// 基线目标授权：用户 B 在业务域 1 拥有终端权限
