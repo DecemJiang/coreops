@@ -91,6 +91,8 @@ type fakePeer struct {
 
 	// openedHostKey 非空时随 terminal_opened 回传 observed_host_key
 	openedHostKey string
+	// failCtrlCErr 非空时发送单个 Ctrl-C 的 terminal_data 返回错误
+	failCtrlCErr error
 }
 
 // newFakePeer 构造内存版节点连接
@@ -98,12 +100,27 @@ func newFakePeer() *fakePeer {
 	return &fakePeer{frames: make(chan tunnel.Envelope, 16)}
 }
 
-// Send 记录发往节点的帧
+// Send 记录发往节点的帧；failCtrlCErr 命中单个 Ctrl-C 数据帧时返回错误
 func (p *fakePeer) Send(env tunnel.Envelope) error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	if env.Type == tunnel.TypeTerminalData && p.failCtrlCErr != nil {
+		var payload struct {
+			Data string `json:"data"`
+		}
+		if err := json.Unmarshal(env.Payload, &payload); err == nil && payload.Data == "Aw==" {
+			return p.failCtrlCErr
+		}
+	}
 	p.sent = append(p.sent, env)
 	return nil
+}
+
+// setFailCtrlCErr 设置发送 Ctrl-C 时模拟的错误
+func (p *fakePeer) setFailCtrlCErr(err error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.failCtrlCErr = err
 }
 
 // Request 记录 terminal_open 并立即回 terminal_opened，模拟节点成功建链
@@ -222,17 +239,42 @@ type fakeAuditor struct {
 	entries []audit.Entry
 	// failAction 非空时指定动作的审计写入返回错误
 	failAction string
+	// blockAction 非空时该动作写入先发 entered 信号再等待 release 关闭
+	blockAction  string
+	blockEntered chan struct{}
+	blockRelease chan struct{}
 }
 
-// Log 记录审计条目；failAction 命中时返回错误
+// Log 记录审计条目；failAction 命中时返回错误，blockAction 命中时阻塞到测试放行
 func (f *fakeAuditor) Log(_ context.Context, e audit.Entry) error {
 	f.mu.Lock()
-	defer f.mu.Unlock()
 	if f.failAction != "" && e.Action == f.failAction {
+		f.mu.Unlock()
 		return errors.New("audit down")
 	}
+	if f.blockAction != "" && e.Action == f.blockAction {
+		entered := f.blockEntered
+		release := f.blockRelease
+		f.mu.Unlock()
+		select {
+		case entered <- struct{}{}:
+		default:
+		}
+		<-release
+		f.mu.Lock()
+	}
+	defer f.mu.Unlock()
 	f.entries = append(f.entries, e)
 	return nil
+}
+
+// setBlock 设置指定动作的审计写入在收到 entered 信号后阻塞至 release 关闭
+func (f *fakeAuditor) setBlock(action string, entered, release chan struct{}) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.blockAction = action
+	f.blockEntered = entered
+	f.blockRelease = release
 }
 
 // entryForAction 返回最近一条指定动作的审计条目
@@ -704,13 +746,32 @@ type fakeRuleProvider struct {
 	rules []danger.CompiledRule
 	err   error
 	calls int
+	// blockEntered/blockRelease 非空时 EnabledCompiled 发进入信号并阻塞到 release 关闭
+	blockEntered chan struct{}
+	blockRelease chan struct{}
 }
 
-// EnabledCompiled 返回当前预置规则与错误
+// EnabledCompiled 返回当前预置规则与错误；配置了 block 时先阻塞等待放行
 func (f *fakeRuleProvider) EnabledCompiled(context.Context) ([]danger.CompiledRule, error) {
 	f.mu.Lock()
-	defer f.mu.Unlock()
 	f.calls++
+	entered := f.blockEntered
+	release := f.blockRelease
+	if release == nil {
+		defer f.mu.Unlock()
+		if f.err != nil {
+			return nil, f.err
+		}
+		return append([]danger.CompiledRule(nil), f.rules...), nil
+	}
+	f.mu.Unlock()
+	select {
+	case entered <- struct{}{}:
+	default:
+	}
+	<-release
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	if f.err != nil {
 		return nil, f.err
 	}
@@ -723,6 +784,14 @@ func (f *fakeRuleProvider) set(rules []danger.CompiledRule, err error) {
 	defer f.mu.Unlock()
 	f.rules = rules
 	f.err = err
+}
+
+// setBlock 设置 EnabledCompiled 阻塞到 release 关闭，并先向 entered 发信号
+func (f *fakeRuleProvider) setBlock(entered, release chan struct{}) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.blockEntered = entered
+	f.blockRelease = release
 }
 
 // compiledBlockRule 构造一条 block 测试规则
@@ -1352,6 +1421,163 @@ func TestGatewayConfirmCleanupOnDisconnect(t *testing.T) {
 	if n := env.auditor.countAction("terminal.command_rejected"); n != 0 {
 		t.Fatalf("断线清理不应写拒绝审计，实际 %d 条", n)
 	}
+}
+
+// TestGatewayConfirmEndWaitsForInFlightConfirm 校验节点断线收尾等待在途确认处理且不补发回车
+func TestGatewayConfirmEndWaitsForInFlightConfirm(t *testing.T) {
+	env := newTestEnv(t, true)
+	env.gateway.confirmTimeout = 60 * time.Millisecond
+	rule := compiledConfirmRule(t, "重启主机", `^reboot$`, "")
+	env.gateway.SetDangerRules(&fakeRuleProvider{rules: []danger.CompiledRule{rule}})
+	conn := env.dial(t, "")
+
+	sendTerminalData(t, conn, "reboot\n")
+	waitFor(t, "节点收到命令文本", func() bool {
+		return peerDataBytes(t, env.peer) == "reboot"
+	})
+	frame := readDangerConfirm(t, conn)
+
+	entered := make(chan struct{}, 1)
+	release := make(chan struct{})
+	env.auditor.setBlock("terminal.command_confirmed", entered, release)
+	sendTerminalConfirm(t, conn, frame.RequestID, true)
+	select {
+	case <-entered:
+	case <-time.After(3 * time.Second):
+		t.Fatal("等待确认审计进入超时")
+	}
+
+	// 确认处理阻塞在审计期间节点断线，触发会话收尾
+	env.peer.frames <- tunnel.Envelope{
+		Type:    tunnel.TypeError,
+		Payload: json.RawMessage(`{"code":"node_offline"}`),
+	}
+	env.peer.closeFrames()
+	time.Sleep(50 * time.Millisecond)
+	close(release)
+
+	waitFor(t, "会话结束落库一次", func() bool {
+		return len(env.sessions.finishedSnapshot()) == 1
+	})
+	// 等待超过 confirmTimeout，确认没有迟到回车、Ctrl-C、timer 拒绝审计
+	time.Sleep(120 * time.Millisecond)
+	if got := peerDataBytes(t, env.peer); got != "reboot" {
+		t.Fatalf("收尾后不应补发数据，实际节点收到 %q", got)
+	}
+	if n := env.peer.countType(tunnel.TypeTerminalClose); n != 1 {
+		t.Fatalf("节点收到 %d 条 terminal_close, 期望 1", n)
+	}
+	if n := env.auditor.countAction("terminal.command_rejected"); n != 0 {
+		t.Fatalf("收尾后不应写拒绝审计，实际 %d 条", n)
+	}
+}
+
+// TestGatewayConfirmEndStopsInFlightRuleQuery 校验节点断线后返回的在途规则查询不会在收尾后发帧或审计
+func TestGatewayConfirmEndStopsInFlightRuleQuery(t *testing.T) {
+	env := newTestEnv(t, true)
+	env.gateway.confirmTimeout = 60 * time.Millisecond
+	rule := compiledConfirmRule(t, "重启主机", `^reboot$`, "")
+	provider := &fakeRuleProvider{rules: []danger.CompiledRule{rule}}
+	entered := make(chan struct{}, 1)
+	release := make(chan struct{})
+	provider.setBlock(entered, release)
+	env.gateway.SetDangerRules(provider)
+	conn := env.dial(t, "")
+
+	sendTerminalData(t, conn, "reboot\n")
+	select {
+	case <-entered:
+	case <-time.After(3 * time.Second):
+		t.Fatal("等待规则查询进入超时")
+	}
+
+	// 规则查询阻塞期间节点断线，触发会话收尾
+	env.peer.frames <- tunnel.Envelope{
+		Type:    tunnel.TypeError,
+		Payload: json.RawMessage(`{"code":"node_offline"}`),
+	}
+	env.peer.closeFrames()
+	time.Sleep(50 * time.Millisecond)
+	close(release)
+
+	waitFor(t, "会话结束落库一次", func() bool {
+		return len(env.sessions.finishedSnapshot()) == 1
+	})
+	// 等待超过 confirmTimeout，确认没有迟到发帧、timer 或审计
+	time.Sleep(120 * time.Millisecond)
+	if got := peerDataBytes(t, env.peer); got != "" {
+		t.Fatalf("收尾后不应转发输入，实际节点收到 %q", got)
+	}
+	if n := env.peer.countType(tunnel.TypeTerminalClose); n != 1 {
+		t.Fatalf("节点收到 %d 条 terminal_close, 期望 1", n)
+	}
+	if n := env.auditor.countAction("terminal.command_rejected"); n != 0 {
+		t.Fatalf("收尾后不应写拒绝审计，实际 %d 条", n)
+	}
+	if n := env.auditor.countAction("terminal.command_confirmed"); n != 0 {
+		t.Fatalf("收尾后不应写确认审计，实际 %d 条", n)
+	}
+}
+
+// TestGatewayConfirmRejectedAuditOnCtrlCFailure 校验取消/超时发送 Ctrl-C 失败时仍尽力写拒绝审计
+func TestGatewayConfirmRejectedAuditOnCtrlCFailure(t *testing.T) {
+	t.Run("canceled", func(t *testing.T) {
+		env := newTestEnv(t, true)
+		rule := compiledConfirmRule(t, "重启主机", `^reboot$`, "")
+		env.gateway.SetDangerRules(&fakeRuleProvider{rules: []danger.CompiledRule{rule}})
+		conn := env.dial(t, "")
+
+		sendTerminalData(t, conn, "reboot\n")
+		waitFor(t, "节点收到命令文本", func() bool {
+			return peerDataBytes(t, env.peer) == "reboot"
+		})
+		frame := readDangerConfirm(t, conn)
+
+		env.peer.setFailCtrlCErr(errors.New("peer down"))
+		sendTerminalConfirm(t, conn, frame.RequestID, false)
+		var entry audit.Entry
+		waitFor(t, "发送 Ctrl-C 失败仍写拒绝审计", func() bool {
+			var ok bool
+			entry, ok = env.auditor.entryForAction("terminal.command_rejected")
+			return ok
+		})
+		detail, ok := entry.Detail.(map[string]any)
+		if !ok || detail["reason"] != "canceled" {
+			t.Fatalf("拒绝审计 detail = %+v", entry.Detail)
+		}
+		waitFor(t, "会话结束落库一次", func() bool {
+			return len(env.sessions.finishedSnapshot()) == 1
+		})
+	})
+
+	t.Run("timeout", func(t *testing.T) {
+		env := newTestEnv(t, true)
+		env.gateway.confirmTimeout = 50 * time.Millisecond
+		rule := compiledConfirmRule(t, "重启主机", `^reboot$`, "")
+		env.gateway.SetDangerRules(&fakeRuleProvider{rules: []danger.CompiledRule{rule}})
+		conn := env.dial(t, "")
+
+		sendTerminalData(t, conn, "reboot\n")
+		waitFor(t, "节点收到命令文本", func() bool {
+			return peerDataBytes(t, env.peer) == "reboot"
+		})
+		_ = readDangerConfirm(t, conn)
+		env.peer.setFailCtrlCErr(errors.New("peer down"))
+
+		var entry audit.Entry
+		waitFor(t, "超时发送 Ctrl-C 失败仍写拒绝审计", func() bool {
+			var ok bool
+			entry, ok = env.auditor.entryForAction("terminal.command_rejected")
+			return ok
+		})
+		detail, ok := entry.Detail.(map[string]any)
+		if !ok || detail["reason"] != "timeout" {
+			t.Fatalf("超时拒绝审计 detail = %+v", entry.Detail)
+		}
+		waitFor(t, "会话结束落库一次", func() bool {
+			return len(env.sessions.finishedSnapshot()) == 1
+		})
+	})
 }
 
 // insertTerminalFixture 建站点/节点/用户/主机，返回连接池与 ID；未配置测试库时跳过

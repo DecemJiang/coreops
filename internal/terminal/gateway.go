@@ -390,12 +390,42 @@ func (g *Gateway) bridge(browser *websocket.Conn, peer Peer, sessionID uuid.UUID
 		once    sync.Once
 		wg      sync.WaitGroup
 	)
-	// filter 与 pending 由 stateMu 保护；所有向节点/浏览器写帧与审计都在锁外执行
+	// filter、pending 与收尾状态由 stateMu 保护；所有向节点/浏览器写帧与审计都在锁外执行
 	var (
-		stateMu sync.Mutex
+		stateMu   sync.Mutex
+		stateCond = sync.NewCond(&stateMu)
+		// closed 表示会话已进入收尾；之后不再启动 timer、发送副作用或写命令审计
+		closed bool
+		// active 在途浏览器处理/超时处理计数，end 收尾时等待其归零
+		active  int
 		filter  = danger.NewLineFilter()
 		pending *pendingConfirm
 	)
+	// enter 登记一次在途处理；会话已收尾时返回 false，调用方不得继续副作用
+	enter := func() bool {
+		stateMu.Lock()
+		defer stateMu.Unlock()
+		if closed {
+			return false
+		}
+		active++
+		return true
+	}
+	// leave 结束一次在途处理，唤醒等待归零的 end
+	leave := func() {
+		stateMu.Lock()
+		active--
+		if active == 0 && closed {
+			stateCond.Broadcast()
+		}
+		stateMu.Unlock()
+	}
+	// sessionClosed 返回会话是否已进入收尾
+	sessionClosed := func() bool {
+		stateMu.Lock()
+		defer stateMu.Unlock()
+		return closed
+	}
 	writeBrowser := func(v any) error {
 		writeMu.Lock()
 		defer writeMu.Unlock()
@@ -418,8 +448,9 @@ func (g *Gateway) bridge(browser *websocket.Conn, peer Peer, sessionID uuid.UUID
 	// end 统一收尾：通知浏览器、关闭连接、通知节点、结束会话；sync.Once 保证只执行一次
 	end := func(status string, closeCode int, notifyOffline bool) {
 		once.Do(func() {
-			// 停止待确认 timer 并丢弃 pending，避免断线后超时回调再发帧或写审计
+			// 先置 closed 阻断新处理，再停止 pending timer 并等待在途处理结束，避免收尾后补发帧/写审计
 			stateMu.Lock()
+			closed = true
 			if pending != nil {
 				if pending.timer != nil {
 					pending.timer.Stop()
@@ -427,6 +458,9 @@ func (g *Gateway) bridge(browser *websocket.Conn, peer Peer, sessionID uuid.UUID
 				pending = nil
 			}
 			filter = danger.NewLineFilter()
+			for active > 0 {
+				stateCond.Wait()
+			}
 			stateMu.Unlock()
 			if notifyOffline {
 				_ = writeBrowser(errorFrame{Type: tunnel.TypeError, Code: "node_offline"})
@@ -448,9 +482,13 @@ func (g *Gateway) bridge(browser *websocket.Conn, peer Peer, sessionID uuid.UUID
 
 	// onTimeout 处理确认超时；仅当 pending 仍为该 request_id 时生效
 	onTimeout := func(requestID string) {
+		if !enter() {
+			return
+		}
 		stateMu.Lock()
-		if pending == nil || pending.requestID != requestID {
+		if closed || pending == nil || pending.requestID != requestID {
 			stateMu.Unlock()
+			leave()
 			return
 		}
 		p := pending
@@ -459,12 +497,18 @@ func (g *Gateway) bridge(browser *websocket.Conn, peer Peer, sessionID uuid.UUID
 		filter = danger.NewLineFilter()
 		stateMu.Unlock()
 
-		if err := sendPeerData([]byte{0x03}); err != nil {
-			end("error", websocket.CloseInternalServerErr, true)
-			return
-		}
+		// 即使向节点发送 Ctrl-C 失败也尽力写拒绝审计
+		sendErr := sendPeerData([]byte{0x03})
 		g.auditCommandRejected(sessionID, meta, p.rule, "timeout")
-		if err := sendEvent(FrameTerminalDangerExpired, dangerExpiredPayload{RequestID: requestID}); err != nil {
+		var eventErr error
+		if sendErr == nil {
+			eventErr = sendEvent(FrameTerminalDangerExpired, dangerExpiredPayload{RequestID: requestID})
+		}
+		// 先释放在途计数再调用 end，避免 end 等待自身死锁
+		leave()
+		if sendErr != nil {
+			end("error", websocket.CloseInternalServerErr, true)
+		} else if eventErr != nil {
 			end("error", websocket.CloseInternalServerErr, true)
 		}
 	}
@@ -472,6 +516,9 @@ func (g *Gateway) bridge(browser *websocket.Conn, peer Peer, sessionID uuid.UUID
 	// deliverOps 顺序执行过滤操作；确认命中只挂起待确认状态，不发送 Ctrl-C 或回车
 	deliverOps := func(ops []danger.FilterOp) error {
 		for _, op := range ops {
+			if sessionClosed() {
+				return nil
+			}
 			switch op.Kind {
 			case danger.OpForward:
 				if err := sendPeerData(op.Data); err != nil {
@@ -490,7 +537,9 @@ func (g *Gateway) bridge(browser *websocket.Conn, peer Peer, sessionID uuid.UUID
 				}); err != nil {
 					return err
 				}
-				g.auditCommandBlocked(sessionID, meta, op.Rule)
+				if !sessionClosed() {
+					g.auditCommandBlocked(sessionID, meta, op.Rule)
+				}
 			case danger.OpConfirm:
 				requestID := uuid.NewString()
 				p := &pendingConfirm{
@@ -500,8 +549,21 @@ func (g *Gateway) bridge(browser *websocket.Conn, peer Peer, sessionID uuid.UUID
 					remaining: append([]byte(nil), op.Remaining...),
 				}
 				stateMu.Lock()
+				if closed {
+					stateMu.Unlock()
+					return nil
+				}
 				pending = p
 				stateMu.Unlock()
+				// 若发送事件前会话已开始收尾，撤回 pending 避免遗留
+				if sessionClosed() {
+					stateMu.Lock()
+					if pending == p {
+						pending = nil
+					}
+					stateMu.Unlock()
+					return nil
+				}
 				if err := sendEvent(FrameTerminalDanger, dangerPayload{
 					RequestID:   requestID,
 					Action:      "confirm",
@@ -511,9 +573,9 @@ func (g *Gateway) bridge(browser *websocket.Conn, peer Peer, sessionID uuid.UUID
 				}); err != nil {
 					return err
 				}
-				// 事件发出后才启动 timer；期间若会话已收尾则不再启动
+				// 事件发出后才启动 timer；期间若会话已收尾或 pending 已变则不再启动
 				stateMu.Lock()
-				if pending == p {
+				if !closed && pending == p {
 					timeout := g.confirmTimeout
 					if timeout <= 0 {
 						timeout = defaultConfirmTimeout
@@ -529,16 +591,20 @@ func (g *Gateway) bridge(browser *websocket.Conn, peer Peer, sessionID uuid.UUID
 
 	// processChunk 过滤并处理一个浏览器输入 chunk（或批准后的暂存后缀）
 	processChunk := func(raw []byte) error {
-		// 待确认期间普通输入直接丢弃，不转发也不缓存
+		// 待确认期间普通输入直接丢弃，不转发也不缓存；会话收尾后同样丢弃
 		stateMu.Lock()
-		isPending := pending != nil
-		stateMu.Unlock()
-		if isPending {
+		if closed || pending != nil {
+			stateMu.Unlock()
 			return nil
 		}
+		stateMu.Unlock()
 		// 仅含换行的 chunk 才查询规则；逐键输入用 nil 规则只做缓冲与转发
 		if bytes.IndexAny(raw, "\r\n") < 0 {
 			stateMu.Lock()
+			if closed {
+				stateMu.Unlock()
+				return nil
+			}
 			ops := filter.Feed(raw, nil)
 			stateMu.Unlock()
 			return deliverOps(ops)
@@ -548,10 +614,20 @@ func (g *Gateway) bridge(browser *websocket.Conn, peer Peer, sessionID uuid.UUID
 			// 规则不可用按失败关闭处理：丢弃该 chunk、清行、非致命提示，会话保持可用
 			log.Printf("终端会话 %s 查询危险命令规则失败: %v", sessionID, err)
 			stateMu.Lock()
+			if closed {
+				stateMu.Unlock()
+				return nil
+			}
 			filter = danger.NewLineFilter()
 			stateMu.Unlock()
+			if sessionClosed() {
+				return nil
+			}
 			if err := sendPeerData([]byte{0x03}); err != nil {
 				return err
+			}
+			if sessionClosed() {
+				return nil
 			}
 			return sendEvent(FrameTerminalNotice, noticePayload{
 				Code:    "danger_rule_unavailable",
@@ -559,7 +635,7 @@ func (g *Gateway) bridge(browser *websocket.Conn, peer Peer, sessionID uuid.UUID
 			})
 		}
 		stateMu.Lock()
-		if pending != nil {
+		if closed || pending != nil {
 			stateMu.Unlock()
 			return nil
 		}
@@ -596,7 +672,7 @@ func (g *Gateway) bridge(browser *websocket.Conn, peer Peer, sessionID uuid.UUID
 			return nil
 		}
 		stateMu.Lock()
-		if pending == nil || pending.requestID != req.RequestID {
+		if closed || pending == nil || pending.requestID != req.RequestID {
 			stateMu.Unlock()
 			return nil
 		}
@@ -612,10 +688,12 @@ func (g *Gateway) bridge(browser *websocket.Conn, peer Peer, sessionID uuid.UUID
 		stateMu.Unlock()
 
 		if !req.Approve {
-			if err := sendPeerData([]byte{0x03}); err != nil {
-				return err
-			}
+			// 即使向节点发送 Ctrl-C 失败也尽力写拒绝审计
+			sendErr := sendPeerData([]byte{0x03})
 			g.auditCommandRejected(sessionID, meta, p.rule, "canceled")
+			return sendErr
+		}
+		if sessionClosed() {
 			return nil
 		}
 		// 确认放行先写审计（fail-closed），审计成功才转发被扣住的回车
@@ -624,11 +702,19 @@ func (g *Gateway) bridge(browser *websocket.Conn, peer Peer, sessionID uuid.UUID
 			stateMu.Lock()
 			filter = danger.NewLineFilter()
 			stateMu.Unlock()
-			if err := sendPeerData([]byte{0x03}); err != nil {
-				return err
-			}
+			// 即使发送 Ctrl-C 失败也尽力写拒绝审计
+			sendErr := sendPeerData([]byte{0x03})
 			g.auditCommandRejected(sessionID, meta, p.rule, "audit_failed")
+			if sendErr != nil {
+				return sendErr
+			}
+			if sessionClosed() {
+				return nil
+			}
 			return sendEvent(FrameTerminalDangerExpired, dangerExpiredPayload{RequestID: req.RequestID})
+		}
+		if sessionClosed() {
+			return nil
 		}
 		if err := sendPeerData(p.newline); err != nil {
 			return err
@@ -675,26 +761,28 @@ func (g *Gateway) bridge(browser *websocket.Conn, peer Peer, sessionID uuid.UUID
 				end("closed", 0, false)
 				return
 			}
+			// 会话已开始收尾则不再处理后续浏览器消息
+			if !enter() {
+				return
+			}
+			var err error
 			switch msg.Type {
 			case tunnel.TypeTerminalData:
-				if err := handleBrowserData(msg.Payload); err != nil {
-					end("error", websocket.CloseInternalServerErr, true)
-					return
-				}
+				err = handleBrowserData(msg.Payload)
 			case tunnel.TypeTerminalResize:
-				if err := peer.Send(tunnel.Envelope{
+				err = peer.Send(tunnel.Envelope{
 					Type:      tunnel.TypeTerminalResize,
 					SessionID: sessionID.String(),
 					Payload:   msg.Payload,
-				}); err != nil {
-					end("error", websocket.CloseInternalServerErr, true)
-					return
-				}
+				})
 			case FrameTerminalConfirm:
-				if err := handleBrowserConfirm(msg.Payload); err != nil {
-					end("error", websocket.CloseInternalServerErr, true)
-					return
-				}
+				err = handleBrowserConfirm(msg.Payload)
+			}
+			// 先释放在途计数再调用 end，避免 end 等待自身死锁
+			leave()
+			if err != nil {
+				end("error", websocket.CloseInternalServerErr, true)
+				return
 			}
 		}
 	}()
