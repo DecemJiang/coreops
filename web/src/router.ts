@@ -6,6 +6,7 @@ import { createRouter, createWebHistory } from "vue-router"
 
 import AppLayout from "./layouts/AppLayout.vue"
 import AdminPage from "./pages/AdminPage.vue"
+import DangerRulesPage from "./pages/DangerRulesPage.vue"
 import FilesPage from "./pages/FilesPage.vue"
 import HostDetailPage from "./pages/HostDetailPage.vue"
 import HostsPage from "./pages/HostsPage.vue"
@@ -40,6 +41,7 @@ const router = createRouter({
         { path: "tasks/:id", component: TaskDetailPage },
         { path: "monitor", component: MonitorPage },
         { path: "monitor/sources", component: MonitorSourcesPage },
+        { path: "settings/danger-rules", component: DangerRulesPage },
         { path: "sites", component: SitesPage },
         { path: "admin", component: AdminPage },
       ],
