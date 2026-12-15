@@ -28,6 +28,17 @@ import (
 	"github.com/coreops/coreops/internal/rbac"
 )
 
+// auditTamperLockKey 跨包/跨进程串行化审计链篡改测试用的 advisory lock 常量键
+const auditTamperLockKey int64 = 842026121
+
+// failingGrants 模拟授权查询失败，用于验证审计接口按 500 处理
+type failingGrants struct{}
+
+// ListGrantsForUser 始终返回错误
+func (failingGrants) ListGrantsForUser(context.Context, uuid.UUID) ([]rbac.Grant, error) {
+	return nil, fmt.Errorf("授权查询失败")
+}
+
 // TestSensitiveActionAbortsWhenAuditFails 校验审计写库失败时删除主机返回 500 且主机仍在
 func TestSensitiveActionAbortsWhenAuditFails(t *testing.T) {
 	ctx, pool := integrationPool(t)
@@ -345,6 +356,22 @@ func TestAuditHTTPPermissions(t *testing.T) {
 				uid.name, verify.Code, verify.Body.String())
 		}
 	}
+
+	// 验链仅允许 POST，GET 返回 405
+	adminCookie := newTestSession(t, sessions, admin)
+	if rec := doJSON(mux, http.MethodGet, "/api/audit/verify", adminCookie, ""); rec.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("GET /api/audit/verify 状态码 = %d, 期望 405", rec.Code)
+	}
+
+	// 授权查询失败按 500 处理
+	failMux := http.NewServeMux()
+	NewAudit(svc, failingGrants{}).Register(failMux, sessions)
+	failUser := insertTestUser(t, pool, false)
+	failRec := doJSON(failMux, http.MethodGet, "/api/audit/logs",
+		newTestSession(t, sessions, failUser), "")
+	if failRec.Code != http.StatusInternalServerError {
+		t.Fatalf("授权查询失败状态码 = %d, 期望 500，响应 %s", failRec.Code, failRec.Body.String())
+	}
 }
 
 // TestAuditHTTPLogsFiltersAndPagination 校验审计列表过滤、分页排序、字段格式与非法参数拒绝
@@ -363,16 +390,6 @@ func TestAuditHTTPLogsFiltersAndPagination(t *testing.T) {
 	if err := pool.QueryRow(ctx, `select username from users where id = $1`, actor).Scan(&actorName); err != nil {
 		t.Fatal(err)
 	}
-	var grantID uuid.UUID
-	if err := pool.QueryRow(ctx,
-		`insert into grants (subject_id, actions, scope_type) values ($1, $2, 'global') returning id`,
-		admin, []string{string(rbac.ActionAuditView)},
-	).Scan(&grantID); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() {
-		pool.Exec(context.Background(), `delete from grants where id = $1`, grantID)
-	})
 
 	marker := fmt.Sprintf("auditlogs-%s", uuid.NewString())
 	action := "test.httpaudit." + marker
@@ -439,8 +456,11 @@ func TestAuditHTTPLogsFiltersAndPagination(t *testing.T) {
 	if err := json.Unmarshal(last.Body.Bytes(), &lastPage); err != nil {
 		t.Fatal(err)
 	}
-	if len(lastPage.Items) != 1 || lastPage.Items[0].ID >= page.Items[1].ID {
-		t.Fatalf("翻页结果异常: items=%d id=%d", len(lastPage.Items), lastPage.Items[0].ID)
+	if len(lastPage.Items) != 1 {
+		t.Fatalf("翻页结果 items 数量 = %d, 期望 1", len(lastPage.Items))
+	}
+	if lastPage.Items[0].ID >= page.Items[1].ID {
+		t.Fatalf("翻页结果 id=%d 应小于 %d", lastPage.Items[0].ID, page.Items[1].ID)
 	}
 
 	// actor 精确过滤
@@ -479,9 +499,21 @@ func TestAuditHTTPLogsFiltersAndPagination(t *testing.T) {
 		t.Fatalf("from==to 状态码 = %d, 期望 200", sameRec.Code)
 	}
 
+	// 长度按 rune 计数：100 个中文允许，101 个拒绝
+	hundred := strings.Repeat("测", 100)
+	boundary := doJSON(mux, http.MethodGet,
+		"/api/audit/logs?action="+url.QueryEscape(hundred)+
+			"&actor="+url.QueryEscape(hundred)+
+			"&target_type="+url.QueryEscape(hundred)+
+			"&target_id="+url.QueryEscape(hundred), cookie, "")
+	if boundary.Code != http.StatusOK {
+		t.Fatalf("100 字符边界状态码 = %d, 期望 200，响应 %s", boundary.Code, boundary.Body.String())
+	}
+
 	// 非法参数一律 400
 	badQueries := []string{
 		"from=bad",
+		"to=bad",
 		"from=" + url.QueryEscape("2026-01-02T00:00:00Z") + "&to=" + url.QueryEscape("2026-01-01T00:00:00Z"),
 		"host_id=bad",
 		"limit=0",
@@ -490,6 +522,7 @@ func TestAuditHTTPLogsFiltersAndPagination(t *testing.T) {
 		"offset=-1",
 		"offset=abc",
 		"action=" + strings.Repeat("a", 101),
+		"action=" + url.QueryEscape(strings.Repeat("测", 101)),
 		"actor=" + strings.Repeat("a", 101),
 		"target_type=" + strings.Repeat("a", 101),
 		"target_id=" + strings.Repeat("a", 101),
@@ -652,9 +685,25 @@ func TestAuditHTTPVerify(t *testing.T) {
 		 order by id desc limit 1`, marker).Scan(&targetID, &detail); err != nil {
 		t.Fatal(err)
 	}
-	// 无论测试成功或失败都还原 detail，避免污染共享库审计链
+
+	// 与其它包的篡改测试共用同一 advisory lock 串行化篡改与验链区间
+	conn, err := pool.Acquire(ctx)
+	if err != nil {
+		t.Fatalf("获取篡改锁连接失败: %v", err)
+	}
+	if _, err := conn.Exec(ctx, `select pg_advisory_lock($1)`, auditTamperLockKey); err != nil {
+		conn.Release()
+		t.Fatalf("获取篡改 advisory lock 失败: %v", err)
+	}
+	// 无论测试成功或失败都还原 detail 并释放 advisory lock，避免污染共享库审计链
 	t.Cleanup(func() {
 		b := context.Background()
+		defer func() {
+			if _, err := conn.Exec(b, `select pg_advisory_unlock($1)`, auditTamperLockKey); err != nil {
+				t.Errorf("释放篡改 advisory lock 失败: %v", err)
+			}
+			conn.Release()
+		}()
 		if _, err := pool.Exec(b,
 			`update audit_logs set detail = $1::jsonb where id = $2`, string(detail), targetID); err != nil {
 			t.Errorf("还原被篡改审计记录失败: %v", err)

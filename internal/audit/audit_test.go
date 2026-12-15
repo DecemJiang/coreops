@@ -60,6 +60,9 @@ func TestChainVerifies(t *testing.T) {
 	}
 }
 
+// auditTamperLockKey 跨包/跨进程串行化审计链篡改测试用的 advisory lock 常量键
+const auditTamperLockKey int64 = 842026121
+
 // TestChainDetectsTamper 校验改动中间一条的 detail 后校验失败并指出该行 id
 func TestChainDetectsTamper(t *testing.T) {
 	pool := testPool(t)
@@ -100,6 +103,23 @@ func TestChainDetectsTamper(t *testing.T) {
 		t.Fatalf("找到 %d 条测试记录, 期望 3", len(ours))
 	}
 	target := ours[1]
+
+	// 与其它包的篡改测试共用同一 advisory lock 串行化“篡改→Verify→还原”区间
+	conn, err := pool.Acquire(ctx)
+	if err != nil {
+		t.Fatalf("获取篡改锁连接失败: %v", err)
+	}
+	if _, err := conn.Exec(ctx, `select pg_advisory_lock($1)`, auditTamperLockKey); err != nil {
+		conn.Release()
+		t.Fatalf("获取篡改 advisory lock 失败: %v", err)
+	}
+	defer func() {
+		b := context.Background()
+		if _, err := conn.Exec(b, `select pg_advisory_unlock($1)`, auditTamperLockKey); err != nil {
+			t.Errorf("释放篡改 advisory lock 失败: %v", err)
+		}
+		conn.Release()
+	}()
 
 	// 篡改中间一条的 detail，但不更新 hash
 	if _, err := pool.Exec(ctx,
