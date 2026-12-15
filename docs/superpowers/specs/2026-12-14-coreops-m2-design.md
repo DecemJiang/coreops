@@ -164,7 +164,7 @@ task_targets (
 ### 7.2 流程
 
 1. `POST /api/tasks`：`targets` 可为 `host_ids` / `domain_id` / `tag` / `node_id`（四选一）。中心展开主机（只取未归档），对每台 `rbac.Decide`：
-   - `command`/`deploy` 需要 `host:exec`；`deploy` 文件分发需要 `deploy:run`；账户取该主机的 `account_alias`（任务可指定，缺省取唯一账户，多个账户必须显式指定）。
+   - `command` 需要 `host:exec`；`deploy` 只需 `deploy:run`（`actionForKind` 按 kind 二选一，不叠加）；账户取该主机的 `account_alias`（任务可指定，缺省取唯一账户，多个账户必须显式指定）。
    - 无权主机写入 `unauthorized` 行，不静默丢弃。
 2. 写任务与目标（同一事务），写审计 `task.create`（detail：kind、目标数、命令摘要或文件数与路径列表；不记凭据）。审计失败则拒绝创建。
 3. 调度器取 `pending` 任务：按 `node_id` 分组，组内按 `batch_size`（默认 10）分批，批内并发 `concurrency`（默认 10，上限 50）；一批完成后才发下一批。
@@ -264,7 +264,7 @@ asset_history(id bigserial pk, host_id uuid not null references hosts(id), actor
 - 每台目标的执行账户落在 `task_targets.account_alias`，授权结论落在 `status`/`error_message`；审计只记聚合（`task.create` detail 含目标数与被授权数、使用的账户别名去重列表，节点升级任务为 kind/目标数/version；`task.finish` 含状态计数），不逐台写审计行，避免批量任务把审计表打爆；`node.upgrade` 例外，按设计 §9.2 逐节点记录。
 - 任务输出可能含业务敏感数据：仅创建者/管理员/范围内审计可见；不写入审计 detail。
 - 节点侧备份目录：`<DataDir>/backups/<task_id>/...`，回滚时校验前缀；不跟随符号链接。
-- 审计失败一律中止（创建任务、资产更新、升级任务）。
+- 审计失败一律中止（创建任务、资产更新、升级任务创建均 fail-closed）；两处已实现例外：①节点升级成功结果写入 `node.upgrade` 审计失败时，因节点二进制已替换无法中止/回滚，将目标结果降级为失败并记日志；②TOFU 写回 `host.host_key` 审计失败时跳过指纹写回，不阻断会话/任务结果。
 
 ## 12. 影响面
 

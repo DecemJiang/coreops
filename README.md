@@ -110,10 +110,21 @@ PUT /api/hosts/{id}/accounts/web
 
 在页面「任务」中创建，或调用接口：
 
-- 创建：`POST /api/tasks`，目标四选一：`targets.host_ids` / `domain_id` / `tag` / `node_id`；`strategy` 必填 `on_failure`（`continue` / `stop`），`batch_size`（默认 10）、`concurrency`（默认 10，上限 50）、`timeout_seconds`（默认 300，范围 1–3600）。
-- `kind=command`：`content.command` 为要执行的命令，或 `content.script_b64` 为 base64 脚本（与 `command` 二选一；页面「脚本」即此模式，节点用 `bash -s` 通过 stdin 执行）。
-- `kind=deploy`：`content.files` 为 `[{path, data_b64, sha256}]`，`content.backup=true` 时覆盖前把远端原文件备份到节点 `<DataDir>/backups/<task_id>/<host_id>/`；写入后校验 sha256。原本不存在的目标文件不记入备份清单，回滚不会删除它。
-- 逐台授权：命令/脚本需要目标主机 `host:exec`，文件分发需要 `deploy:run`；无权主机落 `unauthorized` 行。账户缺省取主机唯一账户，多账户需显式指定 `account_alias`。
+- 创建：`POST /api/tasks`，请求体顶层字段为 `kind`、`target`、`strategy` 以及按类型使用的 `command`/`script_b64`/`files`/`backup`、可选的 `account_alias`。`target` 四选一：`{"host_ids":[...]}` / `{"domain_id":"..."}` / `{"tag":"k=v"}` / `{"node_id":"..."}`；`strategy` 必填 `on_failure`（`continue` / `stop`），`batch_size`（默认 10）、`concurrency`（默认 10，上限 50）、`timeout_seconds`（默认 300，范围 1–3600）。示例：
+
+```json
+{
+  "kind": "command",
+  "target": {"host_ids": ["<主机ID>"]},
+  "command": "uptime",
+  "account_alias": "root",
+  "strategy": {"on_failure": "stop", "batch_size": 1, "concurrency": 1, "timeout_seconds": 300}
+}
+```
+
+- `kind=command`：顶层 `command` 为要执行的命令，或顶层 `script_b64` 为 base64 脚本（与 `command` 二选一；页面「脚本」即此模式，节点用 `bash -s` 通过 stdin 执行）。
+- `kind=deploy`：顶层 `files` 为 `[{path, data_b64, sha256}]`，`backup=true` 时覆盖前把远端原文件备份到节点 `<DataDir>/backups/<task_id>/<host_id>/`；写入后校验 sha256。原本不存在的目标文件不记入备份清单，回滚不会删除它。
+- 逐台授权：命令/脚本需要目标主机 `host:exec`，文件分发只需 `deploy:run`；无权主机落 `unauthorized` 行。`account_alias` 可指定账户，缺省取主机唯一账户，多账户必须显式指定。
 - 查看：`GET /api/tasks`、`GET /api/tasks/{id}`、`GET /api/tasks/{id}/targets/{hostID}/output`（输出单流上限 1 MiB，超出截断）。创建者、平台管理员、对任一目标有 `audit:view` 的人可查看。
 - 重试：`POST /api/tasks/{id}/retry` 为失败的 `command`/`deploy` 任务生成子任务，只重跑 `failed`/`interrupted` 目标。
 - 回滚：`POST /api/tasks/{id}/rollback` 仅用于 `kind=deploy` 且有备份清单的目标，生成新的 `rollback` 任务；节点校验备份路径不越界并校验 sha256 后写回。备份保留默认 7 天（`COREOPS_BACKUP_RETENTION_DAYS`），超期申请回滚返回 400。
@@ -122,7 +133,7 @@ PUT /api/hosts/{id}/accounts/web
 ### CMDB 资产与检索
 
 - 资产写入：`PUT /api/hosts/{id}/assets`（按主机范围判定 `cmdb:manage`）是固定资产字段与自定义字段的唯一入口，固定字段为 `idc`、`rack`、`purpose`、`owner`、`env`、`cpu_cores`、`mem_mb`、`disk_gb`、`asset_no`，自定义字段放 `custom` 下；变更写入 `asset_history` 并审计 `cmdb.update`。`GET /api/hosts/{id}/assets`（`cmdb:read`）返回资产与最近 50 条历史。基础信息仍走 `PUT /api/hosts/{id}`，请求中出现资产字段会返回 400。
-- 自定义字段定义：`GET /api/cmdb/fields`（全局 `cmdb:read`）、`POST /api/cmdb/fields`（`{key,label,kind}`，`kind` 为 `text`/`number`/`date`）、`DELETE /api/cmdb/fields/{key}`（均需全局 `cmdb:manage`）；删除只移除定义，历史数据保留但不展示。
+- 自定义字段定义：`GET /api/cmdb/fields` 需要全局 `cmdb:read`；`POST /api/cmdb/fields`（`{key,label,kind}`，`kind` 为 `text`/`number`/`date`）与 `DELETE /api/cmdb/fields/{key}` 需要全局 `cmdb:manage`；删除只移除定义，历史数据保留但不展示。
 - 检索：`GET /api/hosts?q=&idc=&owner=&env=&purpose=&os=&domain_id=&tag=&include_archived=&limit=&offset=`；`q` 模糊匹配 name/address/owner/purpose/asset_no，其余等值过滤，默认返回 100 条、上限 500。
 - 主机归档：`DELETE /api/hosts/{id}` 写 `archived_at` 并保留会话历史（审计沿用 `host.delete`，detail 含 `archived:true`）；`?include_archived=1` 可查已归档主机，`POST /api/hosts/{id}/restore` 恢复。已归档主机不可开终端、执行任务、写账户或写资产（资产写入返回 409）。
 - CSV 导入：在原有表头外可选 `idc,rack,purpose,owner,env,cpu_cores,mem_mb,disk_gb,asset_no` 列（支持中文别名，如机房、机柜、负责人、环境、资产编号）；导入写资产历史并跳过归档标记。
