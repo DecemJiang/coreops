@@ -55,6 +55,36 @@ describe("api client", () => {
     const err = await api.get("/api/hosts").catch((e: unknown) => e)
     expect(err).toBeInstanceOf(ApiError)
     expect((err as ApiError).status).toBe(403)
+    expect((err as ApiError).detail).toBe("")
+  })
+
+  it("保留后端纯文本错误正文", async () => {
+    stubLocation()
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockResolvedValue(new Response("角色仍被授权引用", { status: 409 })),
+    )
+
+    const err = await api.del("/api/roles/r-1").catch((e: unknown) => e)
+    expect(err).toBeInstanceOf(ApiError)
+    expect((err as ApiError).status).toBe(409)
+    expect((err as ApiError).detail).toBe("角色仍被授权引用")
+  })
+
+  it("解析 JSON 错误正文中的 message", async () => {
+    stubLocation()
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockResolvedValue(
+        new Response(JSON.stringify({ message: "用户名已存在" }), {
+          status: 409,
+          headers: { "Content-Type": "application/json" },
+        }),
+      ),
+    )
+
+    const err = await api.post("/api/users", {}).catch((e: unknown) => e)
+    expect((err as ApiError).detail).toBe("用户名已存在")
   })
 
   it("DELETE 携带 credentials include 且 204 返回 undefined", async () => {

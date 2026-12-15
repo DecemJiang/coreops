@@ -25,6 +25,7 @@ import {
   type UserInfo,
 } from "../api/admin"
 import { ApiError, api } from "../api/client"
+import { listHosts, type Host } from "../api/hosts"
 
 // 可分配动作与后端 rbac.KnownActions 保持一致，不含 platform:admin
 const ACTIONS = [
@@ -66,11 +67,21 @@ const users = ref<UserInfo[]>([])
 const groups = ref<GroupInfo[]>([])
 const roles = ref<RoleInfo[]>([])
 const grants = ref<AdminGrant[]>([])
+// 授权范围的业务域/主机可选项，复用现有列表接口
+interface DomainOption {
+  id: string
+  name: string
+}
+const domainOptions = ref<DomainOption[]>([])
+const hostOptions = ref<Host[]>([])
 
-// errorText 把请求错误转为带状态码的中文提示，401 不展示敏感信息
+// errorText 把请求错误转为中文提示；400/404/409 展示后端原因，403 保持无权限文案
 function errorText(prefix: string, err: unknown): string {
   if (err instanceof ApiError) {
     if (err.status === 403) return `${prefix}：无权限（HTTP 403）`
+    if ((err.status === 400 || err.status === 404 || err.status === 409) && err.detail) {
+      return `${prefix}：${err.detail}（HTTP ${err.status}）`
+    }
     return `${prefix}（HTTP ${err.status}）`
   }
   return prefix
@@ -130,6 +141,16 @@ async function loadGrants() {
   } catch (err) {
     showLoadError(err)
   }
+}
+
+// loadScopeOptions 加载业务域与主机选项供授权范围多选；单项失败不阻塞页面
+async function loadScopeOptions() {
+  const [domainsRes, hostsRes] = await Promise.allSettled([
+    api.get<DomainOption[]>("/api/domains"),
+    listHosts({ limit: 500 }),
+  ])
+  if (domainsRes.status === "fulfilled") domainOptions.value = domainsRes.value
+  if (hostsRes.status === "fulfilled") hostOptions.value = hostsRes.value
 }
 
 // ===== 用户管理 =====
@@ -494,6 +515,28 @@ watch(
   },
 )
 
+// 授权范围可选项随范围类型切换，提交时只使用 ID
+const scopeOptions = computed(() => {
+  if (grantForm.scope_type === "domain") {
+    return domainOptions.value.map((d) => ({ value: d.id, label: d.name }))
+  }
+  if (grantForm.scope_type === "host") {
+    return hostOptions.value.map((h) => ({
+      value: h.id,
+      label: h.name ? `${h.name}（${h.address}）` : h.address,
+    }))
+  }
+  return []
+})
+
+// 切换范围类型后清空已选 ID，避免提交与当前类型不匹配的值
+watch(
+  () => grantForm.scope_type,
+  () => {
+    grantForm.scope_ids = []
+  },
+)
+
 // openAddGrant 打开新建授权对话框并重置表单
 function openAddGrant() {
   grantForm.subject_type = "group"
@@ -539,7 +582,7 @@ async function submitGrant() {
   if (grantForm.scope_type === "domain" || grantForm.scope_type === "host") {
     scopeIDs = grantForm.scope_ids.map((id) => id.trim()).filter(Boolean)
     if (scopeIDs.length === 0) {
-      grantError.value = "请输入范围 ID"
+      grantError.value = grantForm.scope_type === "domain" ? "请选择业务域" : "请选择主机"
       return
     }
   }
@@ -628,11 +671,16 @@ function formatEffect(effect: string): string {
 
 onMounted(() => {
   loading.value = true
-  void Promise.allSettled([loadMe(), loadUsers(), loadGroups(), loadRoles(), loadGrants()]).then(
-    () => {
-      loading.value = false
-    },
-  )
+  void Promise.allSettled([
+    loadMe(),
+    loadUsers(),
+    loadGroups(),
+    loadRoles(),
+    loadGrants(),
+    loadScopeOptions(),
+  ]).then(() => {
+    loading.value = false
+  })
 })
 </script>
 
@@ -996,7 +1044,7 @@ onMounted(() => {
         </el-form-item>
         <el-form-item
           v-if="grantForm.scope_type === 'domain' || grantForm.scope_type === 'host'"
-          :label="grantForm.scope_type === 'domain' ? '业务域 ID' : '主机 ID'"
+          :label="grantForm.scope_type === 'domain' ? '业务域' : '主机'"
           required
         >
           <el-select
@@ -1004,10 +1052,15 @@ onMounted(() => {
             class="grant-scope-ids"
             multiple
             filterable
-            allow-create
-            default-first-option
-            placeholder="输入 ID 后回车"
-          />
+            :placeholder="grantForm.scope_type === 'domain' ? '选择业务域' : '选择主机'"
+          >
+            <el-option
+              v-for="option in scopeOptions"
+              :key="option.value"
+              :label="option.label"
+              :value="option.value"
+            />
+          </el-select>
         </el-form-item>
         <el-form-item v-if="grantForm.scope_type === 'tag'" label="标签" required>
           <div class="tag-list">

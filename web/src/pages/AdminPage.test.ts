@@ -3,7 +3,7 @@
 // 作者: 江超欢
 // 创建日期: 2026-12-15
 import { flushPromises, mount, type VueWrapper } from "@vue/test-utils"
-import ElementPlus, { ElMessageBox } from "element-plus"
+import ElementPlus, { ElMessage, ElMessageBox } from "element-plus"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 
 vi.mock("../api/client", async (importOriginal) => {
@@ -87,6 +87,32 @@ const grants = [
   },
 ]
 
+// 测试业务域与主机选项，用于授权范围多选
+const domains = [{ id: "dom-1", name: "生产域" }]
+const hosts = [
+  {
+    id: "h-1",
+    node_id: "n-1",
+    name: "web-1",
+    address: "10.0.0.1",
+    port: 22,
+    os: "linux",
+    tags: {},
+    ssh_host_key: "",
+    idc: "",
+    rack: "",
+    purpose: "",
+    owner: "",
+    env: "",
+    asset_no: "",
+    cpu_cores: null,
+    mem_mb: null,
+    disk_gb: null,
+    created_at: "2026-12-15T00:00:00Z",
+    updated_at: "2026-12-15T00:00:00Z",
+  },
+]
+
 // stubResizeObserver jsdom 缺失 ResizeObserver，Element Plus 表格依赖
 function stubResizeObserver() {
   vi.stubGlobal(
@@ -121,6 +147,8 @@ function mockGet(options: { failurePath?: string } = {}) {
     if (path === "/api/users") return Promise.resolve(users)
     if (path === "/api/groups") return Promise.resolve(groups)
     if (path === "/api/roles") return Promise.resolve(roles)
+    if (path === "/api/domains") return Promise.resolve(domains)
+    if (path === "/api/hosts?limit=500") return Promise.resolve(hosts)
     if (path === "/api/grants/all" || path.startsWith("/api/grants/all?")) {
       return Promise.resolve(grants)
     }
@@ -300,6 +328,106 @@ describe("AdminPage", () => {
     await flushPromises()
     expect(ElMessageBox.confirm).toHaveBeenCalled()
     expect(api.del).toHaveBeenCalledWith("/api/grants/gr-1")
+  })
+
+  it("shows backend 400 message in form error", async () => {
+    mockGet()
+    vi.mocked(api.put).mockRejectedValue(new ApiError(400, "密码长度须为 8-72 字节"))
+    const wrapper = mountPage()
+    await flushPromises()
+
+    await wrapper.find(".reset-password").trigger("click")
+    await flushPromises()
+    await wrapper.find(".reset-password-input input").setValue("short")
+    await wrapper.find(".submit-reset-password").trigger("click")
+    await flushPromises()
+
+    expect(wrapper.text()).toContain("密码长度须为 8-72 字节")
+    expect(wrapper.text()).toContain("重置密码失败")
+  })
+
+  it("shows backend 409 message when deleting referenced role", async () => {
+    mockGet()
+    vi.mocked(api.del).mockRejectedValue(new ApiError(409, "角色仍被授权引用"))
+    const errorSpy = vi.spyOn(ElMessage, "error").mockImplementation((() => undefined) as never)
+    vi.spyOn(ElMessageBox, "confirm").mockResolvedValue("confirm" as never)
+    const wrapper = mountPage()
+    await flushPromises()
+
+    await wrapper.findAll(".el-tabs__item")[2]!.trigger("click")
+    await wrapper.find(".delete-role").trigger("click")
+    await flushPromises()
+
+    expect(api.del).toHaveBeenCalledWith("/api/roles/r-1")
+    expect(errorSpy).toHaveBeenCalledWith(expect.stringContaining("角色仍被授权引用"))
+  })
+
+  it("loads host and domain options for grant scope selection", async () => {
+    mockGet()
+    vi.mocked(api.post).mockResolvedValue({})
+    const wrapper = mountPage()
+    await flushPromises()
+
+    const paths = vi.mocked(api.get).mock.calls.map(([path]) => String(path))
+    expect(paths).toContain("/api/domains")
+    expect(paths).toContain("/api/hosts?limit=500")
+
+    await wrapper.findAll(".el-tabs__item")[3]!.trigger("click")
+    await wrapper.find(".add-grant").trigger("click")
+    await flushPromises()
+
+    selectByClass(wrapper, "grant-subject-type").vm.$emit("update:modelValue", "user")
+    await flushPromises()
+    selectByClass(wrapper, "grant-subject").vm.$emit("update:modelValue", "u-2")
+    selectByClass(wrapper, "grant-role").vm.$emit("update:modelValue", "r-1")
+
+    // 业务域范围：选项来自 /api/domains，提交业务域 ID
+    selectByClass(wrapper, "grant-scope-type").vm.$emit("update:modelValue", "domain")
+    await flushPromises()
+    const domainSelect = selectByClass(wrapper, "grant-scope-ids")
+    const domainLabels = domainSelect
+      .findAllComponents({ name: "ElOption" })
+      .map((c) => c.props("label"))
+    expect(domainLabels).toContain("生产域")
+    domainSelect.vm.$emit("update:modelValue", ["dom-1"])
+    await flushPromises()
+    await wrapper.find(".submit-grant").trigger("click")
+    await flushPromises()
+    expect(api.post).toHaveBeenLastCalledWith(
+      "/api/grants",
+      expect.objectContaining({
+        subject_type: "user",
+        subject_id: "u-2",
+        scope_type: "domain",
+        scope_ids: ["dom-1"],
+      }),
+    )
+
+    // 主机范围：选项来自主机列表，展示主机名与地址，提交主机 ID
+    await wrapper.find(".add-grant").trigger("click")
+    await flushPromises()
+    selectByClass(wrapper, "grant-subject-type").vm.$emit("update:modelValue", "group")
+    await flushPromises()
+    selectByClass(wrapper, "grant-subject").vm.$emit("update:modelValue", "g-1")
+    selectByClass(wrapper, "grant-role").vm.$emit("update:modelValue", "r-1")
+    selectByClass(wrapper, "grant-scope-type").vm.$emit("update:modelValue", "host")
+    await flushPromises()
+    const hostSelect = selectByClass(wrapper, "grant-scope-ids")
+    const hostLabels = hostSelect.findAllComponents({ name: "ElOption" }).map((c) => c.props("label"))
+    expect(hostLabels).toContain("web-1（10.0.0.1）")
+    hostSelect.vm.$emit("update:modelValue", ["h-1"])
+    await flushPromises()
+    await wrapper.find(".submit-grant").trigger("click")
+    await flushPromises()
+    expect(api.post).toHaveBeenLastCalledWith(
+      "/api/grants",
+      expect.objectContaining({
+        subject_type: "group",
+        subject_id: "g-1",
+        scope_type: "host",
+        scope_ids: ["h-1"],
+      }),
+    )
   })
 
   it.each(["/api/users", "/api/groups", "/api/roles", "/api/grants/all"])(

@@ -7,14 +7,31 @@
 const loginPath = "/api/login"
 
 /**
- * ApiError 携带 HTTP 状态码的请求错误
- * 页面据此区分 403/404（无权限或资源不存在）与其它失败
+ * ApiError 携带 HTTP 状态码与后端错误信息的请求错误
+ * 页面据此区分 403/404（无权限或资源不存在）与其它失败，并可展示后端返回的原因
  */
 export class ApiError extends Error {
-  constructor(public readonly status: number) {
-    super(`请求失败: ${status}`)
+  constructor(
+    public readonly status: number,
+    public readonly detail = "",
+  ) {
+    super(detail ? `请求失败: ${status} ${detail}` : `请求失败: ${status}`)
     this.name = "ApiError"
   }
+}
+
+// readErrorDetail 读取失败响应正文：支持 JSON message/error 与后端纯文本
+async function readErrorDetail(res: Response): Promise<string> {
+  const text = (await res.text()).trim()
+  if (!text) return ""
+  try {
+    const data = JSON.parse(text) as { message?: unknown; error?: unknown }
+    if (typeof data.message === "string" && data.message.trim()) return data.message.trim()
+    if (typeof data.error === "string" && data.error.trim()) return data.error.trim()
+  } catch {
+    // 非 JSON 正文（如 http.Error 返回的纯文本）直接使用原文
+  }
+  return text
 }
 
 // send 发起请求并统一处理 401；返回原始响应供各方法按需解析
@@ -44,7 +61,7 @@ async function send(method: string, path: string, body?: unknown): Promise<Respo
 async function request<T>(method: string, path: string, body?: unknown): Promise<T> {
   const res = await send(method, path, body)
   if (!res.ok) {
-    throw new ApiError(res.status)
+    throw new ApiError(res.status, await readErrorDetail(res))
   }
   // 204 无正文（如登出），直接返回空值
   if (res.status === 204) {
