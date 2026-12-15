@@ -855,6 +855,305 @@ func (s *Store) ApplySnapshot(ctx context.Context, sourceID uuid.UUID, snap Remo
 	return nil
 }
 
+// HostMonitorRows 查询映射到指定 CoreOps 主机的全部监控源快照，组装源状态、4 项指标与最近 50 条告警；
+// 告警 link 由服务层根据源 web_url 生成
+func (s *Store) HostMonitorRows(ctx context.Context, hostID uuid.UUID) ([]HostMonitorSource, error) {
+	rows, err := s.pool.Query(ctx, `
+		SELECT ms.id, ms.name, ms.web_url, ms.last_error, ms.last_success_at,
+		       mh.zabbix_hostid, mh.name
+		FROM monitor_hosts mh
+		JOIN monitor_sources ms ON ms.id = mh.source_id
+		WHERE mh.host_id = $1
+		ORDER BY ms.name, mh.zabbix_hostid`, hostID)
+	if err != nil {
+		return nil, fmt.Errorf("查询主机监控源映射: %w", err)
+	}
+	sources := make([]HostMonitorSource, 0)
+	for rows.Next() {
+		var (
+			src         HostMonitorSource
+			webURL      string
+			lastError   string
+			lastSuccess *time.Time
+		)
+		if err := rows.Scan(&src.SourceID, &src.SourceName, &webURL, &lastError, &lastSuccess,
+			&src.ZabbixHostID, &src.ZabbixHostName); err != nil {
+			rows.Close()
+			return nil, fmt.Errorf("扫描主机监控源映射: %w", err)
+		}
+		src.webURL = webURL
+		src.LastSuccessAt = lastSuccess
+		switch {
+		case lastError != "":
+			src.Status = "degraded"
+		case lastSuccess == nil:
+			src.Status = "pending"
+		default:
+			src.Status = "ok"
+		}
+		sources = append(sources, src)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("读取主机监控源映射: %w", err)
+	}
+
+	for i := range sources {
+		src := &sources[i]
+		metricMap := map[string]RemoteMetric{}
+		mrows, err := s.pool.Query(ctx, `
+			SELECT metric, value, units, clock
+			FROM monitor_metrics
+			WHERE source_id = $1 AND zabbix_hostid = $2`,
+			src.SourceID, src.ZabbixHostID)
+		if err != nil {
+			return nil, fmt.Errorf("查询主机指标快照: %w", err)
+		}
+		for mrows.Next() {
+			var (
+				metric string
+				rm     RemoteMetric
+			)
+			if err := mrows.Scan(&metric, &rm.Value, &rm.Units, &rm.Clock); err != nil {
+				mrows.Close()
+				return nil, fmt.Errorf("扫描主机指标快照: %w", err)
+			}
+			metricMap[metric] = rm
+		}
+		mrows.Close()
+		if err := mrows.Err(); err != nil {
+			return nil, fmt.Errorf("读取主机指标快照: %w", err)
+		}
+		src.Metrics = make([]MetricValue, 0, len(OrderedMetrics))
+		for _, metric := range OrderedMetrics {
+			rm := metricMap[metric]
+			src.Metrics = append(src.Metrics, MetricValue{
+				Key:   metric,
+				Label: MetricLabels[metric],
+				Value: rm.Value,
+				Units: rm.Units,
+				Clock: rm.Clock,
+			})
+		}
+
+		prows, err := s.pool.Query(ctx, `
+			SELECT p.eventid, p.triggerid, p.name, p.severity, p.status,
+			       p.started_at, p.resolved_at, p.acknowledged
+			FROM monitor_problems p
+			JOIN monitor_problem_hosts mph
+			  ON mph.source_id = p.source_id AND mph.eventid = p.eventid
+			WHERE mph.source_id = $1 AND mph.zabbix_hostid = $2
+			ORDER BY (p.status = 'problem') DESC, p.started_at DESC, p.eventid DESC
+			LIMIT 50`,
+			src.SourceID, src.ZabbixHostID)
+		if err != nil {
+			return nil, fmt.Errorf("查询主机告警快照: %w", err)
+		}
+		src.Problems = make([]HostMonitorProblem, 0)
+		for prows.Next() {
+			var p HostMonitorProblem
+			if err := prows.Scan(&p.EventID, &p.TriggerID, &p.Name, &p.Severity, &p.Status,
+				&p.StartedAt, &p.ResolvedAt, &p.Acknowledged); err != nil {
+				prows.Close()
+				return nil, fmt.Errorf("扫描主机告警快照: %w", err)
+			}
+			src.Problems = append(src.Problems, p)
+		}
+		prows.Close()
+		if err := prows.Err(); err != nil {
+			return nil, fmt.Errorf("读取主机告警快照: %w", err)
+		}
+	}
+	return sources, nil
+}
+
+// ListProblems 在 SQL 中按可见性与筛选条件预过滤后再 count/limit/offset，并组装每条告警的主机条目
+func (s *Store) ListProblems(ctx context.Context, f ProblemQuery) (ProblemPage, error) {
+	limit := f.Limit
+	if limit <= 0 {
+		limit = 50
+	}
+	if limit > 200 {
+		limit = 200
+	}
+	offset := f.Offset
+	if offset < 0 {
+		offset = 0
+	}
+	visible := f.VisibleHostIDs
+	if visible == nil {
+		visible = []uuid.UUID{}
+	}
+
+	where := []string{"TRUE"}
+	args := []any{}
+	addArg := func(v any) string {
+		args = append(args, v)
+		return fmt.Sprintf("$%d", len(args))
+	}
+	if f.Status == "problem" || f.Status == "resolved" {
+		where = append(where, "p.status = "+addArg(f.Status))
+	}
+	if f.Severity != nil {
+		where = append(where, "p.severity = "+addArg(*f.Severity))
+	}
+	if f.SourceID != nil {
+		where = append(where, "p.source_id = "+addArg(*f.SourceID))
+	}
+	if f.Query != "" {
+		where = append(where, "p.name ILIKE "+addArg("%"+f.Query+"%"))
+	}
+	// 非全局用户：告警必须至少关联一台可见已映射主机，作为 WHERE 先于分页过滤
+	if !f.Global {
+		where = append(where, `EXISTS (
+			SELECT 1 FROM monitor_problem_hosts mph
+			JOIN monitor_hosts mh ON mh.source_id = mph.source_id AND mh.zabbix_hostid = mph.zabbix_hostid
+			WHERE mph.source_id = p.source_id AND mph.eventid = p.eventid
+			  AND mh.host_id = ANY(`+addArg(visible)+`::uuid[]))`)
+	}
+	if f.HostID != nil {
+		cond := `EXISTS (
+			SELECT 1 FROM monitor_problem_hosts mph
+			JOIN monitor_hosts mh ON mh.source_id = mph.source_id AND mh.zabbix_hostid = mph.zabbix_hostid
+			WHERE mph.source_id = p.source_id AND mph.eventid = p.eventid
+			  AND mh.host_id = ` + addArg(*f.HostID)
+		if !f.Global {
+			cond += ` AND mh.host_id = ANY(` + addArg(visible) + `::uuid[])`
+		}
+		where = append(where, cond+`)`)
+	}
+	if f.DomainID != nil {
+		cond := `EXISTS (
+			SELECT 1 FROM monitor_problem_hosts mph
+			JOIN monitor_hosts mh ON mh.source_id = mph.source_id AND mh.zabbix_hostid = mph.zabbix_hostid
+			JOIN hosts h ON h.id = mh.host_id
+			WHERE mph.source_id = p.source_id AND mph.eventid = p.eventid
+			  AND h.domain_id = ` + addArg(*f.DomainID)
+		if !f.Global {
+			cond += ` AND mh.host_id = ANY(` + addArg(visible) + `::uuid[])`
+		}
+		where = append(where, cond+`)`)
+	}
+	whereSQL := strings.Join(where, " AND ")
+
+	var total int
+	if err := s.pool.QueryRow(ctx,
+		`SELECT count(*) FROM monitor_problems p WHERE `+whereSQL, args...,
+	).Scan(&total); err != nil {
+		return ProblemPage{}, fmt.Errorf("统计告警列表: %w", err)
+	}
+
+	pageArgs := append(append([]any{}, args...), limit, offset)
+	query := `SELECT p.source_id, s.name, p.eventid, p.triggerid, p.name, p.severity, p.status,
+	                 p.started_at, p.resolved_at, p.acknowledged, s.web_url
+	          FROM monitor_problems p
+	          JOIN monitor_sources s ON s.id = p.source_id
+	          WHERE ` + whereSQL + `
+	          ORDER BY (p.status = 'problem') DESC, p.severity DESC, p.started_at DESC, p.source_id, p.eventid` +
+		fmt.Sprintf(` LIMIT $%d OFFSET $%d`, len(args)+1, len(args)+2)
+	rows, err := s.pool.Query(ctx, query, pageArgs...)
+	if err != nil {
+		return ProblemPage{}, fmt.Errorf("查询告警列表: %w", err)
+	}
+	items := make([]SourceProblem, 0)
+	for rows.Next() {
+		var (
+			item   SourceProblem
+			webURL string
+		)
+		if err := rows.Scan(&item.SourceID, &item.SourceName, &item.EventID, &item.TriggerID,
+			&item.Name, &item.Severity, &item.Status, &item.StartedAt, &item.ResolvedAt,
+			&item.Acknowledged, &webURL); err != nil {
+			rows.Close()
+			return ProblemPage{}, fmt.Errorf("扫描告警列表: %w", err)
+		}
+		item.Link = ProblemLink(webURL, item.TriggerID, item.EventID)
+		items = append(items, item)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return ProblemPage{}, fmt.Errorf("读取告警列表: %w", err)
+	}
+
+	// 为当前页告警组装主机条目；非全局用户只保留可见已映射主机，全局用户保留含未映射的全部关联
+	for i := range items {
+		hostQuery := `
+			SELECT mh.host_id, COALESCE(h.name, ''), h.domain_id, mph.zabbix_hostid, COALESCE(mh.name, '')
+			FROM monitor_problem_hosts mph
+			LEFT JOIN monitor_hosts mh
+			  ON mh.source_id = mph.source_id AND mh.zabbix_hostid = mph.zabbix_hostid
+			LEFT JOIN hosts h ON h.id = mh.host_id
+			WHERE mph.source_id = $1 AND mph.eventid = $2`
+		hostArgs := []any{items[i].SourceID, items[i].EventID}
+		if !f.Global {
+			hostArgs = append(hostArgs, visible)
+			hostQuery += ` AND mh.host_id IS NOT NULL AND mh.host_id = ANY($3::uuid[])`
+		}
+		hostQuery += ` ORDER BY COALESCE(mh.name, ''), mph.zabbix_hostid`
+		hrows, err := s.pool.Query(ctx, hostQuery, hostArgs...)
+		if err != nil {
+			return ProblemPage{}, fmt.Errorf("查询告警关联主机: %w", err)
+		}
+		hosts := make([]SourceProblemHost, 0)
+		for hrows.Next() {
+			var h SourceProblemHost
+			if err := hrows.Scan(&h.HostID, &h.HostName, &h.DomainID, &h.ZabbixHostID, &h.ZabbixHostName); err != nil {
+				hrows.Close()
+				return ProblemPage{}, fmt.Errorf("扫描告警关联主机: %w", err)
+			}
+			hosts = append(hosts, h)
+		}
+		hrows.Close()
+		if err := hrows.Err(); err != nil {
+			return ProblemPage{}, fmt.Errorf("读取告警关联主机: %w", err)
+		}
+		items[i].Hosts = hosts
+	}
+
+	return ProblemPage{Items: items, Total: total, DegradedSources: []DegradedSource{}}, nil
+}
+
+// DegradedSources 列出全部降级监控源的提示信息，按源名排序，不返回 last_error
+func (s *Store) DegradedSources(ctx context.Context) ([]DegradedSource, error) {
+	rows, err := s.pool.Query(ctx, `
+		SELECT id, name, last_success_at
+		FROM monitor_sources
+		WHERE last_error <> ''
+		ORDER BY name, id`)
+	if err != nil {
+		return nil, fmt.Errorf("查询降级监控源: %w", err)
+	}
+	defer rows.Close()
+
+	out := make([]DegradedSource, 0)
+	for rows.Next() {
+		var d DegradedSource
+		if err := rows.Scan(&d.ID, &d.Name, &d.LastSuccessAt); err != nil {
+			return nil, fmt.Errorf("扫描降级监控源: %w", err)
+		}
+		out = append(out, d)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("读取降级监控源: %w", err)
+	}
+	return out, nil
+}
+
+// PruneResolvedProblems 删除超过保留期的已恢复告警（关联级联删除），retentionDays<1 按 7 天处理
+func (s *Store) PruneResolvedProblems(ctx context.Context, retentionDays int, now time.Time) (int64, error) {
+	if retentionDays < 1 {
+		retentionDays = 7
+	}
+	cutoff := now.Add(-time.Duration(retentionDays) * 24 * time.Hour)
+	tag, err := s.pool.Exec(ctx, `
+		DELETE FROM monitor_problems
+		WHERE status = 'resolved' AND resolved_at < $1`, cutoff)
+	if err != nil {
+		return 0, fmt.Errorf("清理过期已恢复告警: %w", err)
+	}
+	return tag.RowsAffected(), nil
+}
+
 // MarkSyncFailure 记录一次拉取失败：仅更新尝试时间、脱敏截断的错误和下次同步时间，保留旧快照与成功时间
 func (s *Store) MarkSyncFailure(ctx context.Context, sourceID uuid.UUID, errMsg string, now, nextSync time.Time) error {
 	msg := sanitize(errMsg, "")

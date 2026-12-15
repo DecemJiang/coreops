@@ -6,6 +6,7 @@ package monitor
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/url"
 	"strings"
@@ -15,7 +16,9 @@ import (
 	"github.com/jackc/pgx/v5"
 
 	"github.com/coreops/coreops/internal/audit"
+	"github.com/coreops/coreops/internal/auth"
 	"github.com/coreops/coreops/internal/inventory"
+	"github.com/coreops/coreops/internal/rbac"
 )
 
 // SourceInput 监控源管理接口的创建/更新输入；更新时 Token 留空表示保留原密文
@@ -314,4 +317,158 @@ func (s *Service) SetMapping(ctx context.Context, actor *uuid.UUID, sourceID uui
 				},
 			})
 		})
+}
+
+// hasMonitorViewDeny 判断授权集合中是否存在任意带 monitor:view 的 deny（不限范围）
+func hasMonitorViewDeny(grants []rbac.Grant) bool {
+	for _, g := range grants {
+		if g.Effect != "deny" {
+			continue
+		}
+		for _, action := range g.Actions {
+			if action == rbac.ActionMonitorView {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// monitorVisibility 计算当前用户对监控视图的可见范围：
+// 平台管理员或全局 monitor:view allow 且无任何 monitor:view deny 时返回 global=true；
+// 否则逐台判定全部主机（含已归档）返回可见主机 ID 集合
+func (s *Service) monitorVisibility(ctx context.Context, user auth.User) (global bool, hostIDs []uuid.UUID, err error) {
+	if user.IsPlatformAdmin {
+		return true, nil, nil
+	}
+	grants, err := s.inv.ListGrantsForUser(ctx, user.ID)
+	if err != nil {
+		return false, nil, fmt.Errorf("查询用户授权: %w", err)
+	}
+	if rbac.Decide(grants, rbac.Request{UserID: user.ID, Action: rbac.ActionMonitorView}).Allowed &&
+		!hasMonitorViewDeny(grants) {
+		return true, nil, nil
+	}
+	hosts, err := s.inv.ListHosts(ctx, inventory.HostFilter{IncludeArchived: true, Limit: -1})
+	if err != nil {
+		return false, nil, fmt.Errorf("查询主机列表: %w", err)
+	}
+	ids := make([]uuid.UUID, 0)
+	for _, host := range hosts {
+		req := rbac.Request{
+			UserID: user.ID,
+			Action: rbac.ActionMonitorView,
+			HostID: host.ID,
+			Tags:   host.Tags,
+		}
+		if host.DomainID != nil {
+			req.DomainID = *host.DomainID
+		}
+		if rbac.Decide(grants, req).Allowed {
+			ids = append(ids, host.ID)
+		}
+	}
+	return false, ids, nil
+}
+
+// GetHostMonitor 返回主机在各映射监控源上的指标与最近告警视图；
+// 主机不存在返回 ErrHostNotFound，无权返回 ErrForbidden，降级源保留旧数据且不暴露 last_error
+func (s *Service) GetHostMonitor(ctx context.Context, user auth.User, hostID uuid.UUID) (HostMonitorView, error) {
+	host, err := s.inv.GetHost(ctx, hostID)
+	if errors.Is(err, inventory.ErrNotFound) {
+		return HostMonitorView{}, ErrHostNotFound
+	}
+	if err != nil {
+		return HostMonitorView{}, fmt.Errorf("查询主机: %w", err)
+	}
+	if !user.IsPlatformAdmin {
+		grants, err := s.inv.ListGrantsForUser(ctx, user.ID)
+		if err != nil {
+			return HostMonitorView{}, fmt.Errorf("查询用户授权: %w", err)
+		}
+		req := rbac.Request{
+			UserID: user.ID,
+			Action: rbac.ActionMonitorView,
+			HostID: host.ID,
+			Tags:   host.Tags,
+		}
+		if host.DomainID != nil {
+			req.DomainID = *host.DomainID
+		}
+		if !rbac.Decide(grants, req).Allowed {
+			return HostMonitorView{}, ErrForbidden
+		}
+	}
+	sources, err := s.store.HostMonitorRows(ctx, hostID)
+	if err != nil {
+		return HostMonitorView{}, err
+	}
+	if sources == nil {
+		sources = make([]HostMonitorSource, 0)
+	}
+	// 告警跳转链接由服务层按源 web_url 生成
+	for i := range sources {
+		for j := range sources[i].Problems {
+			p := &sources[i].Problems[j]
+			p.Link = ProblemLink(sources[i].webURL, p.TriggerID, p.EventID)
+		}
+	}
+	return HostMonitorView{Sources: sources}, nil
+}
+
+// ListProblems 校验筛选条件并分页查询当前用户可见的全局告警列表；
+// 可见性在存储层 SQL 中先于分页过滤，降级源提示不含 last_error
+func (s *Service) ListProblems(ctx context.Context, user auth.User, f ProblemFilter) (ProblemPage, error) {
+	status := f.Status
+	if status == "" {
+		status = "problem"
+	}
+	switch status {
+	case "problem", "resolved", "all":
+	default:
+		return ProblemPage{}, fmt.Errorf("%w: status 仅支持 problem/resolved/all", ErrInvalid)
+	}
+	if f.Severity != nil && (*f.Severity < 0 || *f.Severity > 5) {
+		return ProblemPage{}, fmt.Errorf("%w: severity 必须在 0 到 5 之间", ErrInvalid)
+	}
+	limit := f.Limit
+	if limit <= 0 {
+		limit = 50
+	}
+	if limit > 200 {
+		limit = 200
+	}
+	offset := f.Offset
+	if offset < 0 {
+		offset = 0
+	}
+
+	global, hostIDs, err := s.monitorVisibility(ctx, user)
+	if err != nil {
+		return ProblemPage{}, err
+	}
+	page, err := s.store.ListProblems(ctx, ProblemQuery{
+		Status:         status,
+		Severity:       f.Severity,
+		SourceID:       f.SourceID,
+		DomainID:       f.DomainID,
+		HostID:         f.HostID,
+		Query:          f.Query,
+		Limit:          limit,
+		Offset:         offset,
+		VisibleHostIDs: hostIDs,
+		Global:         global,
+	})
+	if err != nil {
+		return ProblemPage{}, err
+	}
+	degraded, err := s.store.DegradedSources(ctx)
+	if err != nil {
+		return ProblemPage{}, err
+	}
+	page.DegradedSources = degraded
+	if page.Items == nil {
+		page.Items = make([]SourceProblem, 0)
+	}
+	return page, nil
 }
