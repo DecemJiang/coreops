@@ -22,6 +22,7 @@ import (
 	"github.com/coreops/coreops/internal/auth"
 	"github.com/coreops/coreops/internal/cmdb"
 	"github.com/coreops/coreops/internal/config"
+	"github.com/coreops/coreops/internal/danger"
 	"github.com/coreops/coreops/internal/httpapi"
 	"github.com/coreops/coreops/internal/inventory"
 	"github.com/coreops/coreops/internal/monitor"
@@ -154,6 +155,10 @@ func New(cfg config.Config, deps Deps) (*http.Server, error) {
 		httpapi.NewMonitor(monSvc).Register(mux, sessions)
 		poller := monitor.NewPoller(monStore, monitor.NewHTTPClient(), cfg.SecretKey, cfg.MonitorRetentionDays)
 		go poller.Run(schedCtx)
+		// 危险命令规则：仅平台管理员维护，规则变更对终端后续输入立即生效
+		dangerStore := danger.NewStore(deps.Pool)
+		dangerSvc := danger.NewService(dangerStore, auditor)
+		httpapi.NewDanger(dangerSvc).Register(mux, sessions)
 	}
 
 	return srv, nil
