@@ -25,6 +25,9 @@ import (
 // ErrInvalid 任务创建入参校验失败
 var ErrInvalid = errors.New("参数不合法")
 
+// ErrForbidden 用户无权查看任务
+var ErrForbidden = errors.New("无权查看任务")
+
 // 任务创建相关限制
 const (
 	maxFileBytes          = 200 << 20
@@ -166,6 +169,124 @@ func (s *Service) Create(ctx context.Context, user auth.User, req CreateRequest)
 // Targets 查询任务目标列表
 func (s *Service) Targets(ctx context.Context, taskID uuid.UUID) ([]Target, error) {
 	return s.store.Targets(ctx, taskID)
+}
+
+// CanView 判断用户能否查看任务：创建者、平台管理员或对任一目标主机有 audit:view；
+// 无主机目标的节点任务仅创建者、平台管理员或全局 audit:view 可见
+func (s *Service) CanView(ctx context.Context, user auth.User, t Task, targets []Target) (bool, error) {
+	if user.IsPlatformAdmin || t.CreatedBy == user.ID {
+		return true, nil
+	}
+	var grants []rbac.Grant
+	loaded := false
+	hasHostTarget := false
+	for _, target := range targets {
+		if target.TargetType != "host" {
+			continue
+		}
+		hasHostTarget = true
+		host, err := s.inv.GetHost(ctx, target.TargetID)
+		if errors.Is(err, inventory.ErrNotFound) {
+			continue
+		}
+		if err != nil {
+			return false, fmt.Errorf("查询目标主机: %w", err)
+		}
+		if !loaded {
+			grants, err = s.inv.ListGrantsForUser(ctx, user.ID)
+			if err != nil {
+				return false, fmt.Errorf("查询用户授权: %w", err)
+			}
+			loaded = true
+		}
+		if auditAllowed(grants, user.ID, host) {
+			return true, nil
+		}
+	}
+	// 无主机目标时只有全局范围 audit:view 能匹配空资源请求
+	if !hasHostTarget {
+		if !loaded {
+			var err error
+			grants, err = s.inv.ListGrantsForUser(ctx, user.ID)
+			if err != nil {
+				return false, fmt.Errorf("查询用户授权: %w", err)
+			}
+		}
+		return rbac.Decide(grants, rbac.Request{UserID: user.ID, Action: rbac.ActionAuditView}).Allowed, nil
+	}
+	return false, nil
+}
+
+// auditAllowed 判断授权集合中的 audit:view 是否覆盖指定主机
+func auditAllowed(grants []rbac.Grant, userID uuid.UUID, host inventory.Host) bool {
+	req := rbac.Request{
+		UserID: userID,
+		Action: rbac.ActionAuditView,
+		HostID: host.ID,
+		Tags:   host.Tags,
+	}
+	if host.DomainID != nil {
+		req.DomainID = *host.DomainID
+	}
+	return rbac.Decide(grants, req).Allowed
+}
+
+// GetVisible 查询任务与目标并校验查看权限；不存在返回 ErrNotFound，无权返回 ErrForbidden
+func (s *Service) GetVisible(ctx context.Context, user auth.User, taskID uuid.UUID) (Task, []Target, error) {
+	t, err := s.store.Get(ctx, taskID)
+	if err != nil {
+		return Task{}, nil, err
+	}
+	targets, err := s.store.Targets(ctx, taskID)
+	if err != nil {
+		return Task{}, nil, err
+	}
+	ok, err := s.CanView(ctx, user, t, targets)
+	if err != nil {
+		return Task{}, nil, err
+	}
+	if !ok {
+		return Task{}, nil, ErrForbidden
+	}
+	return t, targets, nil
+}
+
+// ListVisible 分页查询当前用户可见的任务
+func (s *Service) ListVisible(ctx context.Context, user auth.User, limit, offset int) ([]Task, error) {
+	// shortcut: 先按页取任务再逐条内存判权，返回数可能少于 limit；任务量增大后改为 SQL 预过滤
+	all, err := s.store.List(ctx, limit, offset)
+	if err != nil {
+		return nil, err
+	}
+	visible := make([]Task, 0, len(all))
+	for _, t := range all {
+		targets, err := s.store.Targets(ctx, t.ID)
+		if err != nil {
+			return nil, err
+		}
+		ok, err := s.CanView(ctx, user, t, targets)
+		if err != nil {
+			return nil, err
+		}
+		if ok {
+			visible = append(visible, t)
+		}
+	}
+	return visible, nil
+}
+
+// Output 查询任务指定目标的输出；任务不存在返回 ErrNotFound，无权返回 ErrForbidden，目标不在任务内返回 ErrNotFound
+func (s *Service) Output(ctx context.Context, user auth.User, taskID, targetID uuid.UUID) (Target, error) {
+	_, targets, err := s.GetVisible(ctx, user, taskID)
+	if err != nil {
+		return Target{}, err
+	}
+	for _, target := range targets {
+		if target.TargetID == targetID && target.TargetType == "host" {
+			return target, nil
+		}
+	}
+	return Target{}, ErrNotFound
 }
 
 // validateCreateRequest 校验请求并填充策略默认值

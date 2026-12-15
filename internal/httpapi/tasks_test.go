@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"net/http"
 	"os"
+	"strings"
 	"testing"
 	"time"
 
@@ -279,6 +280,216 @@ func TestCreateTaskExpansionExcludesArchivedHost(t *testing.T) {
 	rec = doJSON(mux, http.MethodPost, "/api/tasks", cookie, explicit)
 	if rec.Code != http.StatusBadRequest {
 		t.Fatalf("显式归档主机状态码 = %d, 期望 400，响应 %s", rec.Code, rec.Body.String())
+	}
+}
+
+// createTaskDirect 直接写入一条任务及逐台目标，返回任务 ID
+func (f *taskTestFixture) createTaskDirect(t *testing.T, creator uuid.UUID, targets []task.Target) uuid.UUID {
+	t.Helper()
+	id := uuid.New()
+	tk := task.Task{
+		ID:        id,
+		Kind:      "command",
+		CreatedBy: creator,
+		Status:    "succeeded",
+		Content:   []byte(`{"command":"echo hi"}`),
+		Strategy:  task.Strategy{BatchSize: 10, Concurrency: 5, OnFailure: "continue", TimeoutSeconds: 300},
+	}
+	for i := range targets {
+		targets[i].TaskID = id
+		if targets[i].TargetType == "" {
+			targets[i].TargetType = "host"
+		}
+		if targets[i].AccountAlias == "" {
+			targets[i].AccountAlias = "root"
+		}
+	}
+	if err := task.NewStore(f.pool).Create(f.ctx, tk, targets); err != nil {
+		t.Fatal(err)
+	}
+	return id
+}
+
+// TestTaskVisibleToCreatorAndScopedAuditor 集成：创建者与覆盖目标主机的 audit:view 可见，详情不含输出，输出接口返回内容
+func TestTaskVisibleToCreatorAndScopedAuditor(t *testing.T) {
+	f := newTaskTestFixture(t, 2)
+	h1, h2 := f.hosts[0], f.hosts[1]
+	creatorID := insertTestUser(t, f.pool, false)
+	auditorID := insertTestUser(t, f.pool, false)
+	t.Cleanup(func() {
+		f.pool.Exec(context.Background(), `delete from tasks where created_by = $1`, creatorID)
+	})
+	insertTestGrant(t, f.pool, auditorID, []rbac.Action{rbac.ActionAuditView}, "host", []uuid.UUID{h2})
+	taskID := f.createTaskDirect(t, creatorID, []task.Target{
+		{TargetID: h1, NodeID: f.nodeID, Status: "succeeded", Stdout: "out-h1", Stderr: "err-h1", OutputTruncated: true},
+		{TargetID: h2, NodeID: f.nodeID, Status: "succeeded", Stdout: "out-h2"},
+	})
+
+	sessions := auth.NewSessions(f.pool, time.Hour)
+	mux := http.NewServeMux()
+	NewTasks(task.NewService(task.NewStore(f.pool), f.inv, &tunnel.Hub{}, audit.New(f.pool))).Register(mux, sessions)
+	creatorCookie := newTestSession(t, sessions, creatorID)
+	auditorCookie := newTestSession(t, sessions, auditorID)
+
+	// 创建者：详情 200，不包含 stdout/stderr 字段
+	rec := doJSON(mux, http.MethodGet, "/api/tasks/"+taskID.String(), creatorCookie, "")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("创建者详情状态码 = %d，响应 %s", rec.Code, rec.Body.String())
+	}
+	var detail map[string]any
+	if err := json.Unmarshal(rec.Body.Bytes(), &detail); err != nil {
+		t.Fatal(err)
+	}
+	raw := rec.Body.String()
+	if strings.Contains(raw, `"stdout"`) || strings.Contains(raw, `"stderr"`) {
+		t.Fatalf("详情不应含输出字段: %s", raw)
+	}
+	targets, _ := detail["targets"].([]any)
+	if len(targets) != 2 {
+		t.Fatalf("详情目标数 = %d，期望 2", len(targets))
+	}
+
+	// 创建者：输出 200
+	rec = doJSON(mux, http.MethodGet, "/api/tasks/"+taskID.String()+"/targets/"+h1.String()+"/output", creatorCookie, "")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("创建者输出状态码 = %d，响应 %s", rec.Code, rec.Body.String())
+	}
+	var out struct {
+		Stdout    string `json:"stdout"`
+		Stderr    string `json:"stderr"`
+		Truncated bool   `json:"truncated"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+		t.Fatal(err)
+	}
+	if out.Stdout != "out-h1" || out.Stderr != "err-h1" || !out.Truncated {
+		t.Fatalf("输出 = %+v", out)
+	}
+
+	// 范围内审计员：详情与输出均 200
+	for _, path := range []string{
+		"/api/tasks/" + taskID.String(),
+		"/api/tasks/" + taskID.String() + "/targets/" + h2.String() + "/output",
+	} {
+		rec = doJSON(mux, http.MethodGet, path, auditorCookie, "")
+		if rec.Code != http.StatusOK {
+			t.Fatalf("审计员 GET %s 状态码 = %d，响应 %s", path, rec.Code, rec.Body.String())
+		}
+	}
+
+	// 列表：创建者与审计员都能看到该任务
+	for name, cookie := range map[string]*http.Cookie{"创建者": creatorCookie, "审计员": auditorCookie} {
+		rec = doJSON(mux, http.MethodGet, "/api/tasks?limit=200", cookie, "")
+		if rec.Code != http.StatusOK {
+			t.Fatalf("%s列表状态码 = %d，响应 %s", name, rec.Code, rec.Body.String())
+		}
+		var listed []struct {
+			ID uuid.UUID `json:"id"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &listed); err != nil {
+			t.Fatal(err)
+		}
+		found := false
+		for _, item := range listed {
+			if item.ID == taskID {
+				found = true
+			}
+		}
+		if !found {
+			t.Fatalf("%s列表未包含任务 %s", name, taskID)
+		}
+	}
+
+	// 非法分页参数返回 400
+	for _, q := range []string{"limit=x", "limit=0", "offset=-1", "limit=201"} {
+		rec = doJSON(mux, http.MethodGet, "/api/tasks?"+q, creatorCookie, "")
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("查询 %s 状态码 = %d，期望 400", q, rec.Code)
+		}
+	}
+}
+
+// TestTaskOutputForbiddenForUnrelatedUser 集成：无关用户查看详情与输出均 403，不存在的任务 404
+func TestTaskOutputForbiddenForUnrelatedUser(t *testing.T) {
+	f := newTaskTestFixture(t, 1)
+	h1 := f.hosts[0]
+	creatorID := insertTestUser(t, f.pool, false)
+	otherID := insertTestUser(t, f.pool, false)
+	t.Cleanup(func() {
+		f.pool.Exec(context.Background(), `delete from tasks where created_by = $1`, creatorID)
+	})
+	// 仅授予对别的主机范围的 audit:view，不应覆盖本任务
+	otherHost := insertTestHost(t, f.pool, f.nodeID, nil, fmt.Sprintf("%d", time.Now().UnixNano()))
+	insertTestGrant(t, f.pool, otherID, []rbac.Action{rbac.ActionAuditView}, "host", []uuid.UUID{otherHost})
+	taskID := f.createTaskDirect(t, creatorID, []task.Target{
+		{TargetID: h1, NodeID: f.nodeID, Status: "succeeded", Stdout: "secret"},
+	})
+
+	sessions := auth.NewSessions(f.pool, time.Hour)
+	cookie := newTestSession(t, sessions, otherID)
+	mux := http.NewServeMux()
+	NewTasks(task.NewService(task.NewStore(f.pool), f.inv, &tunnel.Hub{}, audit.New(f.pool))).Register(mux, sessions)
+
+	for _, path := range []string{
+		"/api/tasks/" + taskID.String(),
+		"/api/tasks/" + taskID.String() + "/targets/" + h1.String() + "/output",
+	} {
+		rec := doJSON(mux, http.MethodGet, path, cookie, "")
+		if rec.Code != http.StatusForbidden {
+			t.Fatalf("无关用户 GET %s 状态码 = %d，期望 403，响应 %s", path, rec.Code, rec.Body.String())
+		}
+		if strings.Contains(rec.Body.String(), "secret") {
+			t.Fatalf("403 响应泄露输出: %s", rec.Body.String())
+		}
+	}
+
+	// 任务不存在返回 404
+	rec := doJSON(mux, http.MethodGet, "/api/tasks/"+uuid.New().String(), cookie, "")
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("不存在任务状态码 = %d，期望 404", rec.Code)
+	}
+	// 目标不在任务内返回 404（创建者视角）
+	muxCreator := http.NewServeMux()
+	NewTasks(task.NewService(task.NewStore(f.pool), f.inv, &tunnel.Hub{}, audit.New(f.pool))).Register(muxCreator, sessions)
+	creatorCookie := newTestSession(t, sessions, creatorID)
+	rec = doJSON(muxCreator, http.MethodGet, "/api/tasks/"+taskID.String()+"/targets/"+uuid.New().String()+"/output", creatorCookie, "")
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("不存在目标状态码 = %d，期望 404", rec.Code)
+	}
+}
+
+// TestTaskVisibleToGlobalAuditorAndNodeTask 集成：节点任务（无主机目标）仅创建者、管理员与全局 audit:view 可见
+func TestTaskVisibleToGlobalAuditorAndNodeTask(t *testing.T) {
+	f := newTaskTestFixture(t, 1)
+	h1 := f.hosts[0]
+	creatorID := insertTestUser(t, f.pool, false)
+	scopedID := insertTestUser(t, f.pool, false)
+	globalID := insertTestUser(t, f.pool, false)
+	adminID := insertTestUser(t, f.pool, true)
+	t.Cleanup(func() {
+		f.pool.Exec(context.Background(), `delete from tasks where created_by = $1`, creatorID)
+	})
+	insertTestGrant(t, f.pool, scopedID, []rbac.Action{rbac.ActionAuditView}, "host", []uuid.UUID{h1})
+	insertTestGrant(t, f.pool, globalID, []rbac.Action{rbac.ActionAuditView}, "global", nil)
+
+	// 节点升级任务：target_type=node，target_id=node_id
+	taskID := f.createTaskDirect(t, creatorID, []task.Target{
+		{TargetID: f.nodeID, NodeID: f.nodeID, TargetType: "node", Status: "succeeded"},
+	})
+	_ = taskID
+	sessions := auth.NewSessions(f.pool, time.Hour)
+	mux := http.NewServeMux()
+	NewTasks(task.NewService(task.NewStore(f.pool), f.inv, &tunnel.Hub{}, audit.New(f.pool))).Register(mux, sessions)
+	path := "/api/tasks/" + taskID.String()
+
+	if rec := doJSON(mux, http.MethodGet, path, newTestSession(t, sessions, scopedID), ""); rec.Code != http.StatusForbidden {
+		t.Fatalf("主机范围审计员访问节点任务状态码 = %d，期望 403", rec.Code)
+	}
+	if rec := doJSON(mux, http.MethodGet, path, newTestSession(t, sessions, globalID), ""); rec.Code != http.StatusOK {
+		t.Fatalf("全局审计员访问节点任务状态码 = %d，期望 200", rec.Code)
+	}
+	if rec := doJSON(mux, http.MethodGet, path, newTestSession(t, sessions, adminID), ""); rec.Code != http.StatusOK {
+		t.Fatalf("平台管理员访问节点任务状态码 = %d，期望 200", rec.Code)
 	}
 }
 
