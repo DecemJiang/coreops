@@ -191,7 +191,7 @@ go build -ldflags "-X github.com/coreops/coreops/internal/nodeagent.Version=1.2.
 - **默认空表**：不预置任何启用规则，未配置规则时终端行为与改造前一致；管理员需按环境自行配置。示例正则：`rm\s+-rf\s+/`（`block`）、`reboot`（`confirm`）、`shutdown`（`confirm`）、`mkfs`（`block`）。
 - **匹配位置与生效**：匹配在**中心终端网关**按行缓冲完成（best-effort），仅处理交互式 Web 终端；规则变更对已打开会话的下一行立即生效，无需重开会话或重启中心。`block` 优先于 `confirm`，同动作多规则命中取创建最早的一条展示。
 - **命中阻断**：不向节点转发回车，网关向 shell 发送 Ctrl-C（`\x03`）清掉当前行，页面提示已被阻断，写审计 `terminal.command_blocked`（detail 不含命令文本）。
-- **二次确认**：命中 `confirm` 时网关扣住回车，浏览器弹出确认框（“执行/取消”）；确认期间普通键盘输入被丢弃（窗口调整仍生效）；30 秒未操作自动按拒绝处理。确认后先写 `terminal.command_confirmed` 审计，写库成功才放行命令，审计失败则按拒绝处理、命令不执行；取消或超时发送 Ctrl-C 清行并写 `terminal.command_rejected`（`reason: canceled|timeout`）。
+- **二次确认**：命中 `confirm` 时网关扣住回车，浏览器弹出确认框（“执行/取消”）；确认期间普通键盘输入被丢弃（窗口调整仍生效）；30 秒未操作自动按拒绝处理。确认后先写 `terminal.command_confirmed` 审计，写库成功才放行命令，审计失败则按拒绝处理、命令不执行；取消或超时发送 Ctrl-C 清行并写 `terminal.command_rejected`（`reason: canceled|timeout|audit_failed`，其中确认放行审计失败按拒绝处理并记 `audit_failed`）。
 - **规则不可用时**：规则加载/编译失败按失败关闭处理——回车被阻止、发送 Ctrl-C，页面显示“危险命令规则暂不可用，输入未执行”提示，会话保持可用不中断。
 
 ### 审计查询、导出与验链
@@ -209,7 +209,9 @@ go build -ldflags "-X github.com/coreops/coreops/internal/nodeagent.Version=1.2.
 - **TLS 与反代/WAF**：生产必须成对配置 `COREOPS_TLS_CERT` / `COREOPS_TLS_KEY` 并前置反向代理/WAF 与限流；中心仅暴露 443。
 - **Cookie 安全**：HTTPS 部署确认 `COREOPS_COOKIE_SECURE=true`（或 `auto` 且反代正确传递 TLS 信息），避免明文传输会话 Cookie。
 - **`COREOPS_SECRET_KEY`**：生成并妥善保管 32 字节密钥（`openssl rand -base64 32` 或 64 位 hex）用于监控源 Token 加密；更换密钥会导致已有 Token 无法解密，需在「监控源」页重新录入 Token，并提前规划轮换流程。
-- **节点 CA/凭据密钥保护**：保护 `COREOPS_DATA_DIR/ca` 下的中心 CA 私钥、节点客户端证书与私钥、注册令牌及主机凭据密文；限制数据目录权限并纳入备份与访问审计。
+- **中心 CA 保护**：中心 CA 私钥与证书位于中心 `COREOPS_DATA_DIR/ca`；限制该目录权限与访问，纳入中心数据目录备份并妥善保管（CA 一旦更换，全部已注册节点失联）。
+- **节点身份与凭据密钥保护**：各控制节点的客户端证书、TLS 私钥与凭据解密私钥保存在该节点自身数据目录（`COREOPS_DATA_DIR` 下的 `node.crt`、`node.key`、`enc.key`）；限制节点数据目录权限并纳入节点侧备份与访问审计，丢失或泄露需重新注册节点。
+- **注册令牌与主机凭据密文**：注册令牌仅在创建响应中明文返回一次，PostgreSQL 只保存其哈希（`node_registration_tokens`）；主机凭据密文保存在 PostgreSQL（`host_accounts`），中心不持有明文凭据；二者随 PostgreSQL 备份保护并限制数据库访问权限。
 - **初始管理员与 LDAP 保底**：`COREOPS_BOOTSTRAP_ADMIN_USER/PASSWORD` 仅在 `users` 表为空时创建初始管理员，上线后及时修改密码；启用 LDAP 时保留本地管理员应急登录通道，避免 LDAP 故障导致无法管理。
 - **按环境配置危险命令规则**：默认无启用规则；上线前由平台管理员按业务环境配置 `block`/`confirm` 规则并验证终端行为与审计记录。
 - **审计与录像保留**：确认任务/备份/监控告警保留期配置及磁盘容量；导出重要审计记录归档留存，定期执行“验链”确认哈希链完整。
