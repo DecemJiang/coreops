@@ -6,6 +6,8 @@ package task
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -120,6 +122,67 @@ func TestValidateCreateRequestDeployFiles(t *testing.T) {
 	req.Files = []tunnel.FileSpec{{Path: "/tmp/a", DataB64: "bad"}}
 	if err := validateCreateRequest(&req); !errors.Is(err, ErrInvalid) {
 		t.Fatalf("非法 base64 长度 err = %v, 期望 ErrInvalid", err)
+	}
+}
+
+// TestValidateCreateRequestDeployHashesAndDuplicates 校验未填 sha256 时按内容补齐、大写归一化、
+// 非法摘要与重复目标路径被拒绝
+func TestValidateCreateRequestDeployHashesAndDuplicates(t *testing.T) {
+	newReq := func(files ...tunnel.FileSpec) CreateRequest {
+		return CreateRequest{
+			Kind:     "deploy",
+			Target:   TargetSpec{Tag: "env=prod"},
+			Strategy: Strategy{OnFailure: "continue"},
+			Files:    files,
+		}
+	}
+	digest := sha256.Sum256([]byte("ABC"))
+	want := hex.EncodeToString(digest[:])
+
+	req := newReq(tunnel.FileSpec{Path: "/tmp/a", DataB64: "QUJD"})
+	if err := validateCreateRequest(&req); err != nil {
+		t.Fatalf("未填 sha256 校验失败: %v", err)
+	}
+	if req.Files[0].SHA256 != want {
+		t.Fatalf("计算 sha256 = %q，期望 %q", req.Files[0].SHA256, want)
+	}
+	content, err := encodeContent(req)
+	if err != nil {
+		t.Fatalf("编码任务内容失败: %v", err)
+	}
+	var encoded struct {
+		Files []tunnel.FileSpec `json:"files"`
+	}
+	if err := json.Unmarshal(content, &encoded); err != nil {
+		t.Fatalf("解析任务内容失败: %v", err)
+	}
+	if len(encoded.Files) != 1 || encoded.Files[0].SHA256 != want {
+		t.Fatalf("任务内容未存储计算出的 sha256: %+v", encoded.Files)
+	}
+
+	upper := newReq(tunnel.FileSpec{Path: "/tmp/a", DataB64: "QUJD", SHA256: strings.ToUpper(want)})
+	if err := validateCreateRequest(&upper); err != nil {
+		t.Fatalf("大写 sha256 应被接受: %v", err)
+	}
+	if upper.Files[0].SHA256 != want {
+		t.Fatalf("大写 sha256 未归一化为小写: %q", upper.Files[0].SHA256)
+	}
+
+	bad := newReq(tunnel.FileSpec{Path: "/tmp/a", DataB64: "QUJD", SHA256: "xyz"})
+	if err := validateCreateRequest(&bad); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("非法 sha256 err = %v，期望 ErrInvalid", err)
+	}
+	badHex := newReq(tunnel.FileSpec{Path: "/tmp/a", DataB64: "QUJD", SHA256: strings.Repeat("z", 64)})
+	if err := validateCreateRequest(&badHex); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("非法十六进制 sha256 err = %v，期望 ErrInvalid", err)
+	}
+
+	dup := newReq(
+		tunnel.FileSpec{Path: "/tmp/a", DataB64: "QUJD"},
+		tunnel.FileSpec{Path: "/tmp//a", DataB64: "REVG"},
+	)
+	if err := validateCreateRequest(&dup); !errors.Is(err, ErrInvalid) || !strings.Contains(err.Error(), "文件目标路径重复") {
+		t.Fatalf("重复目标路径 err = %v，期望 ErrInvalid 含「文件目标路径重复」", err)
 	}
 }
 
@@ -633,6 +696,48 @@ func TestRetryReauthorizesAndRejectsInvalid(t *testing.T) {
 	}
 	if _, err := e.svc.Retry(e.ctx, auth.User{ID: e.userID}, uuid.New()); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("不存在的任务 err = %v，期望 ErrNotFound", err)
+	}
+}
+
+// TestCreateExpandsAllTargetsBeyondDefaultLimit 验证按标签展开目标不受列表默认 100 条分页限制
+func TestCreateExpandsAllTargetsBeyondDefaultLimit(t *testing.T) {
+	e := newRollbackTestEnv(t)
+	const total = 120
+	tag := fmt.Sprintf("expand=%d", time.Now().UnixNano())
+	for i := 0; i < total; i++ {
+		host, err := e.inv.CreateHost(e.ctx, inventory.Host{
+			NodeID:  e.nodeID,
+			Name:    fmt.Sprintf("expand-host-%d", i),
+			Address: fmt.Sprintf("10.88.%d.%d", i/250, i%250+1),
+			Port:    22,
+			OS:      "linux",
+			Tags:    map[string]string{"expand": strings.TrimPrefix(tag, "expand=")},
+		})
+		if err != nil {
+			t.Fatalf("创建主机 %d 失败: %v", i, err)
+		}
+		if err := e.inv.UpsertHostAccount(e.ctx, inventory.HostAccount{
+			HostID: host.ID, Alias: "root", Username: "root", AuthType: "password",
+			CredentialCiphertext: []byte{0x01},
+		}); err != nil {
+			t.Fatalf("写入账户 %d 失败: %v", i, err)
+		}
+	}
+	created, err := e.svc.Create(e.ctx, auth.User{ID: e.userID, IsPlatformAdmin: true}, CreateRequest{
+		Kind:     "command",
+		Target:   TargetSpec{Tag: tag},
+		Command:  "echo hi",
+		Strategy: Strategy{OnFailure: "continue"},
+	})
+	if err != nil {
+		t.Fatalf("创建任务失败: %v", err)
+	}
+	targets, err := e.store.Targets(e.ctx, created.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(targets) != total {
+		t.Fatalf("展开目标数 = %d，期望 %d", len(targets), total)
 	}
 }
 

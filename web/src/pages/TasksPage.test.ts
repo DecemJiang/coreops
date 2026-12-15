@@ -91,6 +91,27 @@ describe("TasksPage", () => {
     expect(wrapper.text()).toContain("u-111111")
   })
 
+  it("requests next page with limit/offset", async () => {
+    const page1 = Array.from({ length: 50 }, (_, i) => ({ ...tasks[0], id: `t-${i}` }))
+    vi.mocked(api.get).mockImplementation((path: string) => {
+      if (path === "/api/me") return Promise.resolve({ is_platform_admin: false })
+      if (path === "/api/tasks?limit=50&offset=0") return Promise.resolve(page1)
+      if (path === "/api/tasks?limit=50&offset=50") return Promise.resolve([{ ...tasks[0], id: "t-50" }])
+      return Promise.reject(new Error(`unexpected ${path}`))
+    })
+    const wrapper = mount(TasksPage, { global: { plugins: [ElementPlus] } })
+    await flushPromises()
+
+    const next = wrapper.find("button.next-page")
+    expect(next.exists()).toBe(true)
+    expect(next.attributes("disabled")).toBeUndefined()
+    await next.trigger("click")
+    await flushPromises()
+
+    expect(api.get).toHaveBeenCalledWith("/api/tasks?limit=50&offset=50")
+    expect(wrapper.text()).toContain("第 2 页")
+  })
+
   it("submits node_upgrade payload with package_id and node_ids", async () => {
     vi.mocked(api.get).mockImplementation((path: string) => {
       if (path === "/api/me") return Promise.resolve({ is_platform_admin: true })
@@ -143,7 +164,7 @@ describe("TasksPage", () => {
 describe("TaskNewPage", () => {
   it("submits numeric strategy.batch_size and files array", async () => {
     vi.mocked(api.get).mockImplementation((path: string) => {
-      if (path === "/api/hosts") return Promise.resolve([])
+      if (path.startsWith("/api/hosts")) return Promise.resolve([])
       if (path === "/api/domains") return Promise.resolve([])
       return Promise.reject(new Error(`unexpected ${path}`))
     })
@@ -179,5 +200,54 @@ describe("TaskNewPage", () => {
     expect(typeof body.strategy.timeout_seconds).toBe("number")
     expect(body.strategy.on_failure).toBe("continue")
     expect(pushMock).toHaveBeenCalledWith("/tasks")
+  })
+
+  it("searches hosts and loads more hosts beyond the first 100", async () => {
+    const hostOf = (id: string) => ({
+      id,
+      node_id: "n-1",
+      name: id,
+      address: "10.0.0.1",
+      port: 22,
+      os: "linux",
+      tags: {},
+      ssh_host_key: "",
+      idc: "",
+      rack: "",
+      purpose: "",
+      owner: "",
+      env: "",
+      asset_no: "",
+      cpu_cores: null,
+      mem_mb: null,
+      disk_gb: null,
+      created_at: "2026-12-15T10:00:00Z",
+      updated_at: "2026-12-15T10:00:00Z",
+    })
+    const firstPage = Array.from({ length: 100 }, (_, i) => hostOf(`host-${i}`))
+    vi.mocked(api.get).mockImplementation((path: string) => {
+      if (path === "/api/domains") return Promise.resolve([])
+      if (path.startsWith("/api/hosts")) {
+        const params = new URLSearchParams(path.split("?")[1] ?? "")
+        if (params.get("q") === "web") return Promise.resolve([hostOf("host-web")])
+        if (params.get("offset")) return Promise.resolve([hostOf("host-100")])
+        return Promise.resolve(firstPage)
+      }
+      return Promise.reject(new Error(`unexpected ${path}`))
+    })
+    const wrapper = mount(TaskNewPage, { global: { plugins: [ElementPlus] } })
+    await flushPromises()
+
+    expect(api.get).toHaveBeenCalledWith("/api/hosts?limit=100")
+    const more = wrapper.find("button.host-load-more")
+    expect(more.exists()).toBe(true)
+    await more.trigger("click")
+    await flushPromises()
+    expect(api.get).toHaveBeenCalledWith("/api/hosts?limit=100&offset=100")
+
+    await wrapper.find(".host-search input").setValue("web")
+    await wrapper.find("button.host-search-button").trigger("click")
+    await flushPromises()
+    expect(api.get).toHaveBeenCalledWith("/api/hosts?q=web&limit=100")
   })
 })

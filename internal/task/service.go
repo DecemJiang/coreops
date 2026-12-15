@@ -6,9 +6,13 @@ package task
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"path"
 	"sort"
 	"strings"
 	"time"
@@ -618,28 +622,35 @@ func (s *Service) GetVisible(ctx context.Context, user auth.User, taskID uuid.UU
 	return t, targets, nil
 }
 
-// ListVisible 分页查询当前用户可见的任务
+// ListVisible 分页查询当前用户可见的任务：可见性在 SQL 中先于分页过滤
 func (s *Service) ListVisible(ctx context.Context, user auth.User, limit, offset int) ([]Task, error) {
-	// shortcut: 先按页取任务再逐条内存判权，返回数可能少于 limit；任务量增大后改为 SQL 预过滤
-	all, err := s.store.List(ctx, limit, offset)
+	filter := VisibleTaskFilter{UserID: user.ID, Limit: limit, Offset: offset}
+	if user.IsPlatformAdmin {
+		filter.Global = true
+		return s.store.ListVisible(ctx, filter)
+	}
+	// 一次读取用户授权，先判定全局（平台级）audit:view，deny 优先
+	grants, err := s.inv.ListGrantsForUser(ctx, user.ID)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("查询用户授权: %w", err)
 	}
-	visible := make([]Task, 0, len(all))
-	for _, t := range all {
-		targets, err := s.store.Targets(ctx, t.ID)
+	filter.Global = rbac.Decide(grants, rbac.Request{
+		UserID: user.ID,
+		Action: rbac.ActionAuditView,
+	}).Allowed
+	if !filter.Global && rbac.HasGrantAction(grants, rbac.ActionAuditView) {
+		// 范围授权：逐台复用 rbac.Decide 得到可见主机集合，归档主机也参与以便查看历史任务
+		hosts, err := s.inv.ListHosts(ctx, inventory.HostFilter{IncludeArchived: true, Limit: -1})
 		if err != nil {
-			return nil, err
+			return nil, fmt.Errorf("查询主机列表: %w", err)
 		}
-		ok, err := s.CanView(ctx, user, t, targets)
-		if err != nil {
-			return nil, err
-		}
-		if ok {
-			visible = append(visible, t)
+		for _, host := range hosts {
+			if auditAllowed(grants, user.ID, host) {
+				filter.HostIDs = append(filter.HostIDs, host.ID)
+			}
 		}
 	}
-	return visible, nil
+	return s.store.ListVisible(ctx, filter)
 }
 
 // Output 查询任务指定目标的输出；任务不存在返回 ErrNotFound，无权返回 ErrForbidden，目标不在任务内返回 ErrNotFound
@@ -679,11 +690,20 @@ func validateCreateRequest(req *CreateRequest) error {
 			return fmt.Errorf("%w: deploy 需要至少一个文件", ErrInvalid)
 		}
 		total := 0
-		for _, f := range req.Files {
-			size, ok := decodedBase64Len(f.DataB64)
-			if !ok {
+		dests := make(map[string]struct{}, len(req.Files))
+		for i := range req.Files {
+			f := &req.Files[i]
+			// 同一目标路径只允许出现一次，避免备份覆盖顺序导致回滚恢复中间内容
+			dest := path.Clean(f.Path)
+			if _, dup := dests[dest]; dup {
+				return fmt.Errorf("%w: 文件目标路径重复: %s", ErrInvalid, f.Path)
+			}
+			dests[dest] = struct{}{}
+			data, err := base64.StdEncoding.DecodeString(f.DataB64)
+			if err != nil {
 				return fmt.Errorf("%w: 文件 %q 的 base64 不合法", ErrInvalid, f.Path)
 			}
+			size := len(data)
 			if size > maxFileBytes {
 				return fmt.Errorf("%w: 单文件超过 200 MiB", ErrInvalid)
 			}
@@ -691,6 +711,17 @@ func validateCreateRequest(req *CreateRequest) error {
 			if total > maxFileBytes {
 				return fmt.Errorf("%w: 文件总大小超过 200 MiB", ErrInvalid)
 			}
+			// 未提供 sha256 时按内容计算；提供时统一为小写 64 位十六进制
+			sum := strings.ToLower(f.SHA256)
+			if sum == "" {
+				digest := sha256.Sum256(data)
+				sum = hex.EncodeToString(digest[:])
+			} else if len(sum) != 64 {
+				return fmt.Errorf("%w: 文件 %q 的 sha256 不合法", ErrInvalid, f.Path)
+			} else if _, err := hex.DecodeString(sum); err != nil {
+				return fmt.Errorf("%w: 文件 %q 的 sha256 不合法", ErrInvalid, f.Path)
+			}
+			f.SHA256 = sum
 		}
 	}
 	return nil
@@ -762,7 +793,8 @@ func (s *Service) expandTargets(ctx context.Context, spec TargetSpec) ([]invento
 			hosts = append(hosts, host)
 		}
 	} else {
-		filter := inventory.HostFilter{IncludeArchived: false}
+		// 全量展开目标主机，不受列表接口默认 100 条分页限制
+		filter := inventory.HostFilter{IncludeArchived: false, Limit: -1}
 		if spec.DomainID != "" {
 			id, err := uuid.Parse(spec.DomainID)
 			if err != nil {

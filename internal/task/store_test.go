@@ -305,13 +305,14 @@ func TestSetTargetRunningAndResult(t *testing.T) {
 	}
 }
 
-// TestMarkInterrupted 验证 MarkInterrupted 把 running 任务与目标置为 interrupted
+// TestMarkInterrupted 验证 running 任务的 succeeded/running/pending 目标中非终态目标全部置 interrupted
 func TestMarkInterrupted(t *testing.T) {
 	e := newTaskTestEnv(t)
 	runningTask := e.newTestTask("command", "running")
+	succeededTarget := e.newTestTarget(runningTask.ID, "succeeded")
 	runningTarget := e.newTestTarget(runningTask.ID, "running")
 	pendingTarget := e.newTestTarget(runningTask.ID, "pending")
-	if err := e.store.Create(e.ctx, runningTask, []Target{runningTarget, pendingTarget}); err != nil {
+	if err := e.store.Create(e.ctx, runningTask, []Target{succeededTarget, runningTarget, pendingTarget}); err != nil {
 		t.Fatal(err)
 	}
 	doneTask := e.newTestTask("command", "succeeded")
@@ -320,8 +321,12 @@ func TestMarkInterrupted(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if _, err := e.store.MarkInterrupted(e.ctx); err != nil {
+	n, err := e.store.MarkInterrupted(e.ctx)
+	if err != nil {
 		t.Fatalf("MarkInterrupted 失败: %v", err)
+	}
+	if n < 1 {
+		t.Fatalf("MarkInterrupted 返回 %d，期望至少 1", n)
 	}
 	got, err := e.store.Get(e.ctx, runningTask.ID)
 	if err != nil {
@@ -342,13 +347,23 @@ func TestMarkInterrupted(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, target := range targets {
-		if target.TargetID == runningTarget.TargetID {
-			if target.Status != "interrupted" || target.FinishedAt == nil {
-				t.Fatalf("running 目标应置为 interrupted: %+v", target)
+		switch target.TargetID {
+		case succeededTarget.TargetID:
+			if target.Status != "succeeded" {
+				t.Fatalf("已成功目标不应被改写: %+v", target)
 			}
-		} else if target.Status != "pending" {
-			t.Fatalf("pending 目标不应被改写: %+v", target)
+		case runningTarget.TargetID, pendingTarget.TargetID:
+			if target.Status != "interrupted" || target.FinishedAt == nil {
+				t.Fatalf("非终态目标应置为 interrupted: %+v", target)
+			}
 		}
+	}
+	failed, err := e.store.FailedTargets(e.ctx, runningTask.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(failed) != 2 {
+		t.Fatalf("FailedTargets 数量 = %d，期望 2（running 与 pending 均转 interrupted）", len(failed))
 	}
 }
 

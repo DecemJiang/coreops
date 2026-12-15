@@ -123,9 +123,9 @@ PUT /api/hosts/{id}/accounts/web
 ```
 
 - `kind=command`：顶层 `command` 为要执行的命令，或顶层 `script_b64` 为 base64 脚本（与 `command` 二选一；页面「脚本」即此模式，节点用 `bash -s` 通过 stdin 执行）。
-- `kind=deploy`：顶层 `files` 为 `[{path, data_b64, sha256}]`，`backup=true` 时覆盖前把远端原文件备份到节点 `<DataDir>/backups/<task_id>/<host_id>/`；写入后校验 sha256。原本不存在的目标文件不记入备份清单，回滚不会删除它。
+- `kind=deploy`：顶层 `files` 为 `[{path, data_b64, sha256}]`，`backup=true` 时覆盖前把远端原文件备份到节点 `<DataDir>/backups/<task_id>/<host_id>/`；写入后始终读回校验 sha256（未提供或为空时中心在创建任务时按 `data_b64` 计算并归一化为小写 64 位十六进制，格式非法返回 400）。同一任务内目标路径不得重复，否则返回 400「文件目标路径重复」。原本不存在的目标文件不记入备份清单，回滚不会删除它。
 - 逐台授权：命令/脚本需要目标主机 `host:exec`，文件分发只需 `deploy:run`；无权主机落 `unauthorized` 行。`account_alias` 可指定账户，缺省取主机唯一账户，多账户必须显式指定。
-- 查看：`GET /api/tasks`、`GET /api/tasks/{id}`、`GET /api/tasks/{id}/targets/{hostID}/output`（输出单流上限 1 MiB，超出截断）。创建者、平台管理员、对任一目标有 `audit:view` 的人可查看。
+- 查看：`GET /api/tasks?limit=&offset=`、`GET /api/tasks/{id}`、`GET /api/tasks/{id}/targets/{hostID}/output`（输出单流上限 1 MiB，超出截断）。创建者、平台管理员、对任一目标有 `audit:view` 的人可查看；列表在 SQL 中先按可见性过滤再分页。
 - 重试：`POST /api/tasks/{id}/retry` 为失败的 `command`/`deploy` 任务生成子任务，只重跑 `failed`/`interrupted` 目标。
 - 回滚：`POST /api/tasks/{id}/rollback` 仅用于 `kind=deploy` 且有备份清单的目标，生成新的 `rollback` 任务；节点校验备份路径不越界并校验 sha256 后写回。备份保留默认 7 天（`COREOPS_BACKUP_RETENTION_DAYS`），超期申请回滚返回 400。
 - 任务与输出默认保留 180 天（`COREOPS_TASK_RETENTION_DAYS`），中心启动时与每日自动清理过期终态任务；父任务被清理时，未过期子任务的 `parent_task_id` 置空。
@@ -136,7 +136,7 @@ PUT /api/hosts/{id}/accounts/web
 - 自定义字段定义：`GET /api/cmdb/fields` 需要全局 `cmdb:read`；`POST /api/cmdb/fields`（`{key,label,kind}`，`kind` 为 `text`/`number`/`date`）与 `DELETE /api/cmdb/fields/{key}` 需要全局 `cmdb:manage`；删除只移除定义，历史数据保留但不展示。
 - 检索：`GET /api/hosts?q=&idc=&owner=&env=&purpose=&os=&domain_id=&tag=&include_archived=&limit=&offset=`；`q` 模糊匹配 name/address/owner/purpose/asset_no，其余等值过滤，默认返回 100 条、上限 500。
 - 主机归档：`DELETE /api/hosts/{id}` 写 `archived_at` 并保留会话历史（审计沿用 `host.delete`，detail 含 `archived:true`）；`?include_archived=1` 可查已归档主机，`POST /api/hosts/{id}/restore` 恢复。已归档主机不可开终端、执行任务、写账户或写资产（资产写入返回 409）。
-- CSV 导入：在原有表头外可选 `idc,rack,purpose,owner,env,cpu_cores,mem_mb,disk_gb,asset_no` 列（支持中文别名，如机房、机柜、负责人、环境、资产编号）；导入写资产历史并跳过归档标记。
+- CSV 导入：在原有表头外可选 `idc,rack,purpose,owner,env,cpu_cores,mem_mb,disk_gb,asset_no,ssh_host_key` 列（支持中文别名，如机房、机柜、负责人、环境、资产编号、主机密钥指纹）；资产列导入写资产历史，`ssh_host_key` 须为 `SHA256:<43 位 base64>`（空值保留原指纹），导入不清除归档标记且指纹不写入资产历史。
 - 自定义字段目前只存储与展示，不参与检索。
 
 ### 控制节点升级
@@ -217,7 +217,7 @@ docker run --rm --entrypoint /usr/local/bin/coreops-node `
 
 - **节点升级只支持 systemd 二进制安装**：单元需 `Restart=always` 且节点用户对二进制目录可写；容器化节点不支持在线升级，需通过更新镜像完成。升级替换后运行期崩溃不会自动回退，需上传上一版本包再次发起升级任务人工回滚（自检失败场景才会自动保持原二进制）。
 - **任务输出可能含敏感数据**：输出不做内容脱敏，仅创建者、平台管理员及对目标主机有 `audit:view` 的用户可见；输出单流超过 1 MiB 会截断。
-- **SSH 主机密钥为 TOFU**：首次连接时固定节点观察到的主机指纹，首次连接前若已被劫持会固定攻击者指纹；管理员可通过 `PUT /api/hosts/{id}/host-key` 设置或清除指纹（重装主机后使用），变更写 `host.host_key` 审计。
+- **SSH 主机密钥默认为 TOFU**：任务成功时固定节点观察到的主机指纹，首次连接前若已被劫持会固定攻击者指纹；管理员可通过 `PUT /api/hosts/{id}/host-key` 设置或清除指纹（重装主机后使用），或在 CSV 导入时预置 `ssh_host_key` 列，变更写 `host.host_key` 审计。
 - **CMDB 自定义字段不参与检索**：字段只存储与展示，`GET /api/cmdb/fields` 及字段维护接口要求全局授权（范围授权会收到 403）；主机列表默认 100 条、上限 500，界面分页总数为近似值。
 - 录像与节点备份落本地磁盘；录像在隧道断开后保留在节点本地并在重连注册后整段重传；长期对象存储不在当前范围内。
 - 冒烟测试每次运行会创建新节点与主机，重复运行会在数据库中累积资源；端到端测试需要本地 PostgreSQL + sshd 或 Docker（或通过环境变量指向可用环境）。

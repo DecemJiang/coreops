@@ -681,6 +681,89 @@ func TestImportMapsAssetColumns(t *testing.T) {
 	}
 }
 
+// TestImportSSHHostKey 集成：导入写入 ssh_host_key、空值不覆盖已有指纹、不改变归档且不写资产历史
+func TestImportSSHHostKey(t *testing.T) {
+	ctx, pool := integrationPool(t)
+	store := inventory.NewPGStore(pool)
+	suffix := fmt.Sprintf("%d", time.Now().UnixNano())
+	site, err := store.CreateSite(ctx, "导入指纹测试站点-"+suffix, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	node, err := store.CreateNode(ctx, site.ID, "导入指纹测试节点-"+suffix)
+	if err != nil {
+		t.Fatal(err)
+	}
+	host, err := store.CreateHost(ctx, inventory.Host{
+		NodeID: node.ID, Name: "fp-" + suffix, Address: "10.9.4.1", Port: 22, OS: "linux",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.ArchiveHost(ctx, host.ID); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		b := context.Background()
+		pool.Exec(b, `delete from asset_history where host_id = $1`, host.ID)
+		pool.Exec(b, `delete from hosts where node_id = $1`, node.ID)
+		pool.Exec(b, `delete from nodes where id = $1`, node.ID)
+		pool.Exec(b, `delete from sites where id = $1`, site.ID)
+	})
+
+	sessions := auth.NewSessions(pool, time.Hour)
+	mux := http.NewServeMux()
+	NewInventory(store, audit.New(pool)).Register(mux, sessions)
+	cookie := newTestSession(t, sessions, insertTestUser(t, pool, true))
+	fp := "SHA256:" + strings.Repeat("B", 43)
+	csv := "name,address,port,os,node,domain,tags,ssh_host_key\n" +
+		fmt.Sprintf("fp-%s,10.9.4.1,22,linux,导入指纹测试节点-%s,,,%s\n", suffix, suffix, fp)
+	rec := doMultipart(mux, "/api/hosts/import", cookie, "file", "hosts.csv", csv)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("导入状态码 = %d，响应 %s", rec.Code, rec.Body.String())
+	}
+	got, err := store.GetHost(ctx, host.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.SSHHostKey != fp || got.ArchivedAt == nil {
+		t.Fatalf("导入应写入指纹且保留归档: key=%q archived=%v", got.SSHHostKey, got.ArchivedAt)
+	}
+	var historyCount int
+	if err := pool.QueryRow(ctx, `select count(*) from asset_history where host_id = $1`, host.ID).Scan(&historyCount); err != nil {
+		t.Fatal(err)
+	}
+	if historyCount != 0 {
+		t.Fatalf("导入 ssh_host_key 不应写资产历史，实际 %d 条", historyCount)
+	}
+
+	// 再次导入但不提供指纹：已有指纹保持不变
+	csvEmpty := "name,address,port,os,node,domain,tags,ssh_host_key\n" +
+		fmt.Sprintf("fp-%s,10.9.4.1,22,linux,导入指纹测试节点-%s,,,\n", suffix, suffix)
+	rec = doMultipart(mux, "/api/hosts/import", cookie, "file", "hosts.csv", csvEmpty)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("二次导入状态码 = %d，响应 %s", rec.Code, rec.Body.String())
+	}
+	got, err = store.GetHost(ctx, host.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.SSHHostKey != fp {
+		t.Fatalf("空指纹导入不应清除已有指纹: %q", got.SSHHostKey)
+	}
+
+	// 非法指纹返回 400 并指出行号
+	csvBad := "name,address,port,os,node,domain,tags,ssh_host_key\n" +
+		fmt.Sprintf("bad-%s,10.9.4.2,22,linux,导入指纹测试节点-%s,,,bad-fp\n", suffix, suffix)
+	rec = doMultipart(mux, "/api/hosts/import", cookie, "file", "hosts.csv", csvBad)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("非法指纹状态码 = %d，期望 400，响应 %s", rec.Code, rec.Body.String())
+	}
+	if !strings.Contains(rec.Body.String(), "第 2 行") {
+		t.Fatalf("非法指纹错误应包含行号: %s", rec.Body.String())
+	}
+}
+
 // TestImportRejectsInvalidNumericAsset 集成：资产数值列非法返回 400 并指出行号
 func TestImportRejectsInvalidNumericAsset(t *testing.T) {
 	ctx, pool := integrationPool(t)

@@ -14,6 +14,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -116,6 +117,56 @@ func TestDeployBacksUpExistingAndSkipsMissing(t *testing.T) {
 	}
 	if string(saved) != "old-a" {
 		t.Fatalf("备份内容 = %q，期望 old-a", saved)
+	}
+}
+
+// TestDeployRejectsDuplicateDestWithoutWriting 验证重复目标路径在写入前被拒绝，原文件不变
+func TestDeployRejectsDuplicateDestWithoutWriting(t *testing.T) {
+	const password = "deploy-secret"
+	host, port, fp := startSFTPTestServer(t, password)
+	agent, pub := newDeployAgent(t)
+
+	dir := filepath.ToSlash(t.TempDir())
+	aPath := dir + "/a"
+	if err := os.WriteFile(aPath, []byte("old-a"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	files := []tunnel.FileSpec{fileSpec(aPath, "new-a"), fileSpec(aPath, "new-b")}
+	res := runCommand(t, agent, pub, encodeDeployDispatch(t, pub, "req-dup", "task-1", "host-1", host, port, password, fp, files, true))
+	if res.Status != "failed" {
+		t.Fatalf("status = %q，期望 failed", res.Status)
+	}
+	if got, _ := os.ReadFile(aPath); string(got) != "old-a" {
+		t.Fatalf("重复路径不应写入目标，实际 %q", got)
+	}
+	if len(res.Backup) != 0 {
+		t.Fatalf("重复路径不应产生备份条目: %+v", res.Backup)
+	}
+}
+
+// TestDeployEmptySHA256ComputesAndVerifies 验证未提供 sha256 时按内容计算并完成读回校验
+func TestDeployEmptySHA256ComputesAndVerifies(t *testing.T) {
+	const password = "deploy-secret"
+	host, port, fp := startSFTPTestServer(t, password)
+	agent, pub := newDeployAgent(t)
+
+	dir := filepath.ToSlash(t.TempDir())
+	aPath := dir + "/a"
+	spec := fileSpec(aPath, "new-a")
+	spec.SHA256 = ""
+	res := runCommand(t, agent, pub, encodeDeployDispatch(t, pub, "req-empty-sha", "task-1", "host-1", host, port, password, fp, []tunnel.FileSpec{spec}, false))
+	if res.Status != "succeeded" {
+		t.Fatalf("status = %q error=%q，期望 succeeded", res.Status, res.Error)
+	}
+	if got, _ := os.ReadFile(aPath); string(got) != "new-a" {
+		t.Fatalf("a 内容 = %q，期望 new-a", got)
+	}
+	// 大写 sha256 也应接受并校验通过
+	upper := fileSpec(aPath, "new-b")
+	upper.SHA256 = strings.ToUpper(upper.SHA256)
+	res = runCommand(t, agent, pub, encodeDeployDispatch(t, pub, "req-upper-sha", "task-1", "host-1", host, port, password, fp, []tunnel.FileSpec{upper}, false))
+	if res.Status != "succeeded" {
+		t.Fatalf("大写 sha256 status = %q error=%q，期望 succeeded", res.Status, res.Error)
 	}
 }
 

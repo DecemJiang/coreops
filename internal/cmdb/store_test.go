@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/coreops/coreops/internal/db"
@@ -263,6 +264,81 @@ func TestSaveAssetMergesCustomFields(t *testing.T) {
 	}
 	if cx["old"] != "1" || cx["new"] != "3" {
 		t.Fatalf("custom.x 变更格式不符: %#v", cx)
+	}
+}
+
+// TestApplyAssetPatchMergesConcurrentFieldsAndAuditAbort 验证补丁式更新在锁内只覆盖提交字段，
+// 并发编辑不同字段互不覆盖、历史与审计字段名一致，且审计失败回滚整笔更新
+func TestApplyAssetPatchMergesConcurrentFieldsAndAuditAbort(t *testing.T) {
+	env := newCMDBTestEnv(t)
+	actor := env.userID
+
+	// 两份补丁基于同一旧状态构造，分别修改不同固定字段与不同自定义字段
+	var lastAuditFields []string
+	audit := func(_ context.Context, _ pgx.Tx, changed []string) error {
+		lastAuditFields = append([]string(nil), changed...)
+		return nil
+	}
+	if err := env.store.ApplyAssetPatch(env.ctx, env.hostID, AssetPatch{
+		Text:   map[string]string{"owner": "alice"},
+		Custom: map[string]any{"x": "1"},
+	}, &actor, audit); err != nil {
+		t.Fatalf("补丁 1 失败: %v", err)
+	}
+	if len(lastAuditFields) != 2 || lastAuditFields[0] != "custom.x" || lastAuditFields[1] != "owner" {
+		t.Fatalf("补丁 1 审计字段 = %v，期望 [custom.x owner]", lastAuditFields)
+	}
+	if err := env.store.ApplyAssetPatch(env.ctx, env.hostID, AssetPatch{
+		Text:   map[string]string{"idc": "idc-a"},
+		Custom: map[string]any{"y": "2"},
+	}, &actor, audit); err != nil {
+		t.Fatalf("补丁 2 失败: %v", err)
+	}
+	if len(lastAuditFields) != 2 || lastAuditFields[0] != "custom.y" || lastAuditFields[1] != "idc" {
+		t.Fatalf("补丁 2 审计字段 = %v，期望 [custom.y idc]", lastAuditFields)
+	}
+	got, err := env.store.Asset(env.ctx, env.hostID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Owner != "alice" || got.IDC != "idc-a" || got.Custom["x"] != "1" || got.Custom["y"] != "2" {
+		t.Fatalf("并发字段未同时保留: %+v", got)
+	}
+	hist, err := env.store.History(env.ctx, env.hostID, 50)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(hist) != 2 {
+		t.Fatalf("历史条数 = %d，期望 2", len(hist))
+	}
+	latest := decodeChanges(t, hist[0].Changes)
+	if _, ok := latest["idc"]; !ok || len(latest) != 2 {
+		t.Fatalf("最新历史应只含本次提交字段: %#v", hist[0].Changes)
+	}
+	if _, ok := latest["custom.y"]; !ok {
+		t.Fatalf("最新历史缺少 custom.y: %#v", hist[0].Changes)
+	}
+
+	// 审计失败：整笔回滚，资产与历史均不变
+	auditErr := errors.New("audit down")
+	if err := env.store.ApplyAssetPatch(env.ctx, env.hostID, AssetPatch{
+		Text: map[string]string{"owner": "bob"},
+	}, &actor, func(context.Context, pgx.Tx, []string) error { return auditErr }); !errors.Is(err, auditErr) {
+		t.Fatalf("审计失败 err = %v，期望 %v", err, auditErr)
+	}
+	got, err = env.store.Asset(env.ctx, env.hostID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Owner != "alice" {
+		t.Fatalf("审计失败后资产不应变更: owner=%q", got.Owner)
+	}
+	hist, err = env.store.History(env.ctx, env.hostID, 50)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(hist) != 2 {
+		t.Fatalf("审计失败后不应新增历史，实际 %d", len(hist))
 	}
 }
 

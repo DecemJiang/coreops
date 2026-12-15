@@ -105,6 +105,48 @@ func TestParseHostCSVAssetHeaderAliases(t *testing.T) {
 	}
 }
 
+// TestParseHostCSVSSHHostKey 校验可选 ssh_host_key 列中英文别名与格式校验
+func TestParseHostCSVSSHHostKey(t *testing.T) {
+	fp := "SHA256:" + strings.Repeat("A", 43)
+	in := "name,address,port,os,node,domain,tags,ssh_host_key\n" +
+		"web-1,10.0.0.5,22,linux,node-a,order,env=prod," + fp + "\n" +
+		"web-2,10.0.0.6,22,linux,node-a,order,env=prod,\n"
+	rows, err := ParseHostCSV(strings.NewReader(in))
+	if err != nil {
+		t.Fatalf("解析失败: %v", err)
+	}
+	if len(rows) != 2 || rows[0].SSHHostKey != fp || rows[1].SSHHostKey != "" {
+		t.Fatalf("ssh_host_key 解析不符: %+v", rows)
+	}
+
+	cnIn := "name,address,port,os,node,domain,tags,主机密钥指纹\n" +
+		"web-1,10.0.0.5,22,linux,node-a,order,env=prod," + fp + "\n"
+	cnRows, err := ParseHostCSV(strings.NewReader(cnIn))
+	if err != nil {
+		t.Fatalf("中文别名解析失败: %v", err)
+	}
+	if len(cnRows) != 1 || cnRows[0].SSHHostKey != fp {
+		t.Fatalf("中文别名 ssh_host_key 解析不符: %+v", cnRows)
+	}
+}
+
+// TestParseHostCSVRejectsInvalidSSHHostKey 校验 ssh_host_key 格式非法时返回带行号的 ErrInvalid
+func TestParseHostCSVRejectsInvalidSSHHostKey(t *testing.T) {
+	in := "name,address,port,os,node,domain,tags,ssh_host_key\n" +
+		"web-1,10.0.0.5,22,linux,node-a,order,,\n" +
+		"web-2,10.0.0.6,22,linux,node-a,order,,sha256:bad\n"
+	rows, err := ParseHostCSV(strings.NewReader(in))
+	if !errors.Is(err, ErrInvalid) {
+		t.Fatalf("err = %v，期望 ErrInvalid", err)
+	}
+	if rows != nil {
+		t.Fatalf("格式失败不应返回部分行: %+v", rows)
+	}
+	if !strings.Contains(err.Error(), "第 3 行") || !strings.Contains(err.Error(), "ssh_host_key") {
+		t.Fatalf("错误应包含行号与列名: %v", err)
+	}
+}
+
 // TestParseHostCSVRejectsInvalidNumericAsset 校验资产数值列解析失败时返回带行号的 ErrInvalid
 func TestParseHostCSVRejectsInvalidNumericAsset(t *testing.T) {
 	in := "name,address,port,os,node,domain,tags,cpu_cores\n" +

@@ -424,6 +424,92 @@ func TestSchedulerExecutesTargetAndPinsHostKey(t *testing.T) {
 	}
 }
 
+// TestSchedulerFailedResultDoesNotPinHostKey 验证失败结果即使携带 observed_host_key 也不写审计、不固定指纹
+func TestSchedulerFailedResultDoesNotPinHostKey(t *testing.T) {
+	e := newSchedulerTestEnv(t)
+	hub := tunnel.NewHub()
+	hostID := uuid.New()
+	e.createHost(t, hostID, "10.0.0.8")
+
+	attachFakeNode(t, hub, e.nodeID, func(env tunnel.Envelope) *tunnel.Envelope {
+		var req tunnel.CommandDispatch
+		if err := json.Unmarshal(env.Payload, &req); err != nil {
+			t.Errorf("解析 dispatch 失败: %v", err)
+			return nil
+		}
+		res := tunnel.CommandResult{
+			TaskID:          req.TaskID,
+			HostID:          req.HostID,
+			Status:          "failed",
+			ExitCode:        1,
+			Error:           "boom",
+			ObservedHostKey: "SHA256:failed-observed",
+		}
+		payload, _ := json.Marshal(res)
+		return &tunnel.Envelope{Type: tunnel.TypeCommandResult, ID: env.ID, Payload: payload}
+	})
+
+	task := e.createTask(t, []uuid.UUID{hostID}, Strategy{
+		BatchSize: 10, Concurrency: 2, OnFailure: "continue", TimeoutSeconds: 5,
+	})
+	startScheduler(t, e, hub)
+	got := e.waitTaskTerminal(t, task.ID)
+	if got.Status != "failed" {
+		t.Fatalf("任务状态 = %q，期望 failed", got.Status)
+	}
+	host, err := e.inv.GetHost(e.ctx, hostID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if host.SSHHostKey != "" {
+		t.Fatalf("失败结果不应固定主机指纹，实际 %q", host.SSHHostKey)
+	}
+	var auditCount int
+	if err := e.pool.QueryRow(e.ctx,
+		`select count(*) from audit_logs where action = 'host.host_key' and target_id = $1`, hostID.String(),
+	).Scan(&auditCount); err != nil {
+		t.Fatal(err)
+	}
+	if auditCount != 0 {
+		t.Fatalf("失败结果不应写 host.host_key 审计，实际 %d 条", auditCount)
+	}
+}
+
+// TestSchedulerArchivedHostFailsWithoutDispatch 验证任务创建后归档的主机在下发前被判失败且不发帧
+func TestSchedulerArchivedHostFailsWithoutDispatch(t *testing.T) {
+	e := newSchedulerTestEnv(t)
+	hub := tunnel.NewHub()
+	hostID := uuid.New()
+	e.createHost(t, hostID, "10.0.0.10")
+	fn := attachFakeNode(t, hub, e.nodeID, func(env tunnel.Envelope) *tunnel.Envelope {
+		res := tunnel.CommandResult{Status: "succeeded"}
+		payload, _ := json.Marshal(res)
+		return &tunnel.Envelope{Type: tunnel.TypeCommandResult, ID: env.ID, Payload: payload}
+	})
+
+	task := e.createTask(t, []uuid.UUID{hostID}, Strategy{
+		BatchSize: 10, Concurrency: 2, OnFailure: "continue", TimeoutSeconds: 5,
+	})
+	if err := e.inv.ArchiveHost(e.ctx, hostID); err != nil {
+		t.Fatal(err)
+	}
+	startScheduler(t, e, hub)
+	got := e.waitTaskTerminal(t, task.ID)
+	if got.Status != "failed" {
+		t.Fatalf("任务状态 = %q，期望 failed", got.Status)
+	}
+	targets, err := e.store.Targets(e.ctx, task.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(targets) != 1 || targets[0].Status != "failed" || targets[0].ErrorMessage != "主机已归档" {
+		t.Fatalf("归档主机目标结果不符: %+v", targets)
+	}
+	if frames := fn.received(); len(frames) != 0 {
+		t.Fatalf("归档主机不应收到下发帧，实际 %d 条", len(frames))
+	}
+}
+
 // TestSchedulerRollbackDispatchCarriesBackups 校验回滚任务按目标备份清单下发 rollback 载荷且不携带文件/命令
 func TestSchedulerRollbackDispatchCarriesBackups(t *testing.T) {
 	e := newSchedulerTestEnv(t)

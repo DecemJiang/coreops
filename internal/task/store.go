@@ -200,6 +200,49 @@ func (s *Store) List(ctx context.Context, limit, offset int) ([]Task, error) {
 	return tasks, rows.Err()
 }
 
+// VisibleTaskFilter 可见任务查询条件；Global 为 true 时返回全部，否则匹配创建者或主机目标可见集合
+type VisibleTaskFilter struct {
+	UserID uuid.UUID
+	Global bool
+	// HostIDs 用户有权 audit:view 的主机集合（已按 deny 优先判定）
+	HostIDs []uuid.UUID
+	Limit   int
+	Offset  int
+}
+
+// ListVisible 在 SQL 中先按可见性过滤再分页，避免先全局分页再内存过滤导致漏项与偏移错位
+func (s *Store) ListVisible(ctx context.Context, f VisibleTaskFilter) ([]Task, error) {
+	hostIDs := f.HostIDs
+	if hostIDs == nil {
+		hostIDs = []uuid.UUID{}
+	}
+	rows, err := s.pool.Query(ctx,
+		`select `+taskColumns+` from tasks t
+		 where t.created_by = $1
+		    or $2::bool
+		    or exists (
+		        select 1 from task_targets tt
+		        where tt.task_id = t.id and tt.target_type = 'host' and tt.target_id = any($3::uuid[])
+		    )
+		 order by t.created_at desc, t.id desc limit $4 offset $5`,
+		f.UserID, f.Global, hostIDs, f.Limit, f.Offset,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("查询可见任务列表: %w", err)
+	}
+	defer rows.Close()
+
+	tasks := make([]Task, 0)
+	for rows.Next() {
+		t, err := scanTask(rows)
+		if err != nil {
+			return nil, fmt.Errorf("扫描任务: %w", err)
+		}
+		tasks = append(tasks, t)
+	}
+	return tasks, rows.Err()
+}
+
 // Targets 列出任务的逐台目标
 func (s *Store) Targets(ctx context.Context, taskID uuid.UUID) ([]Target, error) {
 	rows, err := s.pool.Query(ctx,
@@ -290,7 +333,8 @@ func (s *Store) SkipPendingTargets(ctx context.Context, taskID uuid.UUID) error 
 	return nil
 }
 
-// MarkInterrupted 在同一事务中把 running 任务与 running 目标置为 interrupted，返回受影响的任务数
+// MarkInterrupted 在同一事务中把 running 任务的 pending/running 目标与其自身置为 interrupted，
+// 返回受影响的任务数；pending 目标一并置中断以便重试覆盖，不留下任务终态后仍 pending 的目标
 func (s *Store) MarkInterrupted(ctx context.Context) (int64, error) {
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
@@ -298,14 +342,17 @@ func (s *Store) MarkInterrupted(ctx context.Context) (int64, error) {
 	}
 	defer tx.Rollback(ctx) // 已提交时回滚为空操作
 
+	// 先按 running 任务集合处理目标，再更新任务状态，避免更新后无法筛选
+	if _, err := tx.Exec(ctx,
+		`update task_targets set status = 'interrupted', finished_at = now()
+		 where status in ('pending', 'running')
+		   and task_id in (select id from tasks where status = 'running')`); err != nil {
+		return 0, fmt.Errorf("中断运行中目标: %w", err)
+	}
 	taskTag, err := tx.Exec(ctx,
 		`update tasks set status = 'interrupted', finished_at = now() where status = 'running'`)
 	if err != nil {
 		return 0, fmt.Errorf("中断运行中任务: %w", err)
-	}
-	if _, err := tx.Exec(ctx,
-		`update task_targets set status = 'interrupted', finished_at = now() where status = 'running'`); err != nil {
-		return 0, fmt.Errorf("中断运行中目标: %w", err)
 	}
 	if err := tx.Commit(ctx); err != nil {
 		return 0, fmt.Errorf("提交中断恢复事务: %w", err)

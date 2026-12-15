@@ -170,13 +170,13 @@ task_targets (
 3. 调度器取 `pending` 任务：按 `node_id` 分组，组内按 `batch_size`（默认 10）分批，批内并发 `concurrency`（默认 10，上限 50）；一批完成后才发下一批。
 4. 每台目标：`Peer.Request(command_dispatch, timeout+10s)`；节点执行完回 `command_result`。节点离线→直接 `failed`（`节点离线`）。
 5. 汇总状态：有失败且 `on_failure=stop` → 余下 `pending` 改 `skipped`，任务 `partial`；否则跑完按成功/失败置 `succeeded`/`failed`/`partial`。写审计 `task.finish`（detail：各状态计数）。
-6. 进程重启：启动时把 `running` 任务与目标置 `interrupted`；不自动续跑。
+6. 进程重启：启动时把 `running` 任务及其 `pending`/`running` 目标置 `interrupted`（已有终态目标不变），使中断目标可被重试；不自动续跑。
 
 ### 7.3 节点执行语义
 
 - `command`：`sshx.Dial` → `session.Run(cmd)`，stdout/stderr 分流读取，单流 1 MiB 截断；退出码来自 `*ssh.ExitError`，非零退出码仍算执行完成（状态 `failed`，带输出）。
 - `script`：内容 base64 在任务里，节点用 `bash -s` 通过 stdin 执行，不落临时文件。
-- `deploy`：逐文件 SFTP 写入（复用 `nodeagent/sftp.go` 的写路径），写入前若 `backup=true` 且目标存在，复制到 `<DataDir>/backups/<task_id>/<host_id>/<占位序号>-<basename>` 并在回执的 `backup` 清单里写 `{dest, backup, sha256}`（目标绝对路径、备份相对路径、目标原文件校验和）。校验新文件 sha256 一致才算成功。任一文件失败→该主机失败；已写入的其他文件不动，备份清单照常返回（可据此回滚）。
+- `deploy`：逐文件 SFTP 写入（复用 `nodeagent/sftp.go` 的写路径），同一任务目标路径不得重复（中心 400、节点写入前拒绝），未提供 sha256 时按内容计算并归一化为小写。写入前若 `backup=true` 且目标存在，复制到 `<DataDir>/backups/<task_id>/<host_id>/<占位序号>-<basename>` 并在回执的 `backup` 清单里写 `{dest, backup, sha256}`（目标绝对路径、备份相对路径、目标原文件校验和）。写入后始终读回校验新文件 sha256 一致才算成功。任一文件失败→该主机失败；已写入的其他文件不动，备份清单照常返回（可据此回滚）。
   - 目标文件原本不存在时清单不记该文件；回滚不会删除"原来不存在"的文件（避免误删），只覆盖有备份的文件。
 - 超时：中心给每台目标 context 超时（默认 300s，可配），节点侧同样以该值取消 SSH 会话。
 - 节点不重试、不缓存结果：同一 `(task_id, target_id)` 只执行一次。重试在中心生成新任务（`parent_task_id` 指向原任务，只包含 `failed`/`interrupted` 目标）。
@@ -218,7 +218,7 @@ asset_history(id bigserial pk, host_id uuid not null references hosts(id), actor
 - `PUT /api/hosts/{id}/assets` 对已归档主机返回 409（与账户写入一致）。
 - `GET /api/cmdb/fields` 要求全局 `cmdb:read`；`POST /api/cmdb/fields` / `DELETE /api/cmdb/fields/{key}` 要求全局 `cmdb:manage`（`GET` 亦要求全局授权，范围授权不匹配）。自定义字段定义写 `cmdb.field.create`/`cmdb.field.delete` 审计，先写审计再落库；删除字段只从定义里移除，历史数据保留在 `host_assets.data` 中不展示。
 - 检索：`GET /api/hosts?q=&idc=&owner=&env=&purpose=&os=&domain_id=&tag=&include_archived=`。`q` 对 name/address/owner/purpose/asset_no 做 `ILIKE`；其余等值。结果按 `updated_at desc` 排序，默认 100 条、`limit/offset` 分页。不引入 pg_trgm。
-- 导入：CSV 表头识别新增固定字段（`idc,rack,purpose,owner,env,cpu_cores,mem_mb,disk_gb,asset_no`），可选列；导入写 `asset_history`（actor 为导入人）。
+- 导入：CSV 表头识别新增固定字段（`idc,rack,purpose,owner,env,cpu_cores,mem_mb,disk_gb,asset_no,ssh_host_key`），可选列；资产字段写 `asset_history`（actor 为导入人），`ssh_host_key` 校验 `SHA256:<43 位 base64>` 格式后直接写主机指纹，不计入资产历史且不改变归档标记。
 
 ### 8.3 页面
 

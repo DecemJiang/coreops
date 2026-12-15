@@ -344,6 +344,10 @@ func (s *Scheduler) dispatch(ctx context.Context, t Task, target Target) Target 
 	if err != nil {
 		return fail("查询主机失败")
 	}
+	// 任务创建后主机可能被归档，执行前再检查一次，已归档主机不再下发指令
+	if host.ArchivedAt != nil {
+		return fail("主机已归档")
+	}
 	account, err := s.inv.GetHostAccount(ctx, host.ID, target.AccountAlias)
 	if err != nil {
 		return fail("查询主机账户失败")
@@ -369,10 +373,6 @@ func (s *Scheduler) dispatch(ctx context.Context, t Task, target Target) Target 
 	var rr tunnel.CommandResult
 	if err := json.Unmarshal(resp.Payload, &rr); err != nil {
 		return fail("解析节点结果失败")
-	}
-	// TOFU：主机未固定指纹时回写节点观察值；失败只记日志，不影响目标结果
-	if rr.ObservedHostKey != "" && host.SSHHostKey == "" {
-		s.pinHostKey(ctx, host.ID, rr.ObservedHostKey)
 	}
 
 	stdout, err := decodeOutput(rr.StdoutB64)
@@ -403,6 +403,10 @@ func (s *Scheduler) dispatch(ctx context.Context, t Task, target Target) Target 
 		if result.ErrorMessage == "" {
 			result.ErrorMessage = "执行失败"
 		}
+	}
+	// TOFU：仅在任务成功后回写节点观察到的主机指纹；失败结果不固定，避免污染可信指纹
+	if result.Status == "succeeded" && rr.ObservedHostKey != "" && host.SSHHostKey == "" {
+		s.pinHostKey(ctx, host.ID, rr.ObservedHostKey)
 	}
 	return result
 }

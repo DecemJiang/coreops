@@ -10,6 +10,8 @@ import { createTask, type TaskCreateRequest, type TaskFileSpec } from "../api/ta
 
 // 单个及全部文件大小上限，与后端 200 MiB 限制一致
 const MAX_FILE_BYTES = 200 * 1024 * 1024
+// 主机下拉每页数量，配合搜索与加载更多覆盖全部主机
+const HOST_PAGE_SIZE = 100
 
 /** Domain 业务域元信息，与后端 inventory.Domain JSON 对应 */
 interface Domain {
@@ -26,6 +28,9 @@ interface DeployFile {
 const router = useRouter()
 
 const hosts = ref<Host[]>([])
+const hostSearch = ref("")
+const hostLoading = ref(false)
+const hostHasMore = ref(false)
 const domains = ref<Domain[]>([])
 
 const targetType = ref<"hosts" | "domain" | "tag" | "node">("hosts")
@@ -49,14 +54,37 @@ const timeoutSeconds = ref(300)
 const submitting = ref(false)
 const errorText = ref("")
 
+// loadHosts 按搜索词分页加载主机；reset 为 true 时从第一页重新加载
+async function loadHosts(reset: boolean) {
+  if (hostLoading.value) return
+  hostLoading.value = true
+  try {
+    const list = await listHosts({
+      q: hostSearch.value.trim() || undefined,
+      limit: HOST_PAGE_SIZE,
+      offset: reset ? undefined : hosts.value.length || undefined,
+    })
+    if (reset) {
+      hosts.value = list
+    } else {
+      const known = new Set(hosts.value.map((h) => h.id))
+      hosts.value = [...hosts.value, ...list.filter((h) => !known.has(h.id))]
+    }
+    hostHasMore.value = list.length === HOST_PAGE_SIZE
+  } catch {
+    if (reset) hosts.value = []
+  } finally {
+    hostLoading.value = false
+  }
+}
+
 // loadOptions 加载主机与业务域下拉数据；失败不阻塞手工输入目标
 async function loadOptions() {
   try {
-    const [hostList, domainList] = await Promise.all([
-      listHosts(),
+    const [, domainList] = await Promise.all([
+      loadHosts(true),
       api.get<Domain[]>("/api/domains"),
     ])
-    hosts.value = hostList
     domains.value = domainList
   } catch {
     // 下拉数据加载失败时仍可按标签/节点/手工主机 ID 提交
@@ -174,7 +202,7 @@ async function submit() {
     if (contentType.value === "deploy") {
       for (const item of deployFiles.value) {
         if (!item.file) continue
-        // shortcut: 暂不在浏览器计算 sha256，后端对空值跳过校验；校验需求增强时用 WebCrypto 补齐
+        // 留空由中心在创建任务时按 data_b64 计算 sha256，节点写入后校验
         files.push({ path: item.path.trim(), data_b64: await readBase64(item.file), sha256: "" })
       }
     }
@@ -225,9 +253,25 @@ onMounted(loadOptions)
         </el-form-item>
 
         <el-form-item v-if="targetType === 'hosts'" label="目标主机">
-          <el-select v-model="hostIds" multiple filterable placeholder="选择主机" class="full">
-            <el-option v-for="h in hosts" :key="h.id" :label="`${h.name} (${h.address})`" :value="h.id" />
-          </el-select>
+          <div class="host-picker full">
+            <div class="host-search-row">
+              <el-input
+                v-model="hostSearch"
+                placeholder="按名称/地址/负责人等搜索主机"
+                clearable
+                class="host-search"
+                @keyup.enter="loadHosts(true)"
+                @clear="loadHosts(true)"
+              />
+              <el-button class="host-search-button" :loading="hostLoading" @click="loadHosts(true)">搜索</el-button>
+            </div>
+            <el-select v-model="hostIds" multiple filterable placeholder="选择主机" class="full">
+              <el-option v-for="h in hosts" :key="h.id" :label="`${h.name} (${h.address})`" :value="h.id" />
+            </el-select>
+            <el-button v-if="hostHasMore" link type="primary" class="host-load-more" @click="loadHosts(false)">
+              加载更多主机
+            </el-button>
+          </div>
         </el-form-item>
         <el-form-item v-else-if="targetType === 'domain'" label="业务域">
           <el-select v-model="domainId" placeholder="选择业务域" class="full">
@@ -330,5 +374,14 @@ onMounted(loadOptions)
 .hint {
   margin-left: 8px;
   color: var(--el-text-color-secondary);
+}
+.host-picker {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.host-search-row {
+  display: flex;
+  gap: 8px;
 }
 </style>

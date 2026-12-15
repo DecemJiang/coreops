@@ -156,20 +156,24 @@ func (s *PGStore) ListHosts(ctx context.Context, f HostFilter) ([]Host, error) {
 	args = append(args, f.IncludeArchived)
 	where = append(where, fmt.Sprintf("($%d::bool or archived_at is null)", len(args)))
 
-	limit := f.Limit
-	if limit <= 0 {
-		limit = 100
-	}
-	offset := f.Offset
-	if offset < 0 {
-		offset = 0
-	}
-	args = append(args, limit, offset)
 	query := `select ` + hostColumns + ` from hosts`
 	if len(where) > 0 {
 		query += ` where ` + strings.Join(where, " and ")
 	}
-	query += fmt.Sprintf(" order by updated_at desc, id limit $%d offset $%d", len(args)-1, len(args))
+	query += ` order by updated_at desc, id`
+	// Limit < 0 为内部全量查询（如任务目标展开），跳过分页；其余缺省 100 条
+	if f.Limit >= 0 {
+		limit := f.Limit
+		if limit == 0 {
+			limit = 100
+		}
+		offset := f.Offset
+		if offset < 0 {
+			offset = 0
+		}
+		args = append(args, limit, offset)
+		query += fmt.Sprintf(" limit $%d offset $%d", len(args)-1, len(args))
+	}
 
 	rows, err := s.pool.Query(ctx, query, args...)
 	if err != nil {
@@ -272,13 +276,15 @@ func (s *PGStore) UpsertHost(ctx context.Context, h Host, actorID uuid.UUID) (Ho
 
 	var id uuid.UUID
 	err = tx.QueryRow(ctx,
-		`insert into hosts (node_id, name, address, port, os, domain_id, tags)
-		 values ($1, $2, $3, $4, $5, $6, $7::jsonb)
+		`insert into hosts (node_id, name, address, port, os, domain_id, tags, ssh_host_key)
+		 values ($1, $2, $3, $4, $5, $6, $7::jsonb, $8)
 		 on conflict (node_id, address, port) do update
 		 set name = excluded.name, os = excluded.os, domain_id = excluded.domain_id,
-		     tags = excluded.tags, updated_at = now()
+		     tags = excluded.tags,
+		     ssh_host_key = case when excluded.ssh_host_key <> '' then excluded.ssh_host_key else hosts.ssh_host_key end,
+		     updated_at = now()
 		 returning id`,
-		h.NodeID, h.Name, h.Address, h.Port, h.OS, h.DomainID, tags,
+		h.NodeID, h.Name, h.Address, h.Port, h.OS, h.DomainID, tags, h.SSHHostKey,
 	).Scan(&id)
 	if err != nil {
 		return Host{}, mapErr("导入主机", err)

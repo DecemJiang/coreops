@@ -47,6 +47,17 @@ func (s *stubCMDBStore) SaveAsset(_ context.Context, _ uuid.UUID, a cmdb.Asset, 
 	return nil
 }
 
+// ApplyAssetPatch 在内存资产上应用补丁并调用审计回调
+func (s *stubCMDBStore) ApplyAssetPatch(ctx context.Context, _ uuid.UUID, patch cmdb.AssetPatch, _ *uuid.UUID, auditFn cmdb.AssetAuditFunc) error {
+	s.saveCalls++
+	s.asset = applyPatchToAsset(s.asset, patch)
+	s.lastSaved = s.asset
+	if auditFn != nil {
+		return auditFn(ctx, nil, []string{})
+	}
+	return nil
+}
+
 // History 返回预置历史
 func (s *stubCMDBStore) History(_ context.Context, _ uuid.UUID, _ int) ([]cmdb.History, error) {
 	return s.history, nil

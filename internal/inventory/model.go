@@ -88,7 +88,8 @@ type Domain struct {
 	SiteID *uuid.UUID `json:"site_id,omitempty"`
 }
 
-// HostFilter 主机筛选条件；Tag 为 k=v，Query 对名称、地址、负责人、用途与资产编号做大小写不敏感匹配
+// HostFilter 主机筛选条件；Tag 为 k=v，Query 对名称、地址、负责人、用途与资产编号做大小写不敏感匹配。
+// Limit <= 0 默认返回 100 条；Limit < 0 表示不分页返回全部（供任务目标展开等内部全量查询使用）
 type HostFilter struct {
 	NodeID          uuid.UUID
 	DomainID        uuid.UUID

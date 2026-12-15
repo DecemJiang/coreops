@@ -34,6 +34,7 @@ var hostCSVHeaderAliases = map[string]string{
 	"mem_mb": "mem_mb", "内存mb": "mem_mb", "内存(mb)": "mem_mb",
 	"disk_gb": "disk_gb", "磁盘gb": "disk_gb", "磁盘(gb)": "disk_gb",
 	"asset_no": "asset_no", "资产编号": "asset_no",
+	"ssh_host_key": "ssh_host_key", "主机密钥指纹": "ssh_host_key",
 }
 
 // HostRow 一行待导入主机；Line 为 CSV 中的 1-based 行号；未提供或为空的资产列保持零值
@@ -55,6 +56,7 @@ type HostRow struct {
 	CPUCores   *int
 	MemMB      *int
 	DiskGB     *int
+	SSHHostKey string
 }
 
 // ImportError 单行导入或解析错误，Line 为 1-based 行号
@@ -80,14 +82,14 @@ func (e ImportErrors) Error() string {
 	return strings.Join(parts, "; ")
 }
 
-// numericFieldError 资产数值列解析失败，需要作为致命错误返回 400 并指出行号
-type numericFieldError struct {
+// fatalFieldError 列格式解析失败，需要作为致命错误返回 400 并指出行号
+type fatalFieldError struct {
 	field string
 	raw   string
 }
 
 // Error 输出列名与非法原值
-func (e *numericFieldError) Error() string {
+func (e *fatalFieldError) Error() string {
 	return e.field + " 不合法: " + e.raw
 }
 
@@ -132,9 +134,9 @@ func ParseHostCSV(r io.Reader) ([]HostRow, error) {
 		line, _ := reader.FieldPos(0)
 		row, err := parseHostRow(line, record, cols, idx)
 		if err != nil {
-			var numErr *numericFieldError
-			if errors.As(err, &numErr) {
-				return nil, fmt.Errorf("%w: 第 %d 行: %s", ErrInvalid, line, numErr.Error())
+			var fieldErr *fatalFieldError
+			if errors.As(err, &fieldErr) {
+				return nil, fmt.Errorf("%w: 第 %d 行: %s", ErrInvalid, line, fieldErr.Error())
 			}
 			rowErrs = append(rowErrs, ImportError{Line: line, Message: err.Error()})
 			continue
@@ -197,6 +199,10 @@ func parseHostRow(line int, record []string, cols []string, idx map[string]int) 
 		Owner:      value("owner"),
 		Env:        value("env"),
 		AssetNo:    value("asset_no"),
+		SSHHostKey: value("ssh_host_key"),
+	}
+	if err := ValidateHostKeyFingerprint(row.SSHHostKey); err != nil {
+		return HostRow{}, &fatalFieldError{field: "ssh_host_key", raw: row.SSHHostKey}
 	}
 	if row.NodeName == "" {
 		return HostRow{}, errors.New("node 不能为空")
@@ -239,7 +245,7 @@ func parseOptionalInt(raw, field string) (*int, error) {
 	}
 	n, err := strconv.Atoi(raw)
 	if err != nil || n < 0 {
-		return nil, &numericFieldError{field: field, raw: raw}
+		return nil, &fatalFieldError{field: field, raw: raw}
 	}
 	return &n, nil
 }

@@ -36,6 +36,19 @@ func (a *Agent) deployFiles(client *ssh.Client, taskID, hostID string, files []t
 	}
 	defer sc.Close()
 
+	// 先检查是否有重复目标路径，避免写入部分文件后才发现；路径本身非法留给逐文件校验
+	seen := make(map[string]struct{}, len(files))
+	for _, spec := range files {
+		dest, err := cleanDeployPath(spec.Path)
+		if err != nil {
+			continue
+		}
+		if _, dup := seen[dest]; dup {
+			return nil, fmt.Errorf("文件目标路径重复: %s", dest)
+		}
+		seen[dest] = struct{}{}
+	}
+
 	var entries []tunnel.BackupEntry
 	for i, spec := range files {
 		dest, err := cleanDeployPath(spec.Path)
@@ -46,16 +59,17 @@ func (a *Agent) deployFiles(client *ssh.Client, taskID, hostID string, files []t
 		if err != nil {
 			return entries, fmt.Errorf("第 %d 个文件内容非法", i)
 		}
-		// 先校验摘要格式，避免写入后才发现格式问题
-		if spec.SHA256 != "" {
-			if len(spec.SHA256) != 64 {
-				return entries, fmt.Errorf("第 %d 个文件校验和非法", i)
-			}
-			if _, err := hex.DecodeString(spec.SHA256); err != nil {
-				return entries, fmt.Errorf("第 %d 个文件校验和非法", i)
-			}
+		// 先校验摘要格式，避免写入后才发现格式问题；未提供摘要时按内容计算并仍做读回校验
+		wantSHA := strings.ToLower(spec.SHA256)
+		if wantSHA == "" {
+			digest := sha256.Sum256(data)
+			wantSHA = hex.EncodeToString(digest[:])
+		} else if len(wantSHA) != 64 {
+			return entries, fmt.Errorf("第 %d 个文件校验和非法", i)
+		} else if _, err := hex.DecodeString(wantSHA); err != nil {
+			return entries, fmt.Errorf("第 %d 个文件校验和非法", i)
 		}
-		if err := a.deployOne(sc, taskID, hostID, i, dest, data, spec.SHA256, backup, &entries); err != nil {
+		if err := a.deployOne(sc, taskID, hostID, i, dest, data, wantSHA, backup, &entries); err != nil {
 			return entries, err
 		}
 	}
@@ -95,15 +109,12 @@ func (a *Agent) deployOne(sc *pkgsftp.Client, taskID, hostID string, idx int, de
 		return fmt.Errorf("关闭目标 %s 失败: %w", dest, err)
 	}
 
-	// 空校验和表示跳过读回校验
-	if wantSHA == "" {
-		return nil
-	}
+	// 始终读回校验：wantSHA 为空时已在调用方按 data 计算，绝不跳过
 	got, err := hashRemote(sc, dest)
 	if err != nil {
 		return fmt.Errorf("读回校验 %s 失败: %w", dest, err)
 	}
-	if got != wantSHA {
+	if !strings.EqualFold(got, wantSHA) {
 		return fmt.Errorf("目标 %s 校验和不一致", dest)
 	}
 	return nil

@@ -8,8 +8,13 @@ import { ApiError, api } from "../api/client"
 import { createNodeUpgrade, listNodePackages, listNodes, type NodeInfo, type NodePackage } from "../api/nodes"
 import { listTasks, type Task } from "../api/tasks"
 
+// 任务列表每页数量
+const PAGE_SIZE = 50
+
 const router = useRouter()
 const rows = ref<Task[]>([])
+const page = ref(1)
+const hasMore = ref(false)
 const loading = ref(false)
 const errorText = ref("")
 
@@ -49,17 +54,32 @@ function statusType(status: string): "success" | "warning" | "danger" | "info" {
   }
 }
 
-// load 拉取任务列表；失败时展示错误提示
+// load 按当前页码拉取任务列表；满页时允许翻到下一页
 async function load() {
   loading.value = true
   errorText.value = ""
   try {
-    rows.value = await listTasks()
+    rows.value = await listTasks(PAGE_SIZE, (page.value - 1) * PAGE_SIZE)
+    hasMore.value = rows.value.length === PAGE_SIZE
   } catch {
     errorText.value = "加载任务列表失败"
   } finally {
     loading.value = false
   }
+}
+
+// prevPage 切到上一页并加载
+function prevPage() {
+  if (page.value <= 1) return
+  page.value--
+  void load()
+}
+
+// nextPage 切到下一页并加载
+function nextPage() {
+  if (!hasMore.value) return
+  page.value++
+  void load()
 }
 
 // create 进入新建任务页
@@ -203,6 +223,11 @@ onMounted(() => {
           </template>
         </el-table-column>
       </el-table>
+      <div class="pager">
+        <el-button class="prev-page" size="small" :disabled="page <= 1" @click="prevPage">上一页</el-button>
+        <span class="page-no">第 {{ page }} 页</span>
+        <el-button class="next-page" size="small" :disabled="!hasMore" @click="nextPage">下一页</el-button>
+      </div>
     </el-card>
   </div>
 </template>
@@ -234,5 +259,15 @@ onMounted(() => {
 }
 .full {
   width: 100%;
+}
+.pager {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 12px;
+}
+.page-no {
+  color: var(--el-text-color-secondary);
 }
 </style>

@@ -6,6 +6,8 @@ package httpapi
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -759,6 +761,115 @@ func TestRetryTaskEndpoint(t *testing.T) {
 	rec = doJSON(mux, http.MethodPost, "/api/tasks/"+uuid.NewString()+"/retry", cookie, "")
 	if rec.Code != http.StatusNotFound {
 		t.Fatalf("不存在任务重试状态码 = %d，期望 404", rec.Code)
+	}
+}
+
+// TestCreateDeployTaskFillsSHA256AndRejectsMalformed 集成：未填 sha256 时按内容补齐并存储，非法摘要返回 400
+func TestCreateDeployTaskFillsSHA256AndRejectsMalformed(t *testing.T) {
+	f := newTaskTestFixture(t, 1)
+	h1 := f.hosts[0]
+	f.addAccount(t, h1, "root")
+	adminID := insertTestUser(t, f.pool, true)
+	t.Cleanup(func() {
+		f.pool.Exec(context.Background(), `update tasks set parent_task_id = null where created_by = $1`, adminID)
+		f.pool.Exec(context.Background(), `delete from tasks where created_by = $1`, adminID)
+	})
+	sessions := auth.NewSessions(f.pool, time.Hour)
+	cookie := newTestSession(t, sessions, adminID)
+	mux := http.NewServeMux()
+	NewTasks(task.NewService(task.NewStore(f.pool), f.inv, &tunnel.Hub{}, nil, audit.New(f.pool))).Register(mux, sessions)
+
+	body := fmt.Sprintf(`{"kind":"deploy","target":{"host_ids":[%q]},"files":[{"path":"/tmp/a","data_b64":"QUJD","sha256":""}],"backup":false,"strategy":{"on_failure":"continue"}}`, h1)
+	rec := doJSON(mux, http.MethodPost, "/api/tasks", cookie, body)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("deploy 创建状态码 = %d，响应 %s", rec.Code, rec.Body.String())
+	}
+	var resp taskCreateResp
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatal(err)
+	}
+	var contentRaw []byte
+	if err := f.pool.QueryRow(f.ctx, `select content from tasks where id = $1`, resp.ID).Scan(&contentRaw); err != nil {
+		t.Fatal(err)
+	}
+	var content struct {
+		Files []tunnel.FileSpec `json:"files"`
+	}
+	if err := json.Unmarshal(contentRaw, &content); err != nil {
+		t.Fatal(err)
+	}
+	sum := sha256.Sum256([]byte("ABC"))
+	want := hex.EncodeToString(sum[:])
+	if len(content.Files) != 1 || content.Files[0].SHA256 != want {
+		t.Fatalf("content.files[0].sha256 = %+v，期望 %q", content.Files, want)
+	}
+
+	badBody := fmt.Sprintf(`{"kind":"deploy","target":{"host_ids":[%q]},"files":[{"path":"/tmp/a","data_b64":"QUJD","sha256":"bad"}],"strategy":{"on_failure":"continue"}}`, h1)
+	rec = doJSON(mux, http.MethodPost, "/api/tasks", cookie, badBody)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("非法 sha256 状态码 = %d，期望 400，响应 %s", rec.Code, rec.Body.String())
+	}
+	dupBody := fmt.Sprintf(`{"kind":"deploy","target":{"host_ids":[%q]},"files":[{"path":"/tmp/a","data_b64":"QUJD"},{"path":"/tmp//a","data_b64":"REVG"}],"strategy":{"on_failure":"continue"}}`, h1)
+	rec = doJSON(mux, http.MethodPost, "/api/tasks", cookie, dupBody)
+	if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "文件目标路径重复") {
+		t.Fatalf("重复目标路径状态码 = %d，期望 400，响应 %s", rec.Code, rec.Body.String())
+	}
+}
+
+// TestTaskListFiltersBeforePagination 集成：其他用户更多任务存在时，用户旧任务仍出现在第一页且 offset 分页正确
+func TestTaskListFiltersBeforePagination(t *testing.T) {
+	f := newTaskTestFixture(t, 1)
+	creatorID := insertTestUser(t, f.pool, false)
+	otherID := insertTestUser(t, f.pool, false)
+	t.Cleanup(func() {
+		f.pool.Exec(context.Background(), `delete from tasks where created_by in ($1, $2)`, creatorID, otherID)
+	})
+	base := time.Now().UTC().Add(-time.Hour).Truncate(time.Microsecond)
+	setTime := func(id uuid.UUID, offset time.Duration) {
+		if _, err := f.pool.Exec(f.ctx, `update tasks set created_at = $2 where id = $1`, id, base.Add(offset)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cOld := f.createTaskDirect(t, creatorID, nil)
+	setTime(cOld, 0)
+	cMid := f.createTaskDirect(t, creatorID, nil)
+	setTime(cMid, 3*time.Second)
+	cNew := f.createTaskDirect(t, creatorID, nil)
+	setTime(cNew, 10*time.Second)
+	for i := 0; i < 5; i++ {
+		other := f.createTaskDirect(t, otherID, nil)
+		setTime(other, time.Duration(i+1)*time.Second)
+	}
+
+	sessions := auth.NewSessions(f.pool, time.Hour)
+	cookie := newTestSession(t, sessions, creatorID)
+	mux := http.NewServeMux()
+	NewTasks(task.NewService(task.NewStore(f.pool), f.inv, &tunnel.Hub{}, nil, audit.New(f.pool))).Register(mux, sessions)
+
+	fetch := func(offset int) []uuid.UUID {
+		rec := doJSON(mux, http.MethodGet, fmt.Sprintf("/api/tasks?limit=2&offset=%d", offset), cookie, "")
+		if rec.Code != http.StatusOK {
+			t.Fatalf("offset=%d 状态码 = %d，响应 %s", offset, rec.Code, rec.Body.String())
+		}
+		var listed []struct {
+			ID uuid.UUID `json:"id"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &listed); err != nil {
+			t.Fatal(err)
+		}
+		ids := make([]uuid.UUID, 0, len(listed))
+		for _, item := range listed {
+			ids = append(ids, item.ID)
+		}
+		return ids
+	}
+	page1 := fetch(0)
+	if len(page1) != 2 || page1[0] != cNew || page1[1] != cMid {
+		t.Fatalf("第一页 = %v，期望 [%s %s]", page1, cNew, cMid)
+	}
+	page2 := fetch(2)
+	if len(page2) != 1 || page2[0] != cOld {
+		t.Fatalf("第二页 = %v，期望 [%s]", page2, cOld)
 	}
 }
 

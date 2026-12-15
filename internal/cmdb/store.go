@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"sort"
 	"strings"
 	"time"
 
@@ -54,6 +55,16 @@ type Field struct {
 	Label string    `json:"label"`
 	Kind  string    `json:"kind"`
 }
+
+// AssetPatch 一次资产更新提交的字段补丁；仅包含请求中提交的字段，空 map 表示未提交该类字段
+type AssetPatch struct {
+	Text   map[string]string
+	Int    map[string]*int
+	Custom map[string]any
+}
+
+// AssetAuditFunc 在资产更新事务内写审计的回调；返回错误时调用方回滚整笔资产变更
+type AssetAuditFunc func(ctx context.Context, tx pgx.Tx, changed []string) error
 
 // History 一条资产变更历史；Changes 为 {field: {old, new}}
 type History struct {
@@ -223,6 +234,178 @@ func (s *Store) SaveAsset(ctx context.Context, hostID uuid.UUID, a Asset, actor 
 		return fmt.Errorf("更新主机自定义资产: %w", err)
 	}
 
+	if err := tx.Commit(ctx); err != nil {
+		return fmt.Errorf("提交资产事务: %w", err)
+	}
+	return nil
+}
+
+// ApplyAssetPatch 在单事务中锁定主机行、读取最新资产后仅应用提交的补丁，
+// 写入差异历史与审计回调；并发编辑不同字段不会互相覆盖，审计字段名取自最新差异
+func (s *Store) ApplyAssetPatch(ctx context.Context, hostID uuid.UUID, patch AssetPatch, actor *uuid.UUID, auditFn AssetAuditFunc) error {
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return fmt.Errorf("开启资产事务: %w", err)
+	}
+	defer tx.Rollback(ctx) // 已提交时为空操作
+
+	// 锁定主机行，串行化同一主机的并发资产更新
+	var old Asset
+	old.HostID = hostID
+	var oldRaw []byte
+	err = tx.QueryRow(ctx, `
+		SELECT idc, rack, purpose, owner, env, asset_no, cpu_cores, mem_mb, disk_gb
+		FROM hosts WHERE id = $1 FOR UPDATE`, hostID,
+	).Scan(&old.IDC, &old.Rack, &old.Purpose, &old.Owner, &old.Env, &old.AssetNo,
+		&old.CPUCores, &old.MemMB, &old.DiskGB)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return ErrHostNotFound
+	}
+	if err != nil {
+		return fmt.Errorf("锁定主机资产: %w", err)
+	}
+	err = tx.QueryRow(ctx, `SELECT data FROM host_assets WHERE host_id = $1`, hostID).Scan(&oldRaw)
+	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+		return fmt.Errorf("读取主机自定义资产: %w", err)
+	}
+	old.Custom = map[string]any{}
+	if len(oldRaw) > 0 {
+		if err := json.Unmarshal(oldRaw, &old.Custom); err != nil {
+			return fmt.Errorf("解析旧自定义资产: %w", err)
+		}
+		if old.Custom == nil {
+			old.Custom = map[string]any{}
+		}
+	}
+
+	// 在最新资产上仅覆盖补丁提交的字段，未提交字段保留
+	updated := old
+	if v, ok := patch.Text["idc"]; ok {
+		updated.IDC = v
+	}
+	if v, ok := patch.Text["rack"]; ok {
+		updated.Rack = v
+	}
+	if v, ok := patch.Text["purpose"]; ok {
+		updated.Purpose = v
+	}
+	if v, ok := patch.Text["owner"]; ok {
+		updated.Owner = v
+	}
+	if v, ok := patch.Text["env"]; ok {
+		updated.Env = v
+	}
+	if v, ok := patch.Text["asset_no"]; ok {
+		updated.AssetNo = v
+	}
+	if v, ok := patch.Int["cpu_cores"]; ok {
+		updated.CPUCores = v
+	}
+	if v, ok := patch.Int["mem_mb"]; ok {
+		updated.MemMB = v
+	}
+	if v, ok := patch.Int["disk_gb"]; ok {
+		updated.DiskGB = v
+	}
+	merged := make(map[string]any, len(old.Custom)+len(patch.Custom))
+	for k, v := range old.Custom {
+		merged[k] = v
+	}
+	for k, v := range patch.Custom {
+		merged[k] = v
+	}
+	updated.Custom = merged
+
+	changes := map[string]any{}
+	fixedUpdates := map[string]any{}
+	addText := func(name string, oldV, newV string) {
+		if oldV != newV {
+			changes[name] = map[string]any{"old": oldV, "new": newV}
+			fixedUpdates[name] = newV
+		}
+	}
+	addInt := func(name string, oldV, newV *int) {
+		if !intPtrEqual(oldV, newV) {
+			changes[name] = map[string]any{"old": oldV, "new": newV}
+			fixedUpdates[name] = newV
+		}
+	}
+	addText("idc", old.IDC, updated.IDC)
+	addText("rack", old.Rack, updated.Rack)
+	addText("purpose", old.Purpose, updated.Purpose)
+	addText("owner", old.Owner, updated.Owner)
+	addText("env", old.Env, updated.Env)
+	addText("asset_no", old.AssetNo, updated.AssetNo)
+	addInt("cpu_cores", old.CPUCores, updated.CPUCores)
+	addInt("mem_mb", old.MemMB, updated.MemMB)
+	addInt("disk_gb", old.DiskGB, updated.DiskGB)
+	customKeys := make([]string, 0, len(patch.Custom))
+	for k := range patch.Custom {
+		customKeys = append(customKeys, k)
+	}
+	sort.Strings(customKeys)
+	for _, k := range customKeys {
+		v := updated.Custom[k]
+		if !jsonEqual(old.Custom[k], v) {
+			changes["custom."+k] = map[string]any{"old": old.Custom[k], "new": v}
+		}
+	}
+
+	changed := make([]string, 0, len(changes))
+	for name := range changes {
+		changed = append(changed, name)
+	}
+	sort.Strings(changed)
+
+	if len(changes) > 0 {
+		changesJSON, err := json.Marshal(changes)
+		if err != nil {
+			return fmt.Errorf("序列化资产变更: %w", err)
+		}
+		// 设计约定：先写 asset_history 再更新
+		if _, err := tx.Exec(ctx,
+			`INSERT INTO asset_history (host_id, actor_id, changes) VALUES ($1, $2, $3)`,
+			hostID, actor, changesJSON,
+		); err != nil {
+			return fmt.Errorf("写入资产历史: %w", err)
+		}
+		if len(fixedUpdates) > 0 {
+			var sets []string
+			var args []any
+			for _, col := range []string{"idc", "rack", "purpose", "owner", "env", "asset_no", "cpu_cores", "mem_mb", "disk_gb"} {
+				v, ok := fixedUpdates[col]
+				if !ok {
+					continue
+				}
+				args = append(args, v)
+				sets = append(sets, fmt.Sprintf("%s = $%d", col, len(args)))
+			}
+			args = append(args, hostID)
+			sets = append(sets, "updated_at = now()")
+			query := fmt.Sprintf("UPDATE hosts SET %s WHERE id = $%d", strings.Join(sets, ", "), len(args))
+			if _, err := tx.Exec(ctx, query, args...); err != nil {
+				return fmt.Errorf("更新主机资产: %w", err)
+			}
+		}
+		mergedJSON, err := json.Marshal(merged)
+		if err != nil {
+			return fmt.Errorf("序列化自定义资产: %w", err)
+		}
+		if _, err := tx.Exec(ctx, `
+			INSERT INTO host_assets (host_id, data, updated_at) VALUES ($1, $2, now())
+			ON CONFLICT (host_id) DO UPDATE SET data = EXCLUDED.data, updated_at = now()`,
+			hostID, mergedJSON,
+		); err != nil {
+			return fmt.Errorf("更新主机自定义资产: %w", err)
+		}
+	}
+
+	// 审计与资产写入同一事务，回调失败则回滚，保证 fail-closed
+	if auditFn != nil {
+		if err := auditFn(ctx, tx, changed); err != nil {
+			return err
+		}
+	}
 	if err := tx.Commit(ctx); err != nil {
 		return fmt.Errorf("提交资产事务: %w", err)
 	}

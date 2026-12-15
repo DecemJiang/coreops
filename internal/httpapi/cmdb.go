@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 
 	"github.com/coreops/coreops/internal/audit"
 	"github.com/coreops/coreops/internal/auth"
@@ -30,6 +31,7 @@ var errInvalidAsset = errors.New("资产参数不合法")
 type cmdbStore interface {
 	Asset(ctx context.Context, hostID uuid.UUID) (cmdb.Asset, error)
 	SaveAsset(ctx context.Context, hostID uuid.UUID, a cmdb.Asset, actor *uuid.UUID) error
+	ApplyAssetPatch(ctx context.Context, hostID uuid.UUID, patch cmdb.AssetPatch, actor *uuid.UUID, auditFn cmdb.AssetAuditFunc) error
 	History(ctx context.Context, hostID uuid.UUID, limit int) ([]cmdb.History, error)
 	Fields(ctx context.Context) ([]cmdb.Field, error)
 	CreateField(ctx context.Context, f cmdb.Field) error
@@ -153,34 +155,30 @@ func (h *CMDB) putAssets(w http.ResponseWriter, r *http.Request) {
 	if !decodeJSON(w, r, &raw) {
 		return
 	}
-	current, err := h.store.Asset(r.Context(), host.ID)
-	if err != nil {
-		writeCMDBErr(w, err)
-		return
-	}
 	fields, err := h.store.Fields(r.Context())
 	if err != nil {
 		writeCMDBErr(w, err)
 		return
 	}
-	updated, changed, err := applyAssetUpdate(current, raw, fields)
+	patch, err := parseAssetPatch(raw, fields)
 	if err != nil {
 		writeCMDBErr(w, err)
 		return
 	}
-	if changed == nil {
-		changed = []string{}
-	}
-	if !writeAudit(w, r, h.auditor, audit.Entry{
-		ActorID:    auditActor(r),
-		Action:     "cmdb.update",
-		TargetType: "host",
-		TargetID:   host.ID.String(),
-		Detail:     map[string]any{"host_id": host.ID.String(), "fields": changed},
-	}) {
-		return
-	}
-	if err := h.store.SaveAsset(r.Context(), host.ID, updated, auditActor(r)); err != nil {
+	// 在存储事务内锁定并读取最新资产后应用补丁，审计与资产更新同事务 fail-closed
+	actor := auditActor(r)
+	if err := h.store.ApplyAssetPatch(r.Context(), host.ID, patch, actor, func(ctx context.Context, tx pgx.Tx, changed []string) error {
+		if changed == nil {
+			changed = []string{}
+		}
+		return h.auditor.LogTx(ctx, tx, audit.Entry{
+			ActorID:    actor,
+			Action:     "cmdb.update",
+			TargetType: "host",
+			TargetID:   host.ID.String(),
+			Detail:     map[string]any{"host_id": host.ID.String(), "fields": changed},
+		})
+	}); err != nil {
 		writeCMDBErr(w, err)
 		return
 	}
@@ -282,55 +280,45 @@ func (h *CMDB) deleteField(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusNoContent)
 }
 
-// applyAssetUpdate 在当前资产上只覆盖请求提交的键，返回更新后的资产与发生变化的字段名
-func applyAssetUpdate(current cmdb.Asset, raw map[string]json.RawMessage, fields []cmdb.Field) (cmdb.Asset, []string, error) {
-	updated := current
-	// 复制自定义字段 map，避免修改调用方持有的旧资产
-	updated.Custom = make(map[string]any, len(current.Custom))
-	for k, v := range current.Custom {
-		updated.Custom[k] = v
+// parseAssetPatch 校验请求体并提取只含已提交字段的资产补丁
+func parseAssetPatch(raw map[string]json.RawMessage, fields []cmdb.Field) (cmdb.AssetPatch, error) {
+	patch := cmdb.AssetPatch{
+		Text:   map[string]string{},
+		Int:    map[string]*int{},
+		Custom: map[string]any{},
 	}
-
-	textTargets := map[string]*string{
-		"idc": &updated.IDC, "rack": &updated.Rack, "purpose": &updated.Purpose,
-		"owner": &updated.Owner, "env": &updated.Env, "asset_no": &updated.AssetNo,
-	}
-	for key, dst := range textTargets {
+	for _, key := range []string{"idc", "rack", "purpose", "owner", "env", "asset_no"} {
 		rawVal, ok := raw[key]
 		if !ok {
 			continue
 		}
 		var p *string
 		if err := json.Unmarshal(rawVal, &p); err != nil {
-			return cmdb.Asset{}, nil, fmt.Errorf("%w: 字段 %s 需为字符串", errInvalidAsset, key)
+			return cmdb.AssetPatch{}, fmt.Errorf("%w: 字段 %s 需为字符串", errInvalidAsset, key)
 		}
 		if p == nil {
-			*dst = ""
+			patch.Text[key] = ""
 		} else {
-			*dst = *p
+			patch.Text[key] = *p
 		}
 	}
-	intTargets := map[string]**int{
-		"cpu_cores": &updated.CPUCores, "mem_mb": &updated.MemMB, "disk_gb": &updated.DiskGB,
-	}
-	for key, dst := range intTargets {
+	for _, key := range []string{"cpu_cores", "mem_mb", "disk_gb"} {
 		rawVal, ok := raw[key]
 		if !ok {
 			continue
 		}
 		var p *int
 		if err := json.Unmarshal(rawVal, &p); err != nil {
-			return cmdb.Asset{}, nil, fmt.Errorf("%w: 字段 %s 需为整数", errInvalidAsset, key)
+			return cmdb.AssetPatch{}, fmt.Errorf("%w: 字段 %s 需为整数", errInvalidAsset, key)
 		}
-		*dst = p
+		patch.Int[key] = p
 	}
 
 	// 自定义字段：未知键或类型不符直接拒绝；null 视为清空为 null 值
-	var submittedKeys []string
 	if rawCustom, ok := raw["custom"]; ok && strings.TrimSpace(string(rawCustom)) != "null" {
 		var submitted map[string]json.RawMessage
 		if err := json.Unmarshal(rawCustom, &submitted); err != nil {
-			return cmdb.Asset{}, nil, fmt.Errorf("%w: custom 需为对象", errInvalidAsset)
+			return cmdb.AssetPatch{}, fmt.Errorf("%w: custom 需为对象", errInvalidAsset)
 		}
 		kinds := make(map[string]string, len(fields))
 		for _, f := range fields {
@@ -339,16 +327,65 @@ func applyAssetUpdate(current cmdb.Asset, raw map[string]json.RawMessage, fields
 		for k, v := range submitted {
 			kind, ok := kinds[k]
 			if !ok {
-				return cmdb.Asset{}, nil, fmt.Errorf("%w: 未知自定义字段 %s", errInvalidAsset, k)
+				return cmdb.AssetPatch{}, fmt.Errorf("%w: 未知自定义字段 %s", errInvalidAsset, k)
 			}
 			val, err := parseCustomValue(kind, k, v)
 			if err != nil {
-				return cmdb.Asset{}, nil, err
+				return cmdb.AssetPatch{}, err
 			}
-			updated.Custom[k] = val
-			submittedKeys = append(submittedKeys, k)
+			patch.Custom[k] = val
 		}
 	}
+	return patch, nil
+}
+
+// applyPatchToAsset 在当前资产上只覆盖补丁提交的字段，返回新资产（不修改 current）
+func applyPatchToAsset(current cmdb.Asset, patch cmdb.AssetPatch) cmdb.Asset {
+	updated := current
+	updated.Custom = make(map[string]any, len(current.Custom)+len(patch.Custom))
+	for k, v := range current.Custom {
+		updated.Custom[k] = v
+	}
+	if v, ok := patch.Text["idc"]; ok {
+		updated.IDC = v
+	}
+	if v, ok := patch.Text["rack"]; ok {
+		updated.Rack = v
+	}
+	if v, ok := patch.Text["purpose"]; ok {
+		updated.Purpose = v
+	}
+	if v, ok := patch.Text["owner"]; ok {
+		updated.Owner = v
+	}
+	if v, ok := patch.Text["env"]; ok {
+		updated.Env = v
+	}
+	if v, ok := patch.Text["asset_no"]; ok {
+		updated.AssetNo = v
+	}
+	if v, ok := patch.Int["cpu_cores"]; ok {
+		updated.CPUCores = v
+	}
+	if v, ok := patch.Int["mem_mb"]; ok {
+		updated.MemMB = v
+	}
+	if v, ok := patch.Int["disk_gb"]; ok {
+		updated.DiskGB = v
+	}
+	for k, v := range patch.Custom {
+		updated.Custom[k] = v
+	}
+	return updated
+}
+
+// applyAssetUpdate 在当前资产上只覆盖请求提交的键，返回更新后的资产与发生变化的字段名
+func applyAssetUpdate(current cmdb.Asset, raw map[string]json.RawMessage, fields []cmdb.Field) (cmdb.Asset, []string, error) {
+	patch, err := parseAssetPatch(raw, fields)
+	if err != nil {
+		return cmdb.Asset{}, nil, err
+	}
+	updated := applyPatchToAsset(current, patch)
 
 	changed := make([]string, 0)
 	if current.IDC != updated.IDC {
@@ -377,6 +414,10 @@ func applyAssetUpdate(current cmdb.Asset, raw map[string]json.RawMessage, fields
 	}
 	if !cmdbIntPtrEqual(current.DiskGB, updated.DiskGB) {
 		changed = append(changed, "disk_gb")
+	}
+	submittedKeys := make([]string, 0, len(patch.Custom))
+	for k := range patch.Custom {
+		submittedKeys = append(submittedKeys, k)
 	}
 	sort.Strings(submittedKeys)
 	for _, k := range submittedKeys {
