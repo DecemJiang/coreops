@@ -382,6 +382,30 @@ func containsHost(hosts []Host, id uuid.UUID) bool {
 	return false
 }
 
+// TestValidateSite 校验站点名称非空且不超过 100 字符、描述不超过 500 字符，边界值合法
+func TestValidateSite(t *testing.T) {
+	bad := []Site{
+		{Name: ""},
+		{Name: "   "},
+		{Name: strings.Repeat("a", 101)},
+		{Name: "ok", Description: strings.Repeat("d", 501)},
+	}
+	for _, s := range bad {
+		if err := ValidateSite(s); !errors.Is(err, ErrInvalid) {
+			t.Fatalf("ValidateSite(%+v) err = %v, 期望 ErrInvalid", s, err)
+		}
+	}
+	good := []Site{
+		{Name: strings.Repeat("a", 100)},
+		{Name: "站点", Description: strings.Repeat("d", 500)},
+	}
+	for _, s := range good {
+		if err := ValidateSite(s); err != nil {
+			t.Fatalf("ValidateSite(%+v) 应通过，实际 %v", s, err)
+		}
+	}
+}
+
 // TestSetHostKeyValidatesFingerprint 校验非空指纹必须为 SHA256:<43 位 base64>，空串允许清除
 func TestSetHostKeyValidatesFingerprint(t *testing.T) {
 	svc := NewService(&stubStore{})

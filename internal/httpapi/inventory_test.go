@@ -1139,6 +1139,77 @@ func TestPutHostKeySetsClearsAndAudits(t *testing.T) {
 	}
 }
 
+// TestCreateSiteRejectsInvalidInputBeforeAudit 校验非法站点入参在写审计前返回 400（无数据库依赖）
+func TestCreateSiteRejectsInvalidInputBeforeAudit(t *testing.T) {
+	h := NewInventory(stubInventoryStore{}, nil)
+	for _, body := range []string{`{"name":""}`, `{"name":"   "}`} {
+		req := httptest.NewRequest(http.MethodPost, "/api/sites", strings.NewReader(body))
+		req = req.WithContext(withUser(req.Context(), auth.User{ID: uuid.New(), IsPlatformAdmin: true}))
+		rec := httptest.NewRecorder()
+		h.createSite(rec, req)
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("非法请求 %s 状态码 = %d, 期望 400，响应 %s", body, rec.Code, rec.Body.String())
+		}
+	}
+}
+
+// TestCreateSiteValidatesInputBeforeAudit 集成：非法站点入参返回 400 且不写审计，合法请求名称去除首尾空白
+func TestCreateSiteValidatesInputBeforeAudit(t *testing.T) {
+	ctx, pool := integrationPool(t)
+	sessions := auth.NewSessions(pool, time.Hour)
+	adminID := insertTestUser(t, pool, true)
+	cookie := newTestSession(t, sessions, adminID)
+	mux := http.NewServeMux()
+	NewInventory(inventory.NewPGStore(pool), audit.New(pool)).Register(mux, sessions)
+
+	auditCount := func() int {
+		var n int
+		if err := pool.QueryRow(ctx,
+			`select count(*) from audit_logs where actor_id = $1 and action = 'site.create'`, adminID,
+		).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+	before := auditCount()
+
+	invalid := []string{
+		`{"name":""}`,
+		`{"name":"   "}`,
+		fmt.Sprintf(`{"name":%q}`, strings.Repeat("a", 101)),
+		fmt.Sprintf(`{"name":"ok","description":%q}`, strings.Repeat("d", 501)),
+	}
+	for _, body := range invalid {
+		rec := doJSON(mux, http.MethodPost, "/api/sites", cookie, body)
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("非法请求 %s 状态码 = %d, 期望 400，响应 %s", body, rec.Code, rec.Body.String())
+		}
+	}
+	if got := auditCount(); got != before {
+		t.Fatalf("非法请求后 site.create 审计数 = %d, 期望保持 %d", got, before)
+	}
+
+	siteName := "站点-" + uuid.NewString()
+	t.Cleanup(func() {
+		pool.Exec(context.Background(), `delete from sites where name = $1`, siteName)
+	})
+	rec := doJSON(mux, http.MethodPost, "/api/sites", cookie,
+		fmt.Sprintf(`{"name":"  %s  ","description":"d"}`, siteName))
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("合法请求状态码 = %d, 期望 201，响应 %s", rec.Code, rec.Body.String())
+	}
+	var site inventory.Site
+	if err := json.Unmarshal(rec.Body.Bytes(), &site); err != nil {
+		t.Fatal(err)
+	}
+	if site.Name != siteName {
+		t.Fatalf("返回站点名称 = %q, 期望去空白后的 %q", site.Name, siteName)
+	}
+	if got := auditCount(); got != before+1 {
+		t.Fatalf("合法请求后 site.create 审计数 = %d, 期望 %d", got, before+1)
+	}
+}
+
 // integrationPool 连接测试库，未配置时跳过
 func integrationPool(t *testing.T) (context.Context, *pgxpool.Pool) {
 	t.Helper()

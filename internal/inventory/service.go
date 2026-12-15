@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/google/uuid"
 
@@ -169,6 +170,21 @@ func (s *Service) ValidateGrant(g rbac.Grant) error {
 	// 空 effect 表示默认 allow，显式值只允许 allow / deny
 	if g.Effect != "" && g.Effect != "allow" && g.Effect != "deny" {
 		return fmt.Errorf("%w: 未知的 effect %q", ErrInvalid, g.Effect)
+	}
+	return nil
+}
+
+// ValidateSite 校验站点入参：名称去空白后非空且 ≤100 字符，描述 ≤500 字符
+func ValidateSite(s Site) error {
+	name := strings.TrimSpace(s.Name)
+	if name == "" {
+		return fmt.Errorf("%w: 站点名称不能为空", ErrInvalid)
+	}
+	if utf8.RuneCountInString(name) > 100 {
+		return fmt.Errorf("%w: 站点名称不能超过 100 个字符", ErrInvalid)
+	}
+	if utf8.RuneCountInString(s.Description) > 500 {
+		return fmt.Errorf("%w: 站点描述不能超过 500 个字符", ErrInvalid)
 	}
 	return nil
 }

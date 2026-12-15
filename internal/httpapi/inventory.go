@@ -9,6 +9,7 @@ import (
 	"errors"
 	"net/http"
 	"strconv"
+	"strings"
 
 	"github.com/google/uuid"
 
@@ -116,6 +117,11 @@ func (h *Inventory) createSite(w http.ResponseWriter, r *http.Request) {
 	}
 	var req siteRequest
 	if !decodeJSON(w, r, &req) {
+		return
+	}
+	req.Name = strings.TrimSpace(req.Name)
+	if err := inventory.ValidateSite(inventory.Site{Name: req.Name, Description: req.Description}); err != nil {
+		writeInventoryErr(w, err)
 		return
 	}
 	if !writeAudit(w, r, h.auditor, audit.Entry{
