@@ -102,17 +102,54 @@ func waitForScheduler(t *testing.T, what string, cond func() bool) {
 	t.Fatalf("等待超时: %s", what)
 }
 
+// fakeNodeVersions 内存假节点版本查询，供升级任务轮询使用
+type fakeNodeVersions struct {
+	mu       sync.Mutex
+	versions map[uuid.UUID]string
+	statuses map[uuid.UUID]string
+}
+
+// newFakeNodeVersions 为指定节点构造初始版本与在线状态
+func newFakeNodeVersions(nodeID uuid.UUID, version string) *fakeNodeVersions {
+	return &fakeNodeVersions{
+		versions: map[uuid.UUID]string{nodeID: version},
+		statuses: map[uuid.UUID]string{nodeID: "online"},
+	}
+}
+
+// set 更新节点版本与状态
+func (f *fakeNodeVersions) set(nodeID uuid.UUID, version, status string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.versions[nodeID] = version
+	f.statuses[nodeID] = status
+}
+
+// NodeVersion 返回预置的节点版本与状态
+func (f *fakeNodeVersions) NodeVersion(_ context.Context, id uuid.UUID) (string, string, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.versions[id], f.statuses[id], nil
+}
+
 // schedulerTestEnv 调度器测试环境，包含已创建的主机与账户
 type schedulerTestEnv struct {
 	*taskTestEnv
-	inv *inventory.PGStore
+	inv            *inventory.PGStore
+	versions       *fakeNodeVersions
+	upgradeTimeout time.Duration
 }
 
 // newSchedulerTestEnv 复用任务测试环境并初始化 inventory 存储
 func newSchedulerTestEnv(t *testing.T) *schedulerTestEnv {
 	t.Helper()
 	base := newTaskTestEnv(t)
-	return &schedulerTestEnv{taskTestEnv: base, inv: inventory.NewPGStore(base.pool)}
+	return &schedulerTestEnv{
+		taskTestEnv:    base,
+		inv:            inventory.NewPGStore(base.pool),
+		versions:       newFakeNodeVersions(base.nodeID, "0.1.0"),
+		upgradeTimeout: 2 * time.Second,
+	}
 }
 
 // createHost 创建主机与 root 账户并登记清理
@@ -189,7 +226,11 @@ func (e *schedulerTestEnv) waitTaskTerminal(t *testing.T, id uuid.UUID) Task {
 func startScheduler(t *testing.T, e *schedulerTestEnv, hub *tunnel.Hub) context.CancelFunc {
 	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
-	sched := NewScheduler(e.store, e.inv, hub, audit.New(e.pool), SchedulerConfig{Poll: 10 * time.Millisecond})
+	sched := NewScheduler(e.store, e.inv, hub, e.versions, audit.New(e.pool), SchedulerConfig{
+		Poll:           10 * time.Millisecond,
+		UpgradePoll:    10 * time.Millisecond,
+		UpgradeTimeout: e.upgradeTimeout,
+	})
 	go sched.Run(ctx)
 	t.Cleanup(cancel)
 	return cancel
@@ -475,6 +516,159 @@ func TestSchedulerMarksInterruptedOnStart(t *testing.T) {
 	}
 	if len(targets) != 1 || targets[0].Status != "interrupted" {
 		t.Fatalf("目标未标记 interrupted: %+v", targets)
+	}
+}
+
+// upgradeContentJSON 升级任务 content 示例，供调度器解析下发
+func upgradeContentJSON(packageID uuid.UUID) []byte {
+	return []byte(fmt.Sprintf(
+		`{"package_id":%q,"version":"0.2.0","sha256":"abc123","size":1024,"download_path":"/api/node/packages/%s/file"}`,
+		packageID, packageID,
+	))
+}
+
+// createUpgradeTask 创建节点升级任务与节点目标
+func (e *schedulerTestEnv) createUpgradeTask(t *testing.T, nodeIDs []uuid.UUID) Task {
+	t.Helper()
+	task := Task{
+		ID:        uuid.New(),
+		Kind:      "node_upgrade",
+		CreatedBy: e.userID,
+		Status:    "pending",
+		Content:   upgradeContentJSON(uuid.New()),
+		Strategy:  Strategy{BatchSize: 1, Concurrency: 1, OnFailure: "stop", TimeoutSeconds: 120},
+		CreatedAt: time.Now().UTC().Truncate(time.Microsecond),
+	}
+	targets := make([]Target, 0, len(nodeIDs))
+	for _, nodeID := range nodeIDs {
+		targets = append(targets, Target{
+			TaskID:     task.ID,
+			TargetID:   nodeID,
+			NodeID:     nodeID,
+			TargetType: "node",
+			Status:     "pending",
+		})
+	}
+	if err := e.store.Create(e.ctx, task, targets); err != nil {
+		t.Fatalf("创建升级任务失败: %v", err)
+	}
+	return task
+}
+
+// TestUpgradeTaskSucceedsWhenNodeReportsNewVersion 节点回 replacing 后重新以新版本上线，任务成功并写 node.upgrade 审计
+func TestUpgradeTaskSucceedsWhenNodeReportsNewVersion(t *testing.T) {
+	e := newSchedulerTestEnv(t)
+	hub := tunnel.NewHub()
+
+	var gotDispatch tunnel.UpgradeDispatch
+	attachFakeNode(t, hub, e.nodeID, func(env tunnel.Envelope) *tunnel.Envelope {
+		if env.Type != tunnel.TypeNodeUpgrade {
+			t.Errorf("收到帧类型 = %q, 期望 node_upgrade", env.Type)
+			return nil
+		}
+		if err := json.Unmarshal(env.Payload, &gotDispatch); err != nil {
+			t.Errorf("解析升级载荷失败: %v", err)
+			return nil
+		}
+		// 模拟节点退出后以新版本重新注册
+		e.versions.set(e.nodeID, "0.2.0", "online")
+		payload, _ := json.Marshal(tunnel.UpgradeResult{
+			TaskID: gotDispatch.TaskID, NodeID: gotDispatch.NodeID,
+			Status: "replacing", VersionBefore: "0.1.0",
+		})
+		return &tunnel.Envelope{Type: tunnel.TypeNodeUpgradeResult, ID: env.ID, Payload: payload}
+	})
+
+	task := e.createUpgradeTask(t, []uuid.UUID{e.nodeID})
+	startScheduler(t, e, hub)
+
+	got := e.waitTaskTerminal(t, task.ID)
+	if got.Status != "succeeded" {
+		t.Fatalf("任务状态 = %q, 期望 succeeded", got.Status)
+	}
+	targets, err := e.store.Targets(e.ctx, task.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(targets) != 1 || targets[0].Status != "succeeded" || targets[0].TargetType != "node" {
+		t.Fatalf("升级目标结果不符: %+v", targets)
+	}
+	if gotDispatch.Version != "0.2.0" || gotDispatch.SHA256 != "abc123" || gotDispatch.Size != 1024 ||
+		gotDispatch.NodeID != e.nodeID.String() || gotDispatch.DownloadPath == "" || gotDispatch.PackageID == "" {
+		t.Fatalf("node_upgrade 载荷不符: %+v", gotDispatch)
+	}
+
+	// 校验 node.upgrade 审计：目标为节点、detail 含新旧版本与终态
+	var detailRaw []byte
+	var targetType string
+	if err := e.pool.QueryRow(e.ctx,
+		`select target_type, detail from audit_logs where action = 'node.upgrade' and target_id = $1`,
+		e.nodeID.String(),
+	).Scan(&targetType, &detailRaw); err != nil {
+		t.Fatalf("查询 node.upgrade 审计: %v", err)
+	}
+	var detail map[string]any
+	if err := json.Unmarshal(detailRaw, &detail); err != nil {
+		t.Fatal(err)
+	}
+	if targetType != "node" || detail["node_id"] != e.nodeID.String() ||
+		detail["old_version"] != "0.1.0" || detail["new_version"] != "0.2.0" ||
+		detail["status"] != "succeeded" {
+		t.Fatalf("node.upgrade 审计不符: target_type=%s detail=%v", targetType, detail)
+	}
+}
+
+// TestUpgradeTaskFailsWhenNodeNeverReturns 节点回 replacing 但版本始终未更新，轮询超时失败
+func TestUpgradeTaskFailsWhenNodeNeverReturns(t *testing.T) {
+	e := newSchedulerTestEnv(t)
+	e.upgradeTimeout = 150 * time.Millisecond
+	hub := tunnel.NewHub()
+
+	fn := attachFakeNode(t, hub, e.nodeID, func(env tunnel.Envelope) *tunnel.Envelope {
+		var d tunnel.UpgradeDispatch
+		if err := json.Unmarshal(env.Payload, &d); err != nil {
+			t.Errorf("解析升级载荷失败: %v", err)
+			return nil
+		}
+		payload, _ := json.Marshal(tunnel.UpgradeResult{
+			TaskID: d.TaskID, NodeID: d.NodeID, Status: "replacing", VersionBefore: "0.1.0",
+		})
+		return &tunnel.Envelope{Type: tunnel.TypeNodeUpgradeResult, ID: env.ID, Payload: payload}
+	})
+
+	task := e.createUpgradeTask(t, []uuid.UUID{e.nodeID})
+	startScheduler(t, e, hub)
+
+	got := e.waitTaskTerminal(t, task.ID)
+	if got.Status != "failed" {
+		t.Fatalf("任务状态 = %q, 期望 failed", got.Status)
+	}
+	targets, err := e.store.Targets(e.ctx, task.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(targets) != 1 || targets[0].Status != "failed" ||
+		targets[0].ErrorMessage != "节点未在新版本上线，可能需要人工回滚" {
+		t.Fatalf("超时升级目标结果不符: %+v", targets)
+	}
+	if frames := fn.received(); len(frames) != 1 {
+		t.Fatalf("收到帧数 = %d, 期望 1", len(frames))
+	}
+
+	// 失败也写 node.upgrade 审计
+	var detailRaw []byte
+	if err := e.pool.QueryRow(e.ctx,
+		`select detail from audit_logs where action = 'node.upgrade' and target_id = $1`,
+		e.nodeID.String(),
+	).Scan(&detailRaw); err != nil {
+		t.Fatalf("查询 node.upgrade 审计: %v", err)
+	}
+	var detail map[string]any
+	if err := json.Unmarshal(detailRaw, &detail); err != nil {
+		t.Fatal(err)
+	}
+	if detail["status"] != "failed" || detail["old_version"] != "0.1.0" || detail["new_version"] != "0.2.0" {
+		t.Fatalf("失败 node.upgrade 审计不符: %v", detail)
 	}
 }
 

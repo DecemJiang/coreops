@@ -137,6 +137,28 @@ func (s *Store) List(ctx context.Context) ([]Package, error) {
 	return pkgs, nil
 }
 
+// Get 按 ID 查询升级包元信息；不存在时返回 ErrNotFound
+func (s *Store) Get(ctx context.Context, id uuid.UUID) (Package, error) {
+	var (
+		pkg        Package
+		uploadedBy *uuid.UUID
+	)
+	err := s.pool.QueryRow(ctx,
+		`select id, version, arch, sha256, size_bytes, uploaded_by, created_at
+		 from node_packages where id = $1`, id,
+	).Scan(&pkg.ID, &pkg.Version, &pkg.Arch, &pkg.SHA256, &pkg.Size, &uploadedBy, &pkg.CreatedAt)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return Package{}, ErrNotFound
+	}
+	if err != nil {
+		return Package{}, fmt.Errorf("查询升级包: %w", err)
+	}
+	if uploadedBy != nil {
+		pkg.UploadedBy = *uploadedBy
+	}
+	return pkg, nil
+}
+
 // Open 返回升级包元信息与文件读取器；不存在时返回 ErrNotFound，调用方负责关闭
 func (s *Store) Open(ctx context.Context, id uuid.UUID) (Package, io.ReadCloser, error) {
 	var (

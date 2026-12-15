@@ -25,16 +25,29 @@ import (
 
 // 调度器默认配置
 const (
-	defaultPollInterval  = 2 * time.Second
-	defaultMaxInflight   = 50
-	defaultDispatchSlack = 10 * time.Second
+	defaultPollInterval    = 2 * time.Second
+	defaultMaxInflight     = 50
+	defaultDispatchSlack   = 10 * time.Second
+	defaultUpgradePoll     = 2 * time.Second
+	defaultUpgradeTimeout  = 120 * time.Second
+	upgradeDispatchTimeout = 120 * time.Second
 )
+
+// upgradeTimeoutMessage 升级轮询超时错误文案
+const upgradeTimeoutMessage = "节点未在新版本上线，可能需要人工回滚"
 
 // SchedulerConfig 调度器配置；零值字段使用默认值
 type SchedulerConfig struct {
 	Poll           time.Duration // 轮询间隔，默认 2s
 	MaxConcurrency int           // 全局在途下发上限，默认 50
 	DispatchSlack  time.Duration // 加在单台超时上的等待余量，默认 10s
+	UpgradePoll    time.Duration // 升级后轮询节点版本的间隔，默认 2s
+	UpgradeTimeout time.Duration // 升级后等待节点以新版本上线的总超时，默认 120s
+}
+
+// NodeVersionSource 节点版本与状态查询接口，*nodes.Registry 满足
+type NodeVersionSource interface {
+	NodeVersion(ctx context.Context, id uuid.UUID) (version, status string, err error)
 }
 
 // SchedulerInventory 调度器需要的主机、账户查询与指纹写回能力
@@ -49,11 +62,12 @@ type SchedulerInventory interface {
 
 // Scheduler 批量任务调度器
 type Scheduler struct {
-	store   *Store
-	inv     SchedulerInventory
-	peers   PeerSource
-	auditor *audit.Service
-	cfg     SchedulerConfig
+	store    *Store
+	inv      SchedulerInventory
+	peers    PeerSource
+	versions NodeVersionSource
+	auditor  *audit.Service
+	cfg      SchedulerConfig
 
 	// sem 全局并发上限信号量
 	sem chan struct{}
@@ -64,7 +78,7 @@ type Scheduler struct {
 }
 
 // NewScheduler 构造调度器并填充默认配置
-func NewScheduler(store *Store, inv SchedulerInventory, peers PeerSource, auditor *audit.Service, cfg SchedulerConfig) *Scheduler {
+func NewScheduler(store *Store, inv SchedulerInventory, peers PeerSource, versions NodeVersionSource, auditor *audit.Service, cfg SchedulerConfig) *Scheduler {
 	if cfg.Poll <= 0 {
 		cfg.Poll = defaultPollInterval
 	}
@@ -74,14 +88,21 @@ func NewScheduler(store *Store, inv SchedulerInventory, peers PeerSource, audito
 	if cfg.DispatchSlack <= 0 {
 		cfg.DispatchSlack = defaultDispatchSlack
 	}
+	if cfg.UpgradePoll <= 0 {
+		cfg.UpgradePoll = defaultUpgradePoll
+	}
+	if cfg.UpgradeTimeout <= 0 {
+		cfg.UpgradeTimeout = defaultUpgradeTimeout
+	}
 	return &Scheduler{
-		store:   store,
-		inv:     inv,
-		peers:   peers,
-		auditor: auditor,
-		cfg:     cfg,
-		sem:     make(chan struct{}, cfg.MaxConcurrency),
-		active:  make(map[uuid.UUID]bool),
+		store:    store,
+		inv:      inv,
+		peers:    peers,
+		versions: versions,
+		auditor:  auditor,
+		cfg:      cfg,
+		sem:      make(chan struct{}, cfg.MaxConcurrency),
+		active:   make(map[uuid.UUID]bool),
 	}
 }
 
@@ -258,10 +279,15 @@ func acquireSem(ctx context.Context, sem chan struct{}) bool {
 
 // taskContent 任务 content jsonb 的存储结构，与创建服务编码一致
 type taskContent struct {
-	Command   string            `json:"command"`
-	ScriptB64 string            `json:"script_b64"`
-	Files     []tunnel.FileSpec `json:"files"`
-	Backup    bool              `json:"backup"`
+	Command      string            `json:"command"`
+	ScriptB64    string            `json:"script_b64"`
+	Files        []tunnel.FileSpec `json:"files"`
+	Backup       bool              `json:"backup"`
+	PackageID    string            `json:"package_id"`
+	Version      string            `json:"version"`
+	SHA256       string            `json:"sha256"`
+	Size         int64             `json:"size"`
+	DownloadPath string            `json:"download_path"`
 }
 
 // dispatch 向节点下发单台目标并返回待落库的目标结果
@@ -279,6 +305,10 @@ func (s *Scheduler) dispatch(ctx context.Context, t Task, target Target) Target 
 		result.Status = "failed"
 		result.ErrorMessage = msg
 		return result
+	}
+	// 节点升级走专用编排：不查主机/账户，按版本轮询判定结果
+	if t.Kind == "node_upgrade" {
+		return s.dispatchUpgrade(ctx, t, target, result, fail)
 	}
 
 	peer, ok := s.peers.Peer(target.NodeID)
@@ -350,6 +380,132 @@ func (s *Scheduler) dispatch(ctx context.Context, t Task, target Target) Target 
 		}
 	}
 	return result
+}
+
+// dispatchUpgrade 向节点下发 node_upgrade 帧，回 replacing 后轮询新版本上线并写 node.upgrade 审计
+func (s *Scheduler) dispatchUpgrade(ctx context.Context, t Task, target Target, result Target, fail func(string) Target) Target {
+	var content taskContent
+	if err := json.Unmarshal(t.Content, &content); err != nil {
+		return fail("解析任务内容失败")
+	}
+	// 旧版本仅用于审计，查询失败不阻断升级
+	oldVersion := ""
+	if s.versions != nil {
+		if v, _, err := s.versions.NodeVersion(ctx, target.NodeID); err == nil {
+			oldVersion = v
+		}
+	}
+	peer, ok := s.peers.Peer(target.NodeID)
+	if !ok || peer == nil {
+		return fail("节点离线")
+	}
+	downloadPath := content.DownloadPath
+	if downloadPath == "" {
+		downloadPath = "/api/node/packages/" + content.PackageID + "/file"
+	}
+	payload, err := json.Marshal(tunnel.UpgradeDispatch{
+		TaskID:       t.ID.String(),
+		NodeID:       target.NodeID.String(),
+		Version:      content.Version,
+		PackageID:    content.PackageID,
+		SHA256:       content.SHA256,
+		Size:         content.Size,
+		DownloadPath: downloadPath,
+	})
+	if err != nil {
+		return fail("构造节点升级载荷失败")
+	}
+	resp, err := peer.Request(ctx, tunnel.Envelope{
+		Type:    tunnel.TypeNodeUpgrade,
+		ID:      uuid.NewString(),
+		Payload: payload,
+	}, upgradeDispatchTimeout)
+	if err != nil {
+		if errors.Is(err, context.DeadlineExceeded) {
+			return fail("等待节点响应超时")
+		}
+		return fail(fmt.Sprintf("调度失败: %v", err))
+	}
+	var ur tunnel.UpgradeResult
+	if err := json.Unmarshal(resp.Payload, &ur); err != nil {
+		return fail("解析节点结果失败")
+	}
+	switch ur.Status {
+	case "failed":
+		msg := ur.Error
+		if msg == "" {
+			msg = "节点升级失败"
+		}
+		result = fail(msg)
+	case "replacing", "succeeded":
+		if s.versions == nil {
+			result = fail("节点版本查询未配置")
+			break
+		}
+		if err := s.waitForNodeVersion(ctx, target.NodeID, content.Version); err != nil {
+			result = fail(upgradeTimeoutMessage)
+			break
+		}
+		result.Status = "succeeded"
+		result.ErrorMessage = ""
+	default:
+		result = fail("节点升级结果状态不合法")
+	}
+	// 目标终态确定后写节点升级审计；审计失败时成功结果降级为失败以尽量 fail-closed
+	// shortcut: 节点已完成替换无法回滚，审计失败只能把目标记为失败并靠日志兜底，升级为补偿事务时再说
+	if err := s.auditUpgrade(ctx, t.CreatedBy, target.NodeID, oldVersion, content.Version, result.Status); err != nil {
+		log.Printf("任务 %s 节点 %s 升级审计失败: %v", t.ID, target.NodeID, err)
+		if result.Status == "succeeded" {
+			result = fail("写入节点升级审计失败")
+		}
+	}
+	return result
+}
+
+// waitForNodeVersion 轮询节点直到以目标版本上线，超时或上下文取消返回错误
+func (s *Scheduler) waitForNodeVersion(ctx context.Context, nodeID uuid.UUID, version string) error {
+	deadline := time.Now().Add(s.cfg.UpgradeTimeout)
+	for {
+		gotVersion, status, err := s.versions.NodeVersion(ctx, nodeID)
+		if err == nil && status == "online" && gotVersion == version {
+			return nil
+		}
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
+			return fmt.Errorf("%s", upgradeTimeoutMessage)
+		}
+		wait := s.cfg.UpgradePoll
+		if wait > remaining {
+			wait = remaining
+		}
+		timer := time.NewTimer(wait)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return ctx.Err()
+		case <-timer.C:
+		}
+	}
+}
+
+// auditUpgrade 写单个节点的升级审计（成功/失败均记录），失败返回错误由调用方处理
+func (s *Scheduler) auditUpgrade(ctx context.Context, creator uuid.UUID, nodeID uuid.UUID, oldVersion, newVersion, status string) error {
+	var actorID *uuid.UUID
+	if creator != uuid.Nil {
+		actorID = &creator
+	}
+	return s.auditor.Log(ctx, audit.Entry{
+		ActorID:    actorID,
+		Action:     "node.upgrade",
+		TargetType: "node",
+		TargetID:   nodeID.String(),
+		Detail: map[string]any{
+			"node_id":     nodeID.String(),
+			"old_version": oldVersion,
+			"new_version": newVersion,
+			"status":      status,
+		},
+	})
 }
 
 // buildDispatchPayload 组装 command_dispatch 载荷；凭据只做 base64 编码，不解析明文

@@ -130,7 +130,7 @@ func New(cfg config.Config, deps Deps) (*http.Server, error) {
 		httpapi.NewRecordings(deps.Pool, invStore, recStorage).Register(mux, sessions)
 		// 批量任务：创建时展开目标并逐台授权，审计与任务落库 fail-closed
 		taskStore := task.NewStore(deps.Pool)
-		taskSvc := task.NewService(taskStore, invStore, hub, auditor)
+		taskSvc := task.NewService(taskStore, invStore, hub, pkgStore, auditor)
 		taskSvc.BackupRetentionDays = cfg.BackupRetentionDays
 		httpapi.NewTasks(taskSvc).Register(mux, sessions)
 		// 任务调度器：随进程生命周期运行，启动时恢复中断任务并轮询待执行任务
@@ -138,7 +138,7 @@ func New(cfg config.Config, deps Deps) (*http.Server, error) {
 		if schedCtx == nil {
 			schedCtx = context.Background()
 		}
-		scheduler := task.NewScheduler(taskStore, invStore, hub, auditor, task.SchedulerConfig{})
+		scheduler := task.NewScheduler(taskStore, invStore, hub, registry, auditor, task.SchedulerConfig{})
 		go scheduler.Run(schedCtx)
 	}
 

@@ -179,7 +179,7 @@ func newRollbackTestEnv(t *testing.T) *rollbackTestEnv {
 	return &rollbackTestEnv{
 		taskTestEnv: base,
 		inv:         inv,
-		svc:         NewService(base.store, inv, nil, audit.New(base.pool)),
+		svc:         NewService(base.store, inv, nil, nil, audit.New(base.pool)),
 	}
 }
 

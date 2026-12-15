@@ -63,6 +63,18 @@ func (r *Registry) NodeStatus(ctx context.Context, nodeID uuid.UUID) (string, er
 	return status, nil
 }
 
+// NodeVersion 查询节点当前版本与状态；节点不存在时返回 ErrNodeNotFound
+func (r *Registry) NodeVersion(ctx context.Context, nodeID uuid.UUID) (version, status string, err error) {
+	err = r.pool.QueryRow(ctx, `select version, status from nodes where id = $1`, nodeID).Scan(&version, &status)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return "", "", ErrNodeNotFound
+	}
+	if err != nil {
+		return "", "", fmt.Errorf("查询节点版本: %w", err)
+	}
+	return version, status, nil
+}
+
 // CertFingerprint 查询节点的证书指纹；节点不存在时返回 ErrNodeNotFound
 func (r *Registry) CertFingerprint(ctx context.Context, nodeID uuid.UUID) (string, error) {
 	var fp string

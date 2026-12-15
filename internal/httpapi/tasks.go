@@ -132,11 +132,37 @@ func (h *Tasks) create(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	r.Body = http.MaxBytesReader(w, r.Body, maxTaskBodyBytes)
-	var req task.CreateRequest
-	if !decodeJSON(w, r, &req) {
+	var raw struct {
+		task.CreateRequest
+		PackageID string   `json:"package_id"`
+		NodeIDs   []string `json:"node_ids"`
+	}
+	if !decodeJSON(w, r, &raw) {
 		return
 	}
-	created, err := h.svc.Create(r.Context(), user, req)
+	var (
+		created task.Task
+		err     error
+	)
+	if raw.Kind == "node_upgrade" {
+		pkgID, parseErr := uuid.Parse(raw.PackageID)
+		if parseErr != nil {
+			http.Error(w, "invalid package_id", http.StatusBadRequest)
+			return
+		}
+		nodeIDs := make([]uuid.UUID, 0, len(raw.NodeIDs))
+		for _, rawID := range raw.NodeIDs {
+			id, parseErr := uuid.Parse(rawID)
+			if parseErr != nil {
+				http.Error(w, "invalid node_id", http.StatusBadRequest)
+				return
+			}
+			nodeIDs = append(nodeIDs, id)
+		}
+		created, err = h.svc.CreateNodeUpgrade(r.Context(), user, pkgID, nodeIDs)
+	} else {
+		created, err = h.svc.Create(r.Context(), user, raw.CreateRequest)
+	}
 	if err != nil {
 		writeTaskErr(w, err)
 		return

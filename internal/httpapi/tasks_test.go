@@ -21,6 +21,7 @@ import (
 	"github.com/coreops/coreops/internal/auth"
 	"github.com/coreops/coreops/internal/db"
 	"github.com/coreops/coreops/internal/inventory"
+	"github.com/coreops/coreops/internal/nodepkg"
 	"github.com/coreops/coreops/internal/rbac"
 	"github.com/coreops/coreops/internal/task"
 	"github.com/coreops/coreops/internal/tunnel"
@@ -91,6 +92,7 @@ type taskCreateResp struct {
 	Status  string    `json:"status"`
 	Targets []struct {
 		TargetID     uuid.UUID `json:"target_id"`
+		TargetType   string    `json:"target_type"`
 		Status       string    `json:"status"`
 		AccountAlias string    `json:"account_alias"`
 		ErrorMessage string    `json:"error_message"`
@@ -100,7 +102,7 @@ type taskCreateResp struct {
 // TestTasksEndpointRequiresAuth 校验未登录提交任务或回滚返回 401（无需数据库）
 func TestTasksEndpointRequiresAuth(t *testing.T) {
 	mux := http.NewServeMux()
-	NewTasks(task.NewService(nil, nil, nil, nil)).Register(mux, nil)
+	NewTasks(task.NewService(nil, nil, nil, nil, nil)).Register(mux, nil)
 	rec := doJSON(mux, http.MethodPost, "/api/tasks", nil, `{}`)
 	if rec.Code != http.StatusUnauthorized {
 		t.Fatalf("状态码 = %d, 期望 401", rec.Code)
@@ -133,7 +135,7 @@ func TestCreateTaskRejectsUnauthorizedHosts(t *testing.T) {
 	sessions := auth.NewSessions(f.pool, time.Hour)
 	cookie := newTestSession(t, sessions, userID)
 	mux := http.NewServeMux()
-	NewTasks(task.NewService(task.NewStore(f.pool), f.inv, &tunnel.Hub{}, audit.New(f.pool))).Register(mux, sessions)
+	NewTasks(task.NewService(task.NewStore(f.pool), f.inv, &tunnel.Hub{}, nil, audit.New(f.pool))).Register(mux, sessions)
 
 	body := fmt.Sprintf(`{"kind":"command","target":{"host_ids":[%q,%q]},"command":"echo hi","strategy":{"batch_size":10,"concurrency":5,"on_failure":"continue","timeout_seconds":300}}`, h1, h2)
 	rec := doJSON(mux, http.MethodPost, "/api/tasks", cookie, body)
@@ -209,7 +211,7 @@ func TestCreateTaskRequiresSingleCredentialOrAlias(t *testing.T) {
 	sessions := auth.NewSessions(f.pool, time.Hour)
 	cookie := newTestSession(t, sessions, adminID)
 	mux := http.NewServeMux()
-	NewTasks(task.NewService(task.NewStore(f.pool), f.inv, &tunnel.Hub{}, audit.New(f.pool))).Register(mux, sessions)
+	NewTasks(task.NewService(task.NewStore(f.pool), f.inv, &tunnel.Hub{}, nil, audit.New(f.pool))).Register(mux, sessions)
 
 	noAlias := fmt.Sprintf(`{"kind":"command","target":{"host_ids":[%q]},"command":"echo hi","strategy":{"on_failure":"continue"}}`, h1)
 	rec := doJSON(mux, http.MethodPost, "/api/tasks", cookie, noAlias)
@@ -269,7 +271,7 @@ func TestCreateTaskExpansionExcludesArchivedHost(t *testing.T) {
 	sessions := auth.NewSessions(f.pool, time.Hour)
 	cookie := newTestSession(t, sessions, adminID)
 	mux := http.NewServeMux()
-	NewTasks(task.NewService(task.NewStore(f.pool), f.inv, &tunnel.Hub{}, audit.New(f.pool))).Register(mux, sessions)
+	NewTasks(task.NewService(task.NewStore(f.pool), f.inv, &tunnel.Hub{}, nil, audit.New(f.pool))).Register(mux, sessions)
 
 	byTag := fmt.Sprintf(`{"kind":"command","target":{"tag":%q},"command":"echo hi","strategy":{"on_failure":"continue"}}`, tag)
 	rec := doJSON(mux, http.MethodPost, "/api/tasks", cookie, byTag)
@@ -335,7 +337,7 @@ func TestTaskVisibleToCreatorAndScopedAuditor(t *testing.T) {
 
 	sessions := auth.NewSessions(f.pool, time.Hour)
 	mux := http.NewServeMux()
-	NewTasks(task.NewService(task.NewStore(f.pool), f.inv, &tunnel.Hub{}, audit.New(f.pool))).Register(mux, sessions)
+	NewTasks(task.NewService(task.NewStore(f.pool), f.inv, &tunnel.Hub{}, nil, audit.New(f.pool))).Register(mux, sessions)
 	creatorCookie := newTestSession(t, sessions, creatorID)
 	auditorCookie := newTestSession(t, sessions, auditorID)
 
@@ -436,7 +438,7 @@ func TestTaskOutputForbiddenForUnrelatedUser(t *testing.T) {
 	sessions := auth.NewSessions(f.pool, time.Hour)
 	cookie := newTestSession(t, sessions, otherID)
 	mux := http.NewServeMux()
-	NewTasks(task.NewService(task.NewStore(f.pool), f.inv, &tunnel.Hub{}, audit.New(f.pool))).Register(mux, sessions)
+	NewTasks(task.NewService(task.NewStore(f.pool), f.inv, &tunnel.Hub{}, nil, audit.New(f.pool))).Register(mux, sessions)
 
 	for _, path := range []string{
 		"/api/tasks/" + taskID.String(),
@@ -458,7 +460,7 @@ func TestTaskOutputForbiddenForUnrelatedUser(t *testing.T) {
 	}
 	// 目标不在任务内返回 404（创建者视角）
 	muxCreator := http.NewServeMux()
-	NewTasks(task.NewService(task.NewStore(f.pool), f.inv, &tunnel.Hub{}, audit.New(f.pool))).Register(muxCreator, sessions)
+	NewTasks(task.NewService(task.NewStore(f.pool), f.inv, &tunnel.Hub{}, nil, audit.New(f.pool))).Register(muxCreator, sessions)
 	creatorCookie := newTestSession(t, sessions, creatorID)
 	rec = doJSON(muxCreator, http.MethodGet, "/api/tasks/"+taskID.String()+"/targets/"+uuid.New().String()+"/output", creatorCookie, "")
 	if rec.Code != http.StatusNotFound {
@@ -487,7 +489,7 @@ func TestTaskVisibleToGlobalAuditorAndNodeTask(t *testing.T) {
 	_ = taskID
 	sessions := auth.NewSessions(f.pool, time.Hour)
 	mux := http.NewServeMux()
-	NewTasks(task.NewService(task.NewStore(f.pool), f.inv, &tunnel.Hub{}, audit.New(f.pool))).Register(mux, sessions)
+	NewTasks(task.NewService(task.NewStore(f.pool), f.inv, &tunnel.Hub{}, nil, audit.New(f.pool))).Register(mux, sessions)
 	path := "/api/tasks/" + taskID.String()
 
 	if rec := doJSON(mux, http.MethodGet, path, newTestSession(t, sessions, scopedID), ""); rec.Code != http.StatusForbidden {
@@ -516,7 +518,7 @@ func TestRollbackTaskEndpoint(t *testing.T) {
 	sessions := auth.NewSessions(f.pool, time.Hour)
 	cookie := newTestSession(t, sessions, adminID)
 	mux := http.NewServeMux()
-	NewTasks(task.NewService(task.NewStore(f.pool), f.inv, &tunnel.Hub{}, audit.New(f.pool))).Register(mux, sessions)
+	NewTasks(task.NewService(task.NewStore(f.pool), f.inv, &tunnel.Hub{}, nil, audit.New(f.pool))).Register(mux, sessions)
 	store := task.NewStore(f.pool)
 
 	now := time.Now().UTC()
@@ -629,7 +631,7 @@ func TestCreateTaskAuditFailureAbortsCreate(t *testing.T) {
 	sessions := auth.NewSessions(f.pool, time.Hour)
 	cookie := newTestSession(t, sessions, adminID)
 	mux := http.NewServeMux()
-	NewTasks(task.NewService(task.NewStore(f.pool), f.inv, &tunnel.Hub{}, audit.New(dead))).Register(mux, sessions)
+	NewTasks(task.NewService(task.NewStore(f.pool), f.inv, &tunnel.Hub{}, nil, audit.New(dead))).Register(mux, sessions)
 
 	body := fmt.Sprintf(`{"kind":"command","target":{"host_ids":[%q]},"command":"echo hi","strategy":{"on_failure":"continue"}}`, h1)
 	rec := doJSON(mux, http.MethodPost, "/api/tasks", cookie, body)
@@ -660,7 +662,7 @@ func TestRetryTaskEndpoint(t *testing.T) {
 	sessions := auth.NewSessions(f.pool, time.Hour)
 	cookie := newTestSession(t, sessions, adminID)
 	mux := http.NewServeMux()
-	NewTasks(task.NewService(task.NewStore(f.pool), f.inv, &tunnel.Hub{}, audit.New(f.pool))).Register(mux, sessions)
+	NewTasks(task.NewService(task.NewStore(f.pool), f.inv, &tunnel.Hub{}, nil, audit.New(f.pool))).Register(mux, sessions)
 	store := task.NewStore(f.pool)
 
 	now := time.Now().UTC()
@@ -757,5 +759,99 @@ func TestRetryTaskEndpoint(t *testing.T) {
 	rec = doJSON(mux, http.MethodPost, "/api/tasks/"+uuid.NewString()+"/retry", cookie, "")
 	if rec.Code != http.StatusNotFound {
 		t.Fatalf("不存在任务重试状态码 = %d，期望 404", rec.Code)
+	}
+}
+
+// TestCreateNodeUpgradeTask 集成：平台管理员提交节点升级任务，落库内容/策略/目标并写 task.create；非管理员 403
+func TestCreateNodeUpgradeTask(t *testing.T) {
+	f := newTaskTestFixture(t, 0)
+	adminID := insertTestUser(t, f.pool, true)
+	nonAdminID := insertTestUser(t, f.pool, false)
+	t.Cleanup(func() {
+		b := context.Background()
+		f.pool.Exec(b, `update tasks set parent_task_id = null where created_by in ($1, $2)`, adminID, nonAdminID)
+		f.pool.Exec(b, `delete from tasks where created_by in ($1, $2)`, adminID, nonAdminID)
+	})
+	pkgStore := nodepkg.NewStore(f.pool, t.TempDir())
+	pkg, err := pkgStore.Save(f.ctx, "2.0.0", "linux-amd64", strings.NewReader("new-binary"), adminID)
+	if err != nil {
+		t.Fatalf("准备升级包: %v", err)
+	}
+	t.Cleanup(func() {
+		f.pool.Exec(context.Background(), `delete from node_packages where id = $1`, pkg.ID)
+	})
+
+	sessions := auth.NewSessions(f.pool, time.Hour)
+	mux := http.NewServeMux()
+	NewTasks(task.NewService(task.NewStore(f.pool), f.inv, &tunnel.Hub{}, pkgStore, audit.New(f.pool))).Register(mux, sessions)
+
+	body := fmt.Sprintf(`{"kind":"node_upgrade","package_id":%q,"node_ids":[%q]}`, pkg.ID, f.nodeID)
+
+	// 非平台管理员被拒绝且不落任务
+	rec := doJSON(mux, http.MethodPost, "/api/tasks", newTestSession(t, sessions, nonAdminID), body)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("非管理员创建升级任务状态码 = %d，期望 403，响应 %s", rec.Code, rec.Body.String())
+	}
+	var nonAdminCount int
+	if err := f.pool.QueryRow(f.ctx, `select count(*) from tasks where created_by = $1`, nonAdminID).Scan(&nonAdminCount); err != nil {
+		t.Fatal(err)
+	}
+	if nonAdminCount != 0 {
+		t.Fatalf("非管理员仍创建了 %d 个任务", nonAdminCount)
+	}
+
+	// 平台管理员创建成功
+	rec = doJSON(mux, http.MethodPost, "/api/tasks", newTestSession(t, sessions, adminID), body)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("管理员创建升级任务状态码 = %d，期望 201，响应 %s", rec.Code, rec.Body.String())
+	}
+	var resp taskCreateResp
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("解析响应: %v (%s)", err, rec.Body.String())
+	}
+	if resp.Kind != "node_upgrade" || resp.Status != "pending" || len(resp.Targets) != 1 {
+		t.Fatalf("升级任务响应不符: %+v", resp)
+	}
+	if tg := resp.Targets[0]; tg.TargetID != f.nodeID || tg.TargetType != "node" || tg.Status != "pending" {
+		t.Fatalf("升级目标不符: %+v", tg)
+	}
+
+	// 任务 content 与固定策略
+	var contentRaw, strategyRaw []byte
+	if err := f.pool.QueryRow(f.ctx,
+		`select content, strategy from tasks where id = $1`, resp.ID,
+	).Scan(&contentRaw, &strategyRaw); err != nil {
+		t.Fatal(err)
+	}
+	var content map[string]any
+	if err := json.Unmarshal(contentRaw, &content); err != nil {
+		t.Fatal(err)
+	}
+	if content["package_id"] != pkg.ID.String() || content["version"] != "2.0.0" ||
+		content["sha256"] != pkg.SHA256 || content["size"] != float64(pkg.Size) ||
+		content["download_path"] != "/api/node/packages/"+pkg.ID.String()+"/file" {
+		t.Fatalf("升级任务 content 不符: %v", content)
+	}
+	var strategy task.Strategy
+	if err := json.Unmarshal(strategyRaw, &strategy); err != nil {
+		t.Fatal(err)
+	}
+	if strategy.BatchSize != 1 || strategy.Concurrency != 1 || strategy.OnFailure != "stop" || strategy.TimeoutSeconds != 120 {
+		t.Fatalf("升级任务策略不符: %+v", strategy)
+	}
+
+	// 审计 task.create: kind/targets/version
+	var detailRaw []byte
+	if err := f.pool.QueryRow(f.ctx,
+		`select detail from audit_logs where action = 'task.create' and target_id = $1`, resp.ID.String(),
+	).Scan(&detailRaw); err != nil {
+		t.Fatalf("查询 task.create 审计: %v", err)
+	}
+	var detail map[string]any
+	if err := json.Unmarshal(detailRaw, &detail); err != nil {
+		t.Fatal(err)
+	}
+	if detail["kind"] != "node_upgrade" || detail["targets"] != float64(1) || detail["version"] != "2.0.0" {
+		t.Fatalf("task.create detail 不符: %v", detail)
 	}
 }

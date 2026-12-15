@@ -18,6 +18,7 @@ import (
 	"github.com/coreops/coreops/internal/audit"
 	"github.com/coreops/coreops/internal/auth"
 	"github.com/coreops/coreops/internal/inventory"
+	"github.com/coreops/coreops/internal/nodepkg"
 	"github.com/coreops/coreops/internal/rbac"
 	"github.com/coreops/coreops/internal/tunnel"
 )
@@ -65,12 +66,18 @@ type CreateRequest struct {
 	Strategy     Strategy          `json:"strategy"`
 }
 
+// NodePackageLookup 升级包元信息查询接口，*nodepkg.Store 满足
+type NodePackageLookup interface {
+	Get(ctx context.Context, id uuid.UUID) (nodepkg.Package, error)
+}
+
 // Service 任务创建服务
 type Service struct {
-	store   *Store
-	inv     inventory.Store
-	peers   PeerSource
-	auditor *audit.Service
+	store    *Store
+	inv      inventory.Store
+	peers    PeerSource
+	packages NodePackageLookup
+	auditor  *audit.Service
 	// BackupRetentionDays 节点备份保留天数，中心据此拒绝过期回滚；零值按 7 天
 	BackupRetentionDays int
 }
@@ -84,8 +91,120 @@ func (s *Service) backupRetentionDays() int {
 }
 
 // NewService 构造任务创建服务；auditor 用于 fail-closed 写入 task.create
-func NewService(store *Store, inv inventory.Store, peers PeerSource, auditor *audit.Service) *Service {
-	return &Service{store: store, inv: inv, peers: peers, auditor: auditor}
+func NewService(store *Store, inv inventory.Store, peers PeerSource, packages NodePackageLookup, auditor *audit.Service) *Service {
+	return &Service{store: store, inv: inv, peers: peers, packages: packages, auditor: auditor}
+}
+
+// upgradeTaskContent 节点升级任务 content 的存储结构，与调度器解析一致
+type upgradeTaskContent struct {
+	PackageID    string `json:"package_id"`
+	Version      string `json:"version"`
+	SHA256       string `json:"sha256"`
+	Size         int64  `json:"size"`
+	DownloadPath string `json:"download_path"`
+}
+
+// CreateNodeUpgrade 创建节点升级任务：仅平台管理员，校验升级包与目标节点后写审计并落库
+func (s *Service) CreateNodeUpgrade(ctx context.Context, user auth.User, packageID uuid.UUID, nodeIDs []uuid.UUID) (Task, error) {
+	if !user.IsPlatformAdmin {
+		return Task{}, ErrForbidden
+	}
+	if len(nodeIDs) == 0 {
+		return Task{}, fmt.Errorf("%w: 至少选择一个节点", ErrInvalid)
+	}
+	// 去重并保持输入顺序
+	seen := make(map[uuid.UUID]bool, len(nodeIDs))
+	unique := make([]uuid.UUID, 0, len(nodeIDs))
+	for _, id := range nodeIDs {
+		if seen[id] {
+			continue
+		}
+		seen[id] = true
+		unique = append(unique, id)
+	}
+	if s.packages == nil {
+		return Task{}, fmt.Errorf("升级包存储未配置")
+	}
+	pkg, err := s.packages.Get(ctx, packageID)
+	if errors.Is(err, nodepkg.ErrNotFound) {
+		return Task{}, fmt.Errorf("%w: 升级包不存在", ErrInvalid)
+	}
+	if err != nil {
+		return Task{}, fmt.Errorf("查询升级包: %w", err)
+	}
+	nodes, err := s.inv.ListNodes(ctx, uuid.Nil)
+	if err != nil {
+		return Task{}, fmt.Errorf("查询节点列表: %w", err)
+	}
+	byID := make(map[uuid.UUID]inventory.Node, len(nodes))
+	for _, node := range nodes {
+		byID[node.ID] = node
+	}
+	for _, id := range unique {
+		node, ok := byID[id]
+		if !ok {
+			return Task{}, fmt.Errorf("%w: 节点不存在: %s", ErrInvalid, id)
+		}
+		if node.Status == "disabled" {
+			return Task{}, fmt.Errorf("%w: 节点已禁用: %s", ErrInvalid, id)
+		}
+	}
+
+	taskID := uuid.New()
+	targets := make([]Target, 0, len(unique))
+	for _, id := range unique {
+		targets = append(targets, Target{
+			TaskID:     taskID,
+			TargetID:   id,
+			NodeID:     id,
+			TargetType: "node",
+			Status:     "pending",
+		})
+	}
+	content, err := json.Marshal(upgradeTaskContent{
+		PackageID:    pkg.ID.String(),
+		Version:      pkg.Version,
+		SHA256:       pkg.SHA256,
+		Size:         pkg.Size,
+		DownloadPath: "/api/node/packages/" + pkg.ID.String() + "/file",
+	})
+	if err != nil {
+		return Task{}, fmt.Errorf("编码升级任务内容: %w", err)
+	}
+	t := Task{
+		ID:        taskID,
+		Kind:      "node_upgrade",
+		CreatedBy: user.ID,
+		Status:    "pending",
+		Content:   content,
+		Strategy: Strategy{
+			BatchSize:      1,
+			Concurrency:    1,
+			OnFailure:      "stop",
+			TimeoutSeconds: 120,
+		},
+		CreatedAt: time.Now().UTC(),
+	}
+
+	// 审计先于落库并 fail-closed：审计失败直接返回，不创建升级任务
+	actorID := user.ID
+	if err := s.auditor.Log(ctx, audit.Entry{
+		ActorID:    &actorID,
+		Action:     "task.create",
+		TargetType: "task",
+		TargetID:   taskID.String(),
+		Detail: map[string]any{
+			"kind":    "node_upgrade",
+			"targets": len(targets),
+			"version": pkg.Version,
+		},
+	}); err != nil {
+		return Task{}, fmt.Errorf("写入任务创建审计: %w", err)
+	}
+	if err := s.store.Create(ctx, t, targets); err != nil {
+		return Task{}, fmt.Errorf("创建升级任务: %w", err)
+	}
+	return t, nil
 }
 
 // Create 校验请求、展开目标并逐台授权，写审计后在同一事务落任务与目标
