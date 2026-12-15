@@ -425,6 +425,344 @@ func TestDisabledLDAPUserCannotProvision(t *testing.T) {
 	}
 }
 
+// TestGroupCRUDAndMembership 集成：组 CRUD、成员整体替换、重名 409、成员不存在 400，
+// 删除组清理成员与组授权并写入 group.create/update/delete 审计
+func TestGroupCRUDAndMembership(t *testing.T) {
+	ctx, pool := integrationPool(t)
+	sessions := auth.NewSessions(pool, time.Hour)
+	mux := newAdminTestMux(pool, sessions)
+	adminCookie := newTestSession(t, sessions, insertTestUser(t, pool, true))
+
+	suffix := uuid.NewString()
+	userIDs := make([]uuid.UUID, 0, 2)
+	for i, name := range []string{"group-u1-" + suffix, "group-u2-" + suffix} {
+		var id uuid.UUID
+		if err := pool.QueryRow(ctx,
+			`insert into users (username, display_name, source) values ($1, $2, 'local') returning id`,
+			name, fmt.Sprintf("组成员%d", i+1),
+		).Scan(&id); err != nil {
+			t.Fatal(err)
+		}
+		userIDs = append(userIDs, id)
+		t.Cleanup(func() {
+			pool.Exec(context.Background(), `delete from users where id = $1`, id)
+		})
+	}
+
+	groupName := "group-" + suffix
+	t.Cleanup(func() {
+		pool.Exec(context.Background(),
+			`delete from grants where subject_type = 'group'
+			 and subject_id in (select id from user_groups where name like $1)`, groupName+"%")
+		pool.Exec(context.Background(), `delete from user_groups where name like $1`, groupName+"%")
+	})
+
+	// 创建带成员的组
+	rec := doJSON(mux, http.MethodPost, "/api/groups", adminCookie,
+		fmt.Sprintf(`{"name":"  %s  ","description":"研发组","member_ids":["%s","%s"]}`,
+			groupName, userIDs[0], userIDs[1]))
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("创建组状态码 = %d, 期望 201，响应 %s", rec.Code, rec.Body.String())
+	}
+	var created admin.Group
+	if err := json.Unmarshal(rec.Body.Bytes(), &created); err != nil {
+		t.Fatal(err)
+	}
+	if created.ID == uuid.Nil || created.Name != groupName || len(created.Members) != 2 {
+		t.Fatalf("创建组响应不符: %+v", created)
+	}
+
+	// GET /api/groups 返回成员用户名与显示名
+	rec = doJSON(mux, http.MethodGet, "/api/groups", adminCookie, "")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("列出组状态码 = %d, 期望 200，响应 %s", rec.Code, rec.Body.String())
+	}
+	var groups []admin.Group
+	if err := json.Unmarshal(rec.Body.Bytes(), &groups); err != nil {
+		t.Fatal(err)
+	}
+	found := false
+	for _, g := range groups {
+		if g.ID != created.ID {
+			continue
+		}
+		found = true
+		if len(g.Members) != 2 {
+			t.Fatalf("组列表成员数 = %d, 期望 2", len(g.Members))
+		}
+		for _, m := range g.Members {
+			if m.ID == uuid.Nil || m.Username == "" || m.DisplayName == "" {
+				t.Fatalf("组成员信息不完整: %+v", m)
+			}
+		}
+	}
+	if !found {
+		t.Fatalf("GET /api/groups 未返回新建组 %s", created.ID)
+	}
+
+	// PUT 整体替换成员
+	rec = doJSON(mux, http.MethodPut, "/api/groups/"+created.ID.String(), adminCookie,
+		fmt.Sprintf(`{"name":%q,"description":"仅保留成员2","member_ids":["%s"]}`, groupName, userIDs[1]))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("更新组状态码 = %d, 期望 200，响应 %s", rec.Code, rec.Body.String())
+	}
+	var updated admin.Group
+	if err := json.Unmarshal(rec.Body.Bytes(), &updated); err != nil {
+		t.Fatal(err)
+	}
+	if len(updated.Members) != 1 || updated.Members[0].ID != userIDs[1] {
+		t.Fatalf("更新组成员 = %+v, 期望仅成员2 %s", updated.Members, userIDs[1])
+	}
+
+	// 重名 409
+	beforeDup := adminAuditCount(t, pool, "group.create", groupName)
+	rec = doJSON(mux, http.MethodPost, "/api/groups", adminCookie,
+		fmt.Sprintf(`{"name":%q,"description":"重复","member_ids":[]}`, groupName))
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("重名创建组状态码 = %d, 期望 409，响应 %s", rec.Code, rec.Body.String())
+	}
+	if got := adminAuditCount(t, pool, "group.create", groupName); got != beforeDup {
+		t.Fatalf("重名创建组后 group.create 审计数 = %d, 期望保持 %d", got, beforeDup)
+	}
+
+	// 成员不存在 400 且不写审计
+	badName := groupName + "-bad"
+	beforeBad := adminAuditCount(t, pool, "group.create", badName)
+	rec = doJSON(mux, http.MethodPost, "/api/groups", adminCookie,
+		fmt.Sprintf(`{"name":%q,"description":"非法成员","member_ids":["%s"]}`, badName, uuid.NewString()))
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("成员不存在状态码 = %d, 期望 400，响应 %s", rec.Code, rec.Body.String())
+	}
+	if got := adminAuditCount(t, pool, "group.create", badName); got != beforeBad {
+		t.Fatalf("成员不存在后 group.create 审计数 = %d, 期望保持 %d", got, beforeBad)
+	}
+
+	// 插入组授权，删除组后应被清理
+	if _, err := pool.Exec(ctx,
+		`insert into grants (subject_type, subject_id, actions, scope_type)
+		 values ('group', $1, $2, 'global')`,
+		created.ID, []string{"cmdb:read"},
+	); err != nil {
+		t.Fatal(err)
+	}
+	rec = doJSON(mux, http.MethodDelete, "/api/groups/"+created.ID.String(), adminCookie, "")
+	if rec.Code != http.StatusNoContent {
+		t.Fatalf("删除组状态码 = %d, 期望 204，响应 %s", rec.Code, rec.Body.String())
+	}
+
+	var memberCount, grantCount, groupCount int
+	if err := pool.QueryRow(ctx,
+		`select count(*) from user_group_members where group_id = $1`, created.ID,
+	).Scan(&memberCount); err != nil {
+		t.Fatal(err)
+	}
+	if err := pool.QueryRow(ctx,
+		`select count(*) from grants where subject_type = 'group' and subject_id = $1`, created.ID,
+	).Scan(&grantCount); err != nil {
+		t.Fatal(err)
+	}
+	if err := pool.QueryRow(ctx,
+		`select count(*) from user_groups where id = $1`, created.ID,
+	).Scan(&groupCount); err != nil {
+		t.Fatal(err)
+	}
+	if memberCount != 0 || grantCount != 0 || groupCount != 0 {
+		t.Fatalf("删除组后残留 members=%d grants=%d groups=%d, 期望均为 0",
+			memberCount, grantCount, groupCount)
+	}
+
+	if got := adminAuditCount(t, pool, "group.create", groupName); got != 1 {
+		t.Fatalf("group.create 审计数 = %d, 期望 1", got)
+	}
+	if got := adminAuditCount(t, pool, "group.update", created.ID.String()); got != 1 {
+		t.Fatalf("group.update 审计数 = %d, 期望 1", got)
+	}
+	if got := adminAuditCount(t, pool, "group.delete", created.ID.String()); got != 1 {
+		t.Fatalf("group.delete 审计数 = %d, 期望 1", got)
+	}
+}
+
+// TestRoleCRUDAndValidation 集成：角色 CRUD、未知动作与 platform:admin 400 且不写审计、
+// 重名 409、被授权引用时删除 409，撤销授权后可删除并写入 role.create/update/delete 审计
+func TestRoleCRUDAndValidation(t *testing.T) {
+	ctx, pool := integrationPool(t)
+	sessions := auth.NewSessions(pool, time.Hour)
+	mux := newAdminTestMux(pool, sessions)
+	adminCookie := newTestSession(t, sessions, insertTestUser(t, pool, true))
+
+	suffix := uuid.NewString()
+	roleName := "role-" + suffix
+	roleNameV2 := roleName + "-v2"
+	t.Cleanup(func() {
+		pool.Exec(context.Background(),
+			`delete from grants where role_id in (select id from roles where name like $1)`, roleName+"%")
+		pool.Exec(context.Background(), `delete from roles where name like $1`, roleName+"%")
+	})
+
+	// 非法动作 400 且不写审计
+	beforeInvalid := adminAuditCount(t, pool, "role.create", "")
+	for _, actions := range []string{`["unknown:action"]`, `["platform:admin"]`, `[]`} {
+		rec := doJSON(mux, http.MethodPost, "/api/roles", adminCookie,
+			fmt.Sprintf(`{"name":%q,"description":"非法","actions":%s}`, roleName+"-bad", actions))
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("非法动作 %s 状态码 = %d, 期望 400，响应 %s", actions, rec.Code, rec.Body.String())
+		}
+	}
+	if got := adminAuditCount(t, pool, "role.create", ""); got != beforeInvalid {
+		t.Fatalf("非法动作后 role.create 审计数 = %d, 期望保持 %d", got, beforeInvalid)
+	}
+
+	// 创建角色，重复动作被去重
+	rec := doJSON(mux, http.MethodPost, "/api/roles", adminCookie,
+		fmt.Sprintf(`{"name":%q,"description":"终端角色","actions":["host:terminal","cmdb:read","host:terminal"]}`,
+			roleName))
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("创建角色状态码 = %d, 期望 201，响应 %s", rec.Code, rec.Body.String())
+	}
+	var created admin.Role
+	if err := json.Unmarshal(rec.Body.Bytes(), &created); err != nil {
+		t.Fatal(err)
+	}
+	if created.ID == uuid.Nil || created.Name != roleName || len(created.Actions) != 2 {
+		t.Fatalf("创建角色响应不符: %+v", created)
+	}
+
+	// 重名 409 且不写审计
+	beforeDup := adminAuditCount(t, pool, "role.create", roleName)
+	rec = doJSON(mux, http.MethodPost, "/api/roles", adminCookie,
+		fmt.Sprintf(`{"name":%q,"description":"重复","actions":["cmdb:read"]}`, roleName))
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("重名创建角色状态码 = %d, 期望 409，响应 %s", rec.Code, rec.Body.String())
+	}
+	if got := adminAuditCount(t, pool, "role.create", roleName); got != beforeDup {
+		t.Fatalf("重名创建角色后 role.create 审计数 = %d, 期望保持 %d", got, beforeDup)
+	}
+
+	// 列表包含新角色
+	rec = doJSON(mux, http.MethodGet, "/api/roles", adminCookie, "")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("列出角色状态码 = %d, 期望 200，响应 %s", rec.Code, rec.Body.String())
+	}
+	var roles []admin.Role
+	if err := json.Unmarshal(rec.Body.Bytes(), &roles); err != nil {
+		t.Fatal(err)
+	}
+	found := false
+	for _, r := range roles {
+		if r.ID == created.ID {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("GET /api/roles 未返回新建角色 %s", created.ID)
+	}
+
+	// 更新角色
+	rec = doJSON(mux, http.MethodPut, "/api/roles/"+created.ID.String(), adminCookie,
+		fmt.Sprintf(`{"name":%q,"description":"只读角色","actions":["monitor:view","audit:view"]}`, roleNameV2))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("更新角色状态码 = %d, 期望 200，响应 %s", rec.Code, rec.Body.String())
+	}
+	var updated admin.Role
+	if err := json.Unmarshal(rec.Body.Bytes(), &updated); err != nil {
+		t.Fatal(err)
+	}
+	if updated.Name != roleNameV2 || len(updated.Actions) != 2 {
+		t.Fatalf("更新角色响应不符: %+v", updated)
+	}
+
+	// 更新非法动作 400 且不写审计
+	beforeBadUpdate := adminAuditCount(t, pool, "role.update", created.ID.String())
+	rec = doJSON(mux, http.MethodPut, "/api/roles/"+created.ID.String(), adminCookie,
+		fmt.Sprintf(`{"name":%q,"description":"非法","actions":["platform:admin"]}`, roleNameV2))
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("更新非法动作状态码 = %d, 期望 400，响应 %s", rec.Code, rec.Body.String())
+	}
+	if got := adminAuditCount(t, pool, "role.update", created.ID.String()); got != beforeBadUpdate {
+		t.Fatalf("更新非法动作后 role.update 审计数 = %d, 期望保持 %d", got, beforeBadUpdate)
+	}
+
+	// 授权引用角色时删除返回 409
+	grantUser := insertTestUser(t, pool, false)
+	if _, err := pool.Exec(ctx,
+		`insert into grants (subject_type, subject_id, actions, scope_type, role_id)
+		 values ('user', $1, $2, 'global', $3)`,
+		grantUser, []string{"monitor:view"}, created.ID,
+	); err != nil {
+		t.Fatal(err)
+	}
+	beforeDelete := adminAuditCount(t, pool, "role.delete", created.ID.String())
+	rec = doJSON(mux, http.MethodDelete, "/api/roles/"+created.ID.String(), adminCookie, "")
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("被引用角色删除状态码 = %d, 期望 409，响应 %s", rec.Code, rec.Body.String())
+	}
+	if got := adminAuditCount(t, pool, "role.delete", created.ID.String()); got != beforeDelete {
+		t.Fatalf("被引用角色删除后 role.delete 审计数 = %d, 期望保持 %d", got, beforeDelete)
+	}
+
+	// 撤销授权后删除成功
+	if _, err := pool.Exec(ctx, `delete from grants where role_id = $1`, created.ID); err != nil {
+		t.Fatal(err)
+	}
+	rec = doJSON(mux, http.MethodDelete, "/api/roles/"+created.ID.String(), adminCookie, "")
+	if rec.Code != http.StatusNoContent {
+		t.Fatalf("删除角色状态码 = %d, 期望 204，响应 %s", rec.Code, rec.Body.String())
+	}
+	var roleCount int
+	if err := pool.QueryRow(ctx, `select count(*) from roles where id = $1`, created.ID).Scan(&roleCount); err != nil {
+		t.Fatal(err)
+	}
+	if roleCount != 0 {
+		t.Fatalf("删除角色后剩余 %d 行, 期望 0", roleCount)
+	}
+
+	if got := adminAuditCount(t, pool, "role.create", roleName); got != 1 {
+		t.Fatalf("role.create 审计数 = %d, 期望 1", got)
+	}
+	if got := adminAuditCount(t, pool, "role.update", created.ID.String()); got != 1 {
+		t.Fatalf("role.update 审计数 = %d, 期望 1", got)
+	}
+	if got := adminAuditCount(t, pool, "role.delete", created.ID.String()); got != 1 {
+		t.Fatalf("role.delete 审计数 = %d, 期望 1", got)
+	}
+}
+
+// TestGroupRoleRoutesRequireAdmin 集成：组/角色接口未登录 401，普通用户 403
+func TestGroupRoleRoutesRequireAdmin(t *testing.T) {
+	_, pool := integrationPool(t)
+	sessions := auth.NewSessions(pool, time.Hour)
+	mux := newAdminTestMux(pool, sessions)
+	userCookie := newTestSession(t, sessions, insertTestUser(t, pool, false))
+
+	id := uuid.NewString()
+	requests := []struct {
+		method string
+		path   string
+		body   string
+	}{
+		{http.MethodGet, "/api/groups", ""},
+		{http.MethodPost, "/api/groups", `{"name":"g","member_ids":[]}`},
+		{http.MethodPut, "/api/groups/" + id, `{"name":"g","member_ids":[]}`},
+		{http.MethodDelete, "/api/groups/" + id, ""},
+		{http.MethodGet, "/api/roles", ""},
+		{http.MethodPost, "/api/roles", `{"name":"r","actions":["cmdb:read"]}`},
+		{http.MethodPut, "/api/roles/" + id, `{"name":"r","actions":["cmdb:read"]}`},
+		{http.MethodDelete, "/api/roles/" + id, ""},
+	}
+	for _, req := range requests {
+		rec := doJSON(mux, req.method, req.path, nil, req.body)
+		if rec.Code != http.StatusUnauthorized {
+			t.Fatalf("未登录 %s %s 状态码 = %d, 期望 401，响应 %s",
+				req.method, req.path, rec.Code, rec.Body.String())
+		}
+		rec = doJSON(mux, req.method, req.path, userCookie, req.body)
+		if rec.Code != http.StatusForbidden {
+			t.Fatalf("普通用户 %s %s 状态码 = %d, 期望 403，响应 %s",
+				req.method, req.path, rec.Code, rec.Body.String())
+		}
+	}
+}
+
 // adminAuditCount 统计指定动作与目标（targetID 为空串时不限目标）的审计条数
 func adminAuditCount(t *testing.T, pool *pgxpool.Pool, action, targetID string) int {
 	t.Helper()

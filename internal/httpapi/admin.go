@@ -9,10 +9,13 @@ import (
 	"net/http"
 	"strings"
 
+	"github.com/google/uuid"
+
 	"github.com/coreops/coreops/internal/admin"
 	"github.com/coreops/coreops/internal/audit"
 	"github.com/coreops/coreops/internal/auth"
 	"github.com/coreops/coreops/internal/inventory"
+	"github.com/coreops/coreops/internal/rbac"
 )
 
 // Admin 管理接口集合，持有管理服务、inventory 存储与服务及审计器
@@ -37,6 +40,14 @@ func (h *Admin) Register(mux *http.ServeMux, sessions *auth.Sessions) {
 	mux.Handle("POST /api/users", require(h.createUser))
 	mux.Handle("PUT /api/users/{id}", require(h.updateUser))
 	mux.Handle("PUT /api/users/{id}/password", require(h.resetPassword))
+	mux.Handle("GET /api/groups", require(h.listGroups))
+	mux.Handle("POST /api/groups", require(h.createGroup))
+	mux.Handle("PUT /api/groups/{id}", require(h.updateGroup))
+	mux.Handle("DELETE /api/groups/{id}", require(h.deleteGroup))
+	mux.Handle("GET /api/roles", require(h.listRoles))
+	mux.Handle("POST /api/roles", require(h.createRole))
+	mux.Handle("PUT /api/roles/{id}", require(h.updateRole))
+	mux.Handle("DELETE /api/roles/{id}", require(h.deleteRole))
 }
 
 // requireAdmin 校验当前用户为平台管理员，未登录 401，非管理员 403
@@ -201,6 +212,248 @@ func (h *Admin) resetPassword(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := h.svc.ResetPassword(r.Context(), id, req.Password); err != nil {
+		writeAdminErr(w, err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+// groupRequest 创建或更新用户组请求体
+type groupRequest struct {
+	Name        string      `json:"name"`
+	Description string      `json:"description"`
+	MemberIDs   []uuid.UUID `json:"member_ids"`
+}
+
+// roleRequest 创建或更新角色请求体
+type roleRequest struct {
+	Name        string        `json:"name"`
+	Description string        `json:"description"`
+	Actions     []rbac.Action `json:"actions"`
+}
+
+// listGroups 处理 GET /api/groups
+func (h *Admin) listGroups(w http.ResponseWriter, r *http.Request) {
+	groups, err := h.svc.ListGroups(r.Context())
+	if err != nil {
+		writeAdminErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, groups)
+}
+
+// createGroup 处理 POST /api/groups；校验入参与成员后先写审计再创建
+func (h *Admin) createGroup(w http.ResponseWriter, r *http.Request) {
+	var req groupRequest
+	if !decodeJSON(w, r, &req) {
+		return
+	}
+	name := strings.TrimSpace(req.Name)
+	description := strings.TrimSpace(req.Description)
+	// 纯校验与冲突/成员存在性预检先于审计，被拒请求不留下 group.create 记录
+	if err := h.svc.CheckCreateGroup(r.Context(), req.Name, req.Description, req.MemberIDs); err != nil {
+		writeAdminErr(w, err)
+		return
+	}
+	if !writeAudit(w, r, h.auditor, audit.Entry{
+		ActorID:    auditActor(r),
+		Action:     "group.create",
+		TargetType: "group",
+		TargetID:   name,
+		Detail: map[string]any{
+			"name":        name,
+			"description": description,
+			"member_ids":  req.MemberIDs,
+		},
+	}) {
+		return
+	}
+	group, err := h.svc.CreateGroup(r.Context(), req.Name, req.Description, req.MemberIDs)
+	if err != nil {
+		writeAdminErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusCreated, group)
+}
+
+// updateGroup 处理 PUT /api/groups/{id}；校验存在性与成员后先写审计再更新
+func (h *Admin) updateGroup(w http.ResponseWriter, r *http.Request) {
+	id, ok := pathUUID(w, r)
+	if !ok {
+		return
+	}
+	var req groupRequest
+	if !decodeJSON(w, r, &req) {
+		return
+	}
+	name := strings.TrimSpace(req.Name)
+	description := strings.TrimSpace(req.Description)
+	// 存在性、重名与成员预检先于审计，被拒请求不留下 group.update 记录
+	if err := h.svc.CheckUpdateGroup(r.Context(), id, req.Name, req.Description, req.MemberIDs); err != nil {
+		writeAdminErr(w, err)
+		return
+	}
+	if !writeAudit(w, r, h.auditor, audit.Entry{
+		ActorID:    auditActor(r),
+		Action:     "group.update",
+		TargetType: "group",
+		TargetID:   id.String(),
+		Detail: map[string]any{
+			"name":        name,
+			"description": description,
+			"member_ids":  req.MemberIDs,
+		},
+	}) {
+		return
+	}
+	group, err := h.svc.UpdateGroup(r.Context(), id, req.Name, req.Description, req.MemberIDs)
+	if err != nil {
+		writeAdminErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, group)
+}
+
+// deleteGroup 处理 DELETE /api/groups/{id}；确认存在后先写审计再删除
+func (h *Admin) deleteGroup(w http.ResponseWriter, r *http.Request) {
+	id, ok := pathUUID(w, r)
+	if !ok {
+		return
+	}
+	// 不存在先返回 404，不写 group.delete 审计
+	if err := h.svc.CheckDeleteGroup(r.Context(), id); err != nil {
+		writeAdminErr(w, err)
+		return
+	}
+	if !writeAudit(w, r, h.auditor, audit.Entry{
+		ActorID:    auditActor(r),
+		Action:     "group.delete",
+		TargetType: "group",
+		TargetID:   id.String(),
+		Detail:     map[string]any{},
+	}) {
+		return
+	}
+	if err := h.svc.DeleteGroup(r.Context(), id); err != nil {
+		writeAdminErr(w, err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+// listRoles 处理 GET /api/roles
+func (h *Admin) listRoles(w http.ResponseWriter, r *http.Request) {
+	roles, err := h.svc.ListRoles(r.Context())
+	if err != nil {
+		writeAdminErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, roles)
+}
+
+// createRole 处理 POST /api/roles；校验动作与重名后先写审计再创建
+func (h *Admin) createRole(w http.ResponseWriter, r *http.Request) {
+	var req roleRequest
+	if !decodeJSON(w, r, &req) {
+		return
+	}
+	actions, err := admin.NormalizeActions(req.Actions)
+	if err != nil {
+		writeAdminErr(w, err)
+		return
+	}
+	name := strings.TrimSpace(req.Name)
+	description := strings.TrimSpace(req.Description)
+	// 冲突预检先于审计，被拒请求不留下 role.create 记录
+	if err := h.svc.CheckCreateRole(r.Context(), req.Name, req.Description, actions); err != nil {
+		writeAdminErr(w, err)
+		return
+	}
+	if !writeAudit(w, r, h.auditor, audit.Entry{
+		ActorID:    auditActor(r),
+		Action:     "role.create",
+		TargetType: "role",
+		TargetID:   name,
+		Detail: map[string]any{
+			"name":        name,
+			"description": description,
+			"actions":     actions,
+		},
+	}) {
+		return
+	}
+	role, err := h.svc.CreateRole(r.Context(), req.Name, req.Description, actions)
+	if err != nil {
+		writeAdminErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusCreated, role)
+}
+
+// updateRole 处理 PUT /api/roles/{id}；校验动作、存在性与重名后先写审计再更新
+func (h *Admin) updateRole(w http.ResponseWriter, r *http.Request) {
+	id, ok := pathUUID(w, r)
+	if !ok {
+		return
+	}
+	var req roleRequest
+	if !decodeJSON(w, r, &req) {
+		return
+	}
+	actions, err := admin.NormalizeActions(req.Actions)
+	if err != nil {
+		writeAdminErr(w, err)
+		return
+	}
+	name := strings.TrimSpace(req.Name)
+	description := strings.TrimSpace(req.Description)
+	// 存在性与重名预检先于审计，被拒请求不留下 role.update 记录
+	if err := h.svc.CheckUpdateRole(r.Context(), id, req.Name, req.Description, actions); err != nil {
+		writeAdminErr(w, err)
+		return
+	}
+	if !writeAudit(w, r, h.auditor, audit.Entry{
+		ActorID:    auditActor(r),
+		Action:     "role.update",
+		TargetType: "role",
+		TargetID:   id.String(),
+		Detail: map[string]any{
+			"name":        name,
+			"description": description,
+			"actions":     actions,
+		},
+	}) {
+		return
+	}
+	role, err := h.svc.UpdateRole(r.Context(), id, req.Name, req.Description, actions)
+	if err != nil {
+		writeAdminErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, role)
+}
+
+// deleteRole 处理 DELETE /api/roles/{id}；校验存在性与无授权引用后先写审计再删除
+func (h *Admin) deleteRole(w http.ResponseWriter, r *http.Request) {
+	id, ok := pathUUID(w, r)
+	if !ok {
+		return
+	}
+	// 不存在或被引用先返回 404/409，不写 role.delete 审计
+	if err := h.svc.CheckDeleteRole(r.Context(), id); err != nil {
+		writeAdminErr(w, err)
+		return
+	}
+	if !writeAudit(w, r, h.auditor, audit.Entry{
+		ActorID:    auditActor(r),
+		Action:     "role.delete",
+		TargetType: "role",
+		TargetID:   id.String(),
+		Detail:     map[string]any{},
+	}) {
+		return
+	}
+	if err := h.svc.DeleteRole(r.Context(), id); err != nil {
 		writeAdminErr(w, err)
 		return
 	}
