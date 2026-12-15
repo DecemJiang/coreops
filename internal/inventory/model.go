@@ -44,7 +44,7 @@ type Node struct {
 	LastSeenAt *time.Time `json:"last_seen_at,omitempty"`
 }
 
-// Host 主机元信息
+// Host 主机元信息，含 CMDB 固定资产字段（自定义字段见 CMDB 接口）
 type Host struct {
 	ID       uuid.UUID         `json:"id"`
 	NodeID   uuid.UUID         `json:"node_id"`
@@ -59,6 +59,16 @@ type Host struct {
 	ArchivedAt *time.Time `json:"archived_at,omitempty"`
 	CreatedAt  time.Time  `json:"created_at"`
 	UpdatedAt  time.Time  `json:"updated_at"`
+	// 资产固定字段，数值字段为 nil 表示未设置
+	IDC      string `json:"idc"`
+	Rack     string `json:"rack"`
+	Purpose  string `json:"purpose"`
+	Owner    string `json:"owner"`
+	Env      string `json:"env"`
+	AssetNo  string `json:"asset_no"`
+	CPUCores *int   `json:"cpu_cores"`
+	MemMB    *int   `json:"mem_mb"`
+	DiskGB   *int   `json:"disk_gb"`
 }
 
 // HostAccount 主机账户元信息；凭据只存密文且不对外输出
@@ -78,13 +88,20 @@ type Domain struct {
 	SiteID *uuid.UUID `json:"site_id,omitempty"`
 }
 
-// HostFilter 主机筛选条件；Tag 为 k=v，Query 对名称与地址做大小写不敏感匹配
+// HostFilter 主机筛选条件；Tag 为 k=v，Query 对名称、地址、负责人、用途与资产编号做大小写不敏感匹配
 type HostFilter struct {
 	NodeID          uuid.UUID
 	DomainID        uuid.UUID
 	Tag             string
 	Query           string
+	IDC             string
+	Owner           string
+	Env             string
+	Purpose         string
+	OS              string
 	IncludeArchived bool
+	Limit           int
+	Offset          int
 }
 
 // Store inventory 持久化接口
@@ -109,8 +126,8 @@ type Store interface {
 	CreateHost(ctx context.Context, h Host) (Host, error)
 	// UpdateHost 更新主机
 	UpdateHost(ctx context.Context, h Host) (Host, error)
-	// UpsertHost 按 (node_id, address, port) 幂等写入主机
-	UpsertHost(ctx context.Context, h Host) (Host, error)
+	// UpsertHost 按 (node_id, address, port) 幂等写入主机，资产变更以 actorID 记入 asset_history
+	UpsertHost(ctx context.Context, h Host, actorID uuid.UUID) (Host, error)
 	// ArchiveHost 归档主机（软删除）
 	ArchiveHost(ctx context.Context, id uuid.UUID) error
 	// RestoreHost 恢复已归档主机

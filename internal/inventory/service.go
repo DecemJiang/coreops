@@ -51,13 +51,13 @@ func (s *Service) UpdateHost(ctx context.Context, h Host) (Host, error) {
 	return host, nil
 }
 
-// UpsertHost 校验并幂等写入主机，供 CSV 导入复用同一套字段校验
-func (s *Service) UpsertHost(ctx context.Context, h Host) (Host, error) {
+// UpsertHost 校验并幂等写入主机，供 CSV 导入复用同一套字段校验，资产变更历史记录 actorID
+func (s *Service) UpsertHost(ctx context.Context, h Host, actorID uuid.UUID) (Host, error) {
 	if err := validateHost(h); err != nil {
 		return Host{}, err
 	}
 	h.OS = defaultOS(h.OS)
-	host, err := s.store.UpsertHost(ctx, h)
+	host, err := s.store.UpsertHost(ctx, h, actorID)
 	if err != nil {
 		return Host{}, fmt.Errorf("导入主机: %w", err)
 	}

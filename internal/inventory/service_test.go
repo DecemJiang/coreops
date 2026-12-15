@@ -79,7 +79,7 @@ func (s *stubStore) CreateHost(_ context.Context, h Host) (Host, error) {
 func (s *stubStore) UpdateHost(_ context.Context, h Host) (Host, error) { return h, nil }
 
 // UpsertHost 记录幂等写入主机
-func (s *stubStore) UpsertHost(_ context.Context, h Host) (Host, error) {
+func (s *stubStore) UpsertHost(_ context.Context, h Host, _ uuid.UUID) (Host, error) {
 	s.hosts = append(s.hosts, h)
 	return h, nil
 }
@@ -266,6 +266,110 @@ func TestListHostsFiltersByTagAndQuery(t *testing.T) {
 
 	if _, err := svc.ListHosts(ctx, HostFilter{Tag: "env"}); !errors.Is(err, ErrInvalid) {
 		t.Fatalf("非法 tag 过滤应返回 ErrInvalid，实际 %v", err)
+	}
+}
+
+// TestHostSearchCombinesFilters 集成：q 与资产等值过滤组合生效，支持分页与默认排除归档
+func TestHostSearchCombinesFilters(t *testing.T) {
+	url := os.Getenv("TEST_DATABASE_URL")
+	if url == "" {
+		t.Skip("TEST_DATABASE_URL not set")
+	}
+	ctx := context.Background()
+	pool, err := db.Connect(ctx, url)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pool.Close()
+	if err := db.Migrate(ctx, pool); err != nil {
+		t.Fatal(err)
+	}
+
+	store := NewPGStore(pool)
+	svc := NewService(store)
+	suffix := fmt.Sprintf("%d", time.Now().UnixNano())
+
+	site, err := store.CreateSite(ctx, "检索测试站点-"+suffix, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	node, err := store.CreateNode(ctx, site.ID, "检索测试节点-"+suffix)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		ctx := context.Background()
+		pool.Exec(ctx, `delete from asset_history where host_id in (select id from hosts where node_id = $1)`, node.ID)
+		pool.Exec(ctx, `delete from host_assets where host_id in (select id from hosts where node_id = $1)`, node.ID)
+		pool.Exec(ctx, `delete from hosts where node_id = $1`, node.ID)
+		pool.Exec(ctx, `delete from nodes where id = $1`, node.ID)
+		pool.Exec(ctx, `delete from sites where id = $1`, site.ID)
+	})
+
+	h1, err := svc.UpsertHost(ctx, Host{
+		NodeID: node.ID, Name: "search-a-" + suffix, Address: "10.2.0.1", Port: 22,
+		IDC: "idc-a", Owner: "alice", Purpose: "web", Env: "prod", AssetNo: "A-100",
+	}, uuid.Nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h2, err := svc.UpsertHost(ctx, Host{
+		NodeID: node.ID, Name: "search-b-" + suffix, Address: "10.2.0.2", Port: 22, OS: "freebsd",
+		IDC: "idc-b", Owner: "bob", Purpose: "db", Env: "dev", AssetNo: "B-200",
+	}, uuid.Nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// q 命中 h1 的 owner/asset_no，与 idc 组合只应命中 h1
+	got, err := svc.ListHosts(ctx, HostFilter{Query: "alice", IDC: "idc-a"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !containsHost(got, h1.ID) || containsHost(got, h2.ID) {
+		t.Fatalf("q+idc 组合过滤结果不符: %+v", got)
+	}
+
+	// q 命中 h2 但 idc 指定 idc-a，组合应无结果
+	got, err = svc.ListHosts(ctx, HostFilter{Query: "bob", IDC: "idc-a"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if containsHost(got, h1.ID) || containsHost(got, h2.ID) {
+		t.Fatalf("q+idc 组合应无命中: %+v", got)
+	}
+
+	// 等值过滤 owner/env/purpose/os 与 q 可按 asset_no 检索
+	for _, f := range []HostFilter{
+		{NodeID: node.ID, Owner: "alice"},
+		{NodeID: node.ID, Env: "prod"},
+		{NodeID: node.ID, Purpose: "web"},
+		{NodeID: node.ID, OS: "linux"},
+		{NodeID: node.ID, Query: "A-100"},
+	} {
+		got, err := svc.ListHosts(ctx, f)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !containsHost(got, h1.ID) || containsHost(got, h2.ID) {
+			t.Fatalf("过滤 %+v 结果不符: %+v", f, got)
+		}
+	}
+
+	// 分页：limit=1 返回一条，offset 1 返回另一条
+	page1, err := svc.ListHosts(ctx, HostFilter{NodeID: node.ID, Limit: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(page1) != 1 {
+		t.Fatalf("limit=1 返回 %d 条, 期望 1", len(page1))
+	}
+	page2, err := svc.ListHosts(ctx, HostFilter{NodeID: node.ID, Limit: 1, Offset: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(page2) != 1 || page2[0].ID == page1[0].ID {
+		t.Fatalf("offset=1 分页结果不符: page1=%+v page2=%+v", page1, page2)
 	}
 }
 

@@ -113,12 +113,20 @@ func (s *PGStore) CreateNode(ctx context.Context, siteID uuid.UUID, name string)
 }
 
 // hostColumns 主机查询的公共列，顺序与 scanHost 一致
-const hostColumns = `id, node_id, name, address, port, os, domain_id, tags, ssh_host_key, archived_at, created_at, updated_at`
+const hostColumns = `id, node_id, name, address, port, os, domain_id, tags, ssh_host_key, archived_at, created_at, updated_at,
+	idc, rack, purpose, owner, env, asset_no, cpu_cores, mem_mb, disk_gb`
 
-// ListHosts 按节点、业务域、标签与模糊查询筛选主机
+// ListHosts 按资产字段、节点、业务域、标签与模糊查询组合筛选主机，按更新时间倒序分页
 func (s *PGStore) ListHosts(ctx context.Context, f HostFilter) ([]Host, error) {
 	var where []string
 	var args []any
+	eq := func(col, val string) {
+		if val == "" {
+			return
+		}
+		args = append(args, val)
+		where = append(where, fmt.Sprintf("%s = $%d", col, len(args)))
+	}
 	if f.NodeID != uuid.Nil {
 		args = append(args, f.NodeID)
 		where = append(where, fmt.Sprintf("node_id = $%d", len(args)))
@@ -132,19 +140,36 @@ func (s *PGStore) ListHosts(ctx context.Context, f HostFilter) ([]Host, error) {
 		args = append(args, k, v)
 		where = append(where, fmt.Sprintf("tags @> jsonb_build_object($%d::text, $%d::text)", len(args)-1, len(args)))
 	}
+	eq("idc", f.IDC)
+	eq("owner", f.Owner)
+	eq("env", f.Env)
+	eq("purpose", f.Purpose)
+	eq("os", f.OS)
 	if f.Query != "" {
 		args = append(args, "%"+f.Query+"%")
-		where = append(where, fmt.Sprintf("(name ilike $%d or address ilike $%d)", len(args), len(args)))
+		n := len(args)
+		where = append(where, fmt.Sprintf(
+			"(name ilike $%d or address ilike $%d or owner ilike $%d or purpose ilike $%d or asset_no ilike $%d)",
+			n, n, n, n, n))
 	}
 	// 默认排除已归档主机，include_archived 时返回全部
 	args = append(args, f.IncludeArchived)
 	where = append(where, fmt.Sprintf("($%d::bool or archived_at is null)", len(args)))
 
+	limit := f.Limit
+	if limit <= 0 {
+		limit = 100
+	}
+	offset := f.Offset
+	if offset < 0 {
+		offset = 0
+	}
+	args = append(args, limit, offset)
 	query := `select ` + hostColumns + ` from hosts`
 	if len(where) > 0 {
 		query += ` where ` + strings.Join(where, " and ")
 	}
-	query += ` order by name`
+	query += fmt.Sprintf(" order by updated_at desc, id limit $%d offset $%d", len(args)-1, len(args))
 
 	rows, err := s.pool.Query(ctx, query, args...)
 	if err != nil {
@@ -232,24 +257,111 @@ func (s *PGStore) UpdateHost(ctx context.Context, h Host) (Host, error) {
 	return host, nil
 }
 
-// UpsertHost 按 (node_id, address, port) 幂等写入主机，冲突时覆盖名称、系统、业务域与标签
-func (s *PGStore) UpsertHost(ctx context.Context, h Host) (Host, error) {
+// UpsertHost 按 (node_id, address, port) 幂等写入主机，冲突时覆盖名称、系统、业务域与标签；
+// 非空资产字段写入 hosts 固定列，差异以 {field:{old,new}} 记入 asset_history；不修改 archived_at
+func (s *PGStore) UpsertHost(ctx context.Context, h Host, actorID uuid.UUID) (Host, error) {
 	tags, err := encodeTags(h.Tags)
 	if err != nil {
 		return Host{}, err
 	}
-	row := s.pool.QueryRow(ctx,
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return Host{}, fmt.Errorf("开启导入事务: %w", err)
+	}
+	defer tx.Rollback(ctx) // 已提交时为空操作
+
+	var id uuid.UUID
+	err = tx.QueryRow(ctx,
 		`insert into hosts (node_id, name, address, port, os, domain_id, tags)
 		 values ($1, $2, $3, $4, $5, $6, $7::jsonb)
 		 on conflict (node_id, address, port) do update
 		 set name = excluded.name, os = excluded.os, domain_id = excluded.domain_id,
 		     tags = excluded.tags, updated_at = now()
-		 returning `+hostColumns,
+		 returning id`,
 		h.NodeID, h.Name, h.Address, h.Port, h.OS, h.DomainID, tags,
-	)
+	).Scan(&id)
+	if err != nil {
+		return Host{}, mapErr("导入主机", err)
+	}
+
+	// 锁定主机行并读取旧资产值，计算仅由本次导入非空值产生的差异
+	var old Host
+	if err := tx.QueryRow(ctx,
+		`select idc, rack, purpose, owner, env, asset_no, cpu_cores, mem_mb, disk_gb
+		 from hosts where id = $1 for update`, id,
+	).Scan(&old.IDC, &old.Rack, &old.Purpose, &old.Owner, &old.Env, &old.AssetNo,
+		&old.CPUCores, &old.MemMB, &old.DiskGB); err != nil {
+		return Host{}, fmt.Errorf("读取主机资产: %w", err)
+	}
+	changes := map[string]any{}
+	updates := map[string]any{}
+	setText := func(field, oldV, newV string) {
+		if newV == "" || newV == oldV {
+			return
+		}
+		changes[field] = map[string]any{"old": oldV, "new": newV}
+		updates[field] = newV
+	}
+	setInt := func(field string, oldV, newV *int) {
+		if newV == nil || hostIntPtrEqual(oldV, newV) {
+			return
+		}
+		changes[field] = map[string]any{"old": oldV, "new": newV}
+		updates[field] = newV
+	}
+	setText("idc", old.IDC, h.IDC)
+	setText("rack", old.Rack, h.Rack)
+	setText("purpose", old.Purpose, h.Purpose)
+	setText("owner", old.Owner, h.Owner)
+	setText("env", old.Env, h.Env)
+	setText("asset_no", old.AssetNo, h.AssetNo)
+	setInt("cpu_cores", old.CPUCores, h.CPUCores)
+	setInt("mem_mb", old.MemMB, h.MemMB)
+	setInt("disk_gb", old.DiskGB, h.DiskGB)
+
+	if len(changes) > 0 {
+		changesJSON, err := json.Marshal(changes)
+		if err != nil {
+			return Host{}, fmt.Errorf("序列化资产变更: %w", err)
+		}
+		var actor any
+		if actorID != uuid.Nil {
+			actor = actorID
+		}
+		if _, err := tx.Exec(ctx,
+			`insert into asset_history (host_id, actor_id, changes) values ($1, $2, $3::jsonb)`,
+			id, actor, changesJSON,
+		); err != nil {
+			return Host{}, fmt.Errorf("写入资产历史: %w", err)
+		}
+		var sets []string
+		var args []any
+		// 固定列名来自白名单
+		for _, col := range []string{"idc", "rack", "purpose", "owner", "env", "asset_no", "cpu_cores", "mem_mb", "disk_gb"} {
+			v, ok := updates[col]
+			if !ok {
+				continue
+			}
+			args = append(args, v)
+			sets = append(sets, fmt.Sprintf("%s = $%d", col, len(args)))
+		}
+		args = append(args, id)
+		sets = append(sets, "updated_at = now()")
+		if _, err := tx.Exec(ctx,
+			fmt.Sprintf("update hosts set %s where id = $%d", strings.Join(sets, ", "), len(args)),
+			args...,
+		); err != nil {
+			return Host{}, fmt.Errorf("更新主机资产: %w", err)
+		}
+	}
+
+	row := tx.QueryRow(ctx, `select `+hostColumns+` from hosts where id = $1`, id)
 	host, err := scanHost(row)
 	if err != nil {
 		return Host{}, mapErr("导入主机", err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return Host{}, fmt.Errorf("提交导入事务: %w", err)
 	}
 	return host, nil
 }
@@ -465,7 +577,9 @@ func scanHost(row rowScanner) (Host, error) {
 		tags []byte
 	)
 	if err := row.Scan(&h.ID, &h.NodeID, &h.Name, &h.Address, &h.Port, &h.OS,
-		&h.DomainID, &tags, &h.SSHHostKey, &h.ArchivedAt, &h.CreatedAt, &h.UpdatedAt); err != nil {
+		&h.DomainID, &tags, &h.SSHHostKey, &h.ArchivedAt, &h.CreatedAt, &h.UpdatedAt,
+		&h.IDC, &h.Rack, &h.Purpose, &h.Owner, &h.Env, &h.AssetNo,
+		&h.CPUCores, &h.MemMB, &h.DiskGB); err != nil {
 		return Host{}, err
 	}
 	if err := decodeTags(tags, &h.Tags); err != nil {
@@ -499,6 +613,14 @@ func decodeTags(raw []byte, dst *map[string]string) error {
 		*dst = map[string]string{}
 	}
 	return nil
+}
+
+// hostIntPtrEqual 比较两个可空整数指针
+func hostIntPtrEqual(a, b *int) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	return *a == *b
 }
 
 // mapErr 把数据库约束错误映射为领域错误

@@ -82,3 +82,42 @@ func TestParseHostCSVTrimsTagWhitespace(t *testing.T) {
 		t.Fatalf("标签未去除空白: %+v", rows)
 	}
 }
+
+// TestParseHostCSVAssetHeaderAliases 校验可选资产列的中英文表头别名与数值解析
+func TestParseHostCSVAssetHeaderAliases(t *testing.T) {
+	in := "name,address,port,os,node,domain,tags,机房,机柜,用途,负责人,环境,CPU核数,内存MB,磁盘GB,资产编号\n" +
+		"web-1,10.0.0.5,22,linux,node-a,order,env=prod,idc-a,A01,web,alice,prod,8,16384,500,ASSET-1\n"
+	rows, err := ParseHostCSV(strings.NewReader(in))
+	if err != nil {
+		t.Fatalf("解析失败: %v", err)
+	}
+	if len(rows) != 1 {
+		t.Fatalf("行数 = %d, 期望 1", len(rows))
+	}
+	row := rows[0]
+	if row.IDC != "idc-a" || row.Rack != "A01" || row.Purpose != "web" || row.Owner != "alice" ||
+		row.Env != "prod" || row.AssetNo != "ASSET-1" {
+		t.Fatalf("资产文本字段不符: %+v", row)
+	}
+	if row.CPUCores == nil || *row.CPUCores != 8 || row.MemMB == nil || *row.MemMB != 16384 ||
+		row.DiskGB == nil || *row.DiskGB != 500 {
+		t.Fatalf("资产数值字段不符: %+v", row)
+	}
+}
+
+// TestParseHostCSVRejectsInvalidNumericAsset 校验资产数值列解析失败时返回带行号的 ErrInvalid
+func TestParseHostCSVRejectsInvalidNumericAsset(t *testing.T) {
+	in := "name,address,port,os,node,domain,tags,cpu_cores\n" +
+		"web-1,10.0.0.5,22,linux,node-a,order,,8\n" +
+		"web-2,10.0.0.6,22,linux,node-a,order,,abc\n"
+	rows, err := ParseHostCSV(strings.NewReader(in))
+	if !errors.Is(err, ErrInvalid) {
+		t.Fatalf("err = %v, 期望 ErrInvalid", err)
+	}
+	if rows != nil {
+		t.Fatalf("数值解析失败不应返回部分行: %+v", rows)
+	}
+	if !strings.Contains(err.Error(), "第 3 行") || !strings.Contains(err.Error(), "cpu_cores") {
+		t.Fatalf("错误信息应包含行号与列名: %v", err)
+	}
+}

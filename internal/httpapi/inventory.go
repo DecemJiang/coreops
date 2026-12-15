@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"strconv"
 
 	"github.com/google/uuid"
 
@@ -148,7 +149,7 @@ func (h *Inventory) listNodes(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, nodes)
 }
 
-// listHosts 处理 GET /api/hosts
+// listHosts 处理 GET /api/hosts，支持资产字段筛选与 limit/offset 分页（上限 500）
 func (h *Inventory) listHosts(w http.ResponseWriter, r *http.Request) {
 	nodeID, ok := queryUUID(w, r, "node_id")
 	if !ok {
@@ -158,12 +159,31 @@ func (h *Inventory) listHosts(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	limit, ok := queryNonNegativeInt(w, r, "limit")
+	if !ok {
+		return
+	}
+	if limit > 500 {
+		limit = 500
+	}
+	offset, ok := queryNonNegativeInt(w, r, "offset")
+	if !ok {
+		return
+	}
+	q := r.URL.Query()
 	filter := inventory.HostFilter{
 		NodeID:          nodeID,
 		DomainID:        domainID,
-		Tag:             r.URL.Query().Get("tag"),
-		Query:           r.URL.Query().Get("q"),
-		IncludeArchived: r.URL.Query().Get("include_archived") == "1",
+		Tag:             q.Get("tag"),
+		Query:           q.Get("q"),
+		IDC:             q.Get("idc"),
+		Owner:           q.Get("owner"),
+		Env:             q.Get("env"),
+		Purpose:         q.Get("purpose"),
+		OS:              q.Get("os"),
+		IncludeArchived: q.Get("include_archived") == "1",
+		Limit:           limit,
+		Offset:          offset,
 	}
 	hosts, err := h.svc.ListHosts(r.Context(), filter)
 	if err != nil {
@@ -339,7 +359,16 @@ func (h *Inventory) importHosts(w http.ResponseWriter, r *http.Request) {
 			OS:       row.OS,
 			DomainID: domainID,
 			Tags:     row.Tags,
-		}); err != nil {
+			IDC:      row.IDC,
+			Rack:     row.Rack,
+			Purpose:  row.Purpose,
+			Owner:    row.Owner,
+			Env:      row.Env,
+			AssetNo:  row.AssetNo,
+			CPUCores: row.CPUCores,
+			MemMB:    row.MemMB,
+			DiskGB:   row.DiskGB,
+		}, user.ID); err != nil {
 			// 只向调用方暴露校验错误，避免泄露数据库内部细节
 			msg := "导入失败"
 			if errors.Is(err, inventory.ErrInvalid) {
@@ -784,6 +813,20 @@ func pathUUID(w http.ResponseWriter, r *http.Request) (uuid.UUID, bool) {
 		return uuid.Nil, false
 	}
 	return id, true
+}
+
+// queryNonNegativeInt 解析可选非负整数查询参数，缺失返回 0，非法时写回 400
+func queryNonNegativeInt(w http.ResponseWriter, r *http.Request, key string) (int, bool) {
+	raw := r.URL.Query().Get(key)
+	if raw == "" {
+		return 0, true
+	}
+	n, err := strconv.Atoi(raw)
+	if err != nil || n < 0 {
+		http.Error(w, "invalid "+key, http.StatusBadRequest)
+		return 0, false
+	}
+	return n, true
 }
 
 // queryUUID 解析可选查询参数，缺失时返回 uuid.Nil

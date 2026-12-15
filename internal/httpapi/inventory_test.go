@@ -22,6 +22,7 @@ import (
 
 	"github.com/coreops/coreops/internal/audit"
 	"github.com/coreops/coreops/internal/auth"
+	"github.com/coreops/coreops/internal/cmdb"
 	"github.com/coreops/coreops/internal/db"
 	"github.com/coreops/coreops/internal/inventory"
 	"github.com/coreops/coreops/internal/rbac"
@@ -79,7 +80,7 @@ func (stubInventoryStore) UpdateHost(_ context.Context, h inventory.Host) (inven
 }
 
 // UpsertHost 返回主机
-func (stubInventoryStore) UpsertHost(_ context.Context, h inventory.Host) (inventory.Host, error) {
+func (stubInventoryStore) UpsertHost(_ context.Context, h inventory.Host, _ uuid.UUID) (inventory.Host, error) {
 	return h, nil
 }
 
@@ -600,6 +601,207 @@ func TestImportHostsCSV(t *testing.T) {
 	}
 	if len(hosts) != 1 || hosts[0].Address != "10.9.0.1" || hosts[0].Tags["env"] != "prod" {
 		t.Fatalf("导入结果不符: %+v", hosts)
+	}
+}
+
+// TestImportMapsAssetColumns 集成：CSV 资产列导入后资产可查，并按导入人写 asset_history
+func TestImportMapsAssetColumns(t *testing.T) {
+	ctx, pool := integrationPool(t)
+	store := inventory.NewPGStore(pool)
+	suffix := fmt.Sprintf("%d", time.Now().UnixNano())
+
+	site, err := store.CreateSite(ctx, "导入资产测试站点-"+suffix, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	node, err := store.CreateNode(ctx, site.ID, "导入资产测试节点-"+suffix)
+	if err != nil {
+		t.Fatal(err)
+	}
+	adminID := insertTestUser(t, pool, true)
+	t.Cleanup(func() {
+		b := context.Background()
+		pool.Exec(b, `delete from asset_history where host_id in (select id from hosts where node_id = $1)`, node.ID)
+		pool.Exec(b, `delete from host_assets where host_id in (select id from hosts where node_id = $1)`, node.ID)
+		pool.Exec(b, `delete from hosts where node_id = $1`, node.ID)
+		pool.Exec(b, `delete from nodes where id = $1`, node.ID)
+		pool.Exec(b, `delete from sites where id = $1`, site.ID)
+	})
+
+	sessions := auth.NewSessions(pool, time.Hour)
+	mux := http.NewServeMux()
+	NewInventory(store, audit.New(pool)).Register(mux, sessions)
+	cookie := newTestSession(t, sessions, adminID)
+
+	csv := "name,address,port,os,node,domain,tags,idc,owner,cpu_cores\n" +
+		fmt.Sprintf("asset-%s,10.9.2.1,22,linux,导入资产测试节点-%s,,env=prod,idc-a,alice,8\n", suffix, suffix)
+	rec := doMultipart(mux, "/api/hosts/import", cookie, "file", "hosts.csv", csv)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("导入状态码 = %d, 期望 200，响应 %s", rec.Code, rec.Body.String())
+	}
+	var result struct {
+		Created int                     `json:"created"`
+		Errors  []inventory.ImportError `json:"errors"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &result); err != nil {
+		t.Fatal(err)
+	}
+	if result.Created != 1 || len(result.Errors) != 0 {
+		t.Fatalf("导入结果 = %+v，响应 %s", result, rec.Body.String())
+	}
+
+	host, err := store.GetHostByEndpoint(ctx, node.ID, "10.9.2.1", 22)
+	if err != nil {
+		t.Fatal(err)
+	}
+	asset, err := cmdb.NewStore(pool).Asset(ctx, host.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if asset.IDC != "idc-a" || asset.Owner != "alice" || asset.CPUCores == nil || *asset.CPUCores != 8 {
+		t.Fatalf("导入资产不符: %+v", asset)
+	}
+
+	var (
+		actorID *uuid.UUID
+		changes map[string]any
+	)
+	if err := pool.QueryRow(ctx,
+		`select actor_id, changes from asset_history where host_id = $1 order by id desc limit 1`, host.ID,
+	).Scan(&actorID, &changes); err != nil {
+		t.Fatalf("未找到 asset_history: %v", err)
+	}
+	if actorID == nil || *actorID != adminID {
+		t.Fatalf("asset_history actor = %v, 期望导入人 %s", actorID, adminID)
+	}
+	for _, field := range []string{"idc", "owner", "cpu_cores"} {
+		if _, ok := changes[field]; !ok {
+			t.Fatalf("asset_history 缺少字段 %s: %+v", field, changes)
+		}
+	}
+}
+
+// TestImportRejectsInvalidNumericAsset 集成：资产数值列非法返回 400 并指出行号
+func TestImportRejectsInvalidNumericAsset(t *testing.T) {
+	ctx, pool := integrationPool(t)
+	store := inventory.NewPGStore(pool)
+	suffix := fmt.Sprintf("%d", time.Now().UnixNano())
+	site, err := store.CreateSite(ctx, "非法数值测试站点-"+suffix, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	node, err := store.CreateNode(ctx, site.ID, "非法数值测试节点-"+suffix)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		b := context.Background()
+		pool.Exec(b, `delete from hosts where node_id = $1`, node.ID)
+		pool.Exec(b, `delete from nodes where id = $1`, node.ID)
+		pool.Exec(b, `delete from sites where id = $1`, site.ID)
+	})
+
+	sessions := auth.NewSessions(pool, time.Hour)
+	mux := http.NewServeMux()
+	NewInventory(store, audit.New(pool)).Register(mux, sessions)
+	cookie := newTestSession(t, sessions, insertTestUser(t, pool, true))
+
+	csv := "name,address,port,os,node,domain,tags,mem_mb\n" +
+		fmt.Sprintf("bad-%s,10.9.3.1,22,linux,非法数值测试节点-%s,,,not-a-number\n", suffix, suffix)
+	rec := doMultipart(mux, "/api/hosts/import", cookie, "file", "hosts.csv", csv)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("状态码 = %d, 期望 400，响应 %s", rec.Code, rec.Body.String())
+	}
+	body := rec.Body.String()
+	if !strings.Contains(body, "第 2 行") || !strings.Contains(body, "mem_mb") {
+		t.Fatalf("错误响应应包含行号与列名: %s", body)
+	}
+}
+
+// TestListHostsSearchPaginationAndValidation 集成：HTTP 列表支持资产筛选、分页参数与非法参数校验
+func TestListHostsSearchPaginationAndValidation(t *testing.T) {
+	ctx, pool := integrationPool(t)
+	store := inventory.NewPGStore(pool)
+	suffix := fmt.Sprintf("%d", time.Now().UnixNano())
+
+	site, err := store.CreateSite(ctx, "列表检索测试站点-"+suffix, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	node, err := store.CreateNode(ctx, site.ID, "列表检索测试节点-"+suffix)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		b := context.Background()
+		pool.Exec(b, `delete from asset_history where host_id in (select id from hosts where node_id = $1)`, node.ID)
+		pool.Exec(b, `delete from host_assets where host_id in (select id from hosts where node_id = $1)`, node.ID)
+		pool.Exec(b, `delete from hosts where node_id = $1`, node.ID)
+		pool.Exec(b, `delete from nodes where id = $1`, node.ID)
+		pool.Exec(b, `delete from sites where id = $1`, site.ID)
+	})
+
+	for i, h := range []inventory.Host{
+		{Name: "list-a-" + suffix, Address: "10.9.4.1", Port: 22, IDC: "idc-x", Owner: "alice", Env: "prod"},
+		{Name: "list-b-" + suffix, Address: "10.9.4.2", Port: 22, IDC: "idc-x", Owner: "bob", Env: "prod"},
+		{Name: "list-c-" + suffix, Address: "10.9.4.3", Port: 22, IDC: "idc-y", Owner: "alice", Env: "dev"},
+	} {
+		h.NodeID = node.ID
+		if _, err := store.UpsertHost(ctx, h, uuid.Nil); err != nil {
+			t.Fatalf("准备主机 %d 失败: %v", i, err)
+		}
+	}
+
+	sessions := auth.NewSessions(pool, time.Hour)
+	mux := http.NewServeMux()
+	NewInventory(store, audit.New(pool)).Register(mux, sessions)
+	cookie := newTestSession(t, sessions, insertTestUser(t, pool, true))
+
+	// q + idc + owner 组合检索并返回资产字段
+	rec := doJSON(mux, http.MethodGet,
+		"/api/hosts?node_id="+node.ID.String()+"&q=list&idc=idc-x&owner=alice", cookie, "")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("列表状态码 = %d, 期望 200，响应 %s", rec.Code, rec.Body.String())
+	}
+	var hosts []inventory.Host
+	if err := json.Unmarshal(rec.Body.Bytes(), &hosts); err != nil {
+		t.Fatal(err)
+	}
+	if len(hosts) != 1 || hosts[0].Address != "10.9.4.1" || hosts[0].IDC != "idc-x" || hosts[0].Owner != "alice" {
+		t.Fatalf("组合检索结果不符: %+v", hosts)
+	}
+
+	// 分页：limit=2 与 offset=2
+	rec = doJSON(mux, http.MethodGet, "/api/hosts?node_id="+node.ID.String()+"&limit=2", cookie, "")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("分页状态码 = %d, 期望 200，响应 %s", rec.Code, rec.Body.String())
+	}
+	hosts = nil
+	if err := json.Unmarshal(rec.Body.Bytes(), &hosts); err != nil {
+		t.Fatal(err)
+	}
+	if len(hosts) != 2 {
+		t.Fatalf("limit=2 返回 %d 条, 期望 2", len(hosts))
+	}
+	firstPage := map[uuid.UUID]bool{hosts[0].ID: true, hosts[1].ID: true}
+	rec = doJSON(mux, http.MethodGet, "/api/hosts?node_id="+node.ID.String()+"&limit=2&offset=2", cookie, "")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("分页状态码 = %d, 期望 200，响应 %s", rec.Code, rec.Body.String())
+	}
+	hosts = nil
+	if err := json.Unmarshal(rec.Body.Bytes(), &hosts); err != nil {
+		t.Fatal(err)
+	}
+	if len(hosts) != 1 || firstPage[hosts[0].ID] {
+		t.Fatalf("offset=2 分页结果不符: %+v", hosts)
+	}
+
+	// 非法 limit/offset 返回 400
+	for _, query := range []string{"limit=-1", "offset=-1", "limit=abc"} {
+		rec = doJSON(mux, http.MethodGet, "/api/hosts?"+query, cookie, "")
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("%s 状态码 = %d, 期望 400，响应 %s", query, rec.Code, rec.Body.String())
+		}
 	}
 }
 
