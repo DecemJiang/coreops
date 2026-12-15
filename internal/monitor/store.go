@@ -583,3 +583,291 @@ func (s *Store) SetMapping(ctx context.Context, sourceID uuid.UUID, zhostID stri
 	}
 	return updated, nil
 }
+
+// DueSources 读取 next_sync_at <= now 的监控源，按 next_sync_at 升序（含 Token 密文供轮询解密）
+func (s *Store) DueSources(ctx context.Context, now time.Time) ([]Source, error) {
+	rows, err := s.pool.Query(ctx,
+		`SELECT `+sourceColumns+` FROM monitor_sources
+		 WHERE next_sync_at <= $1 ORDER BY next_sync_at`, now)
+	if err != nil {
+		return nil, fmt.Errorf("查询到期监控源: %w", err)
+	}
+	defer rows.Close()
+
+	out := make([]Source, 0)
+	for rows.Next() {
+		src, err := scanSource(rows)
+		if err != nil {
+			return nil, fmt.Errorf("扫描到期监控源: %w", err)
+		}
+		out = append(out, src)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("读取到期监控源: %w", err)
+	}
+	return out, nil
+}
+
+// loadHostCandidatesTx 在同一事务内读取全部未归档 CoreOps 主机作为自动映射候选
+func loadHostCandidatesTx(ctx context.Context, tx pgx.Tx) ([]HostCandidate, error) {
+	rows, err := tx.Query(ctx,
+		`SELECT id, name, address FROM hosts WHERE archived_at IS NULL`)
+	if err != nil {
+		return nil, fmt.Errorf("查询自动映射候选主机: %w", err)
+	}
+	defer rows.Close()
+
+	var candidates []HostCandidate
+	for rows.Next() {
+		var c HostCandidate
+		if err := rows.Scan(&c.ID, &c.Name, &c.Address); err != nil {
+			return nil, fmt.Errorf("扫描自动映射候选主机: %w", err)
+		}
+		candidates = append(candidates, c)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("读取自动映射候选主机: %w", err)
+	}
+	return candidates, nil
+}
+
+// loadExistingMappingsTx 读取源下已有主机映射（含手工绑定/解绑）
+func loadExistingMappingsTx(ctx context.Context, tx pgx.Tx, sourceID uuid.UUID) (map[string]Mapping, error) {
+	rows, err := tx.Query(ctx,
+		`SELECT zabbix_hostid, host_id, mapping FROM monitor_hosts WHERE source_id = $1`, sourceID)
+	if err != nil {
+		return nil, fmt.Errorf("查询已有主机映射: %w", err)
+	}
+	defer rows.Close()
+
+	out := make(map[string]Mapping)
+	for rows.Next() {
+		var (
+			m      Mapping
+			hostID *uuid.UUID
+		)
+		if err := rows.Scan(&m.ZabbixHostID, &hostID, &m.Mode); err != nil {
+			return nil, fmt.Errorf("扫描已有主机映射: %w", err)
+		}
+		m.HostID = hostID
+		out[m.ZabbixHostID] = m
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("读取已有主机映射: %w", err)
+	}
+	return out, nil
+}
+
+// MappedHostIDsFor 在只读快照内按手工优先 + 自动匹配计算本轮将映射到 CoreOps 主机的 zhostid 列表，不写库
+func (s *Store) MappedHostIDsFor(ctx context.Context, sourceID uuid.UUID, zHosts []ZabbixHost) ([]string, error) {
+	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{
+		IsoLevel:   pgx.RepeatableRead,
+		AccessMode: pgx.ReadOnly,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("开启映射预读事务: %w", err)
+	}
+	defer tx.Rollback(ctx) // 只读事务结束时回滚
+
+	existing, err := loadExistingMappingsTx(ctx, tx, sourceID)
+	if err != nil {
+		return nil, err
+	}
+	candidates, err := loadHostCandidatesTx(ctx, tx)
+	if err != nil {
+		return nil, err
+	}
+	resolved := ResolveMappings(zHosts, existing, candidates)
+	ids := make([]string, 0, len(zHosts))
+	for _, z := range zHosts {
+		if resolved[z.ZabbixHostID].HostID != nil {
+			ids = append(ids, z.ZabbixHostID)
+		}
+	}
+	return ids, nil
+}
+
+// ApplySnapshot 在单事务内应用一次成功拉取的 Zabbix 快照（设计 §8.1 第 1–7 步）
+func (s *Store) ApplySnapshot(ctx context.Context, sourceID uuid.UUID, snap RemoteSnapshot, now, nextSync time.Time, retentionDays int) error {
+	if retentionDays < 1 {
+		retentionDays = 7
+	}
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return fmt.Errorf("开启快照事务: %w", err)
+	}
+	defer tx.Rollback(ctx) // 已提交时为空操作
+
+	// 锁定源行，保证存在性并串行化同源快照与映射变更
+	var lockedID uuid.UUID
+	err = tx.QueryRow(ctx,
+		`SELECT id FROM monitor_sources WHERE id = $1 FOR UPDATE`, sourceID).Scan(&lockedID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return ErrNotFound
+	}
+	if err != nil {
+		return fmt.Errorf("锁定监控源: %w", err)
+	}
+
+	// 第 1–2 步：候选主机、已有映射与手工优先的映射结果
+	candidates, err := loadHostCandidatesTx(ctx, tx)
+	if err != nil {
+		return err
+	}
+	existing, err := loadExistingMappingsTx(ctx, tx, sourceID)
+	if err != nil {
+		return err
+	}
+	resolved := ResolveMappings(snap.Hosts, existing, candidates)
+
+	// 第 3 步：upsert 主机，删除响应中消失的主机及其指标与告警关联
+	hostIDs := make([]string, 0, len(snap.Hosts))
+	for _, z := range snap.Hosts {
+		hostIDs = append(hostIDs, z.ZabbixHostID)
+		m := resolved[z.ZabbixHostID]
+		if _, err := tx.Exec(ctx, `
+			INSERT INTO monitor_hosts
+				(source_id, zabbix_hostid, name, technical_name, ip, monitored, mapping, host_id, last_seen_at)
+			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+			ON CONFLICT (source_id, zabbix_hostid) DO UPDATE SET
+				name = EXCLUDED.name,
+				technical_name = EXCLUDED.technical_name,
+				ip = EXCLUDED.ip,
+				monitored = EXCLUDED.monitored,
+				mapping = EXCLUDED.mapping,
+				host_id = EXCLUDED.host_id,
+				last_seen_at = EXCLUDED.last_seen_at`,
+			sourceID, z.ZabbixHostID, z.Name, z.TechnicalName, z.IP, z.Monitored,
+			m.Mode, nullableUUID(m.HostID), now,
+		); err != nil {
+			return fmt.Errorf("写入监控主机快照: %w", err)
+		}
+	}
+	if _, err := tx.Exec(ctx, `
+		DELETE FROM monitor_hosts
+		WHERE source_id = $1 AND zabbix_hostid <> ALL($2::text[])`,
+		sourceID, hostIDs); err != nil {
+		return fmt.Errorf("删除消失的监控主机: %w", err)
+	}
+	if _, err := tx.Exec(ctx, `
+		DELETE FROM monitor_problem_hosts
+		WHERE source_id = $1 AND zabbix_hostid <> ALL($2::text[])`,
+		sourceID, hostIDs); err != nil {
+		return fmt.Errorf("删除消失主机的问题关联: %w", err)
+	}
+
+	// 第 4 步：upsert 告警；本轮响应缺失的未恢复告警置 resolved 并保留旧关联
+	eventIDs := make([]string, 0, len(snap.Problems))
+	for _, p := range snap.Problems {
+		eventIDs = append(eventIDs, p.EventID)
+		status := "problem"
+		var resolvedArg any
+		if p.Resolved {
+			status = "resolved"
+			resolvedAt := now
+			if p.ResolvedAt != nil {
+				resolvedAt = *p.ResolvedAt
+			}
+			resolvedArg = resolvedAt
+		}
+		if _, err := tx.Exec(ctx, `
+			INSERT INTO monitor_problems
+				(source_id, eventid, triggerid, name, severity, status, started_at, resolved_at, acknowledged)
+			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+			ON CONFLICT (source_id, eventid) DO UPDATE SET
+				triggerid = EXCLUDED.triggerid,
+				name = EXCLUDED.name,
+				severity = EXCLUDED.severity,
+				status = EXCLUDED.status,
+				started_at = EXCLUDED.started_at,
+				resolved_at = EXCLUDED.resolved_at,
+				acknowledged = EXCLUDED.acknowledged`,
+			sourceID, p.EventID, p.TriggerID, p.Name, p.Severity, status,
+			p.Clock, resolvedArg, p.Acknowledged,
+		); err != nil {
+			return fmt.Errorf("写入监控告警快照: %w", err)
+		}
+	}
+	if _, err := tx.Exec(ctx, `
+		UPDATE monitor_problems SET status = 'resolved', resolved_at = $2
+		WHERE source_id = $1 AND status = 'problem' AND eventid <> ALL($3::text[])`,
+		sourceID, now, eventIDs); err != nil {
+		return fmt.Errorf("对账缺失告警为已恢复: %w", err)
+	}
+
+	// 第 5 步：对响应中的告警按 triggerid -> hostid 替换主机关联
+	for _, p := range snap.Problems {
+		if _, err := tx.Exec(ctx, `
+			DELETE FROM monitor_problem_hosts WHERE source_id = $1 AND eventid = $2`,
+			sourceID, p.EventID); err != nil {
+			return fmt.Errorf("清理告警旧关联: %w", err)
+		}
+		for _, zhostID := range snap.TriggerHosts[p.TriggerID] {
+			if _, err := tx.Exec(ctx, `
+				INSERT INTO monitor_problem_hosts (source_id, eventid, zabbix_hostid)
+				VALUES ($1, $2, $3)
+				ON CONFLICT DO NOTHING`,
+				sourceID, p.EventID, zhostID); err != nil {
+				return fmt.Errorf("写入告警主机关联: %w", err)
+			}
+		}
+	}
+
+	// 第 6 步：替换该源全部指标（先删后插）
+	if _, err := tx.Exec(ctx,
+		`DELETE FROM monitor_metrics WHERE source_id = $1`, sourceID); err != nil {
+		return fmt.Errorf("清理旧指标快照: %w", err)
+	}
+	for zhostID, byMetric := range snap.Metrics {
+		for metric, rm := range byMetric {
+			var clockArg any
+			if rm.Clock != nil {
+				clockArg = *rm.Clock
+			}
+			if _, err := tx.Exec(ctx, `
+				INSERT INTO monitor_metrics (source_id, zabbix_hostid, metric, value, units, clock)
+				VALUES ($1, $2, $3, $4, $5, $6)`,
+				sourceID, zhostID, metric, rm.Value, rm.Units, clockArg); err != nil {
+				return fmt.Errorf("写入指标快照: %w", err)
+			}
+		}
+	}
+
+	// 第 7 步：清理超过保留期的已恢复告警并更新源成功状态
+	cutoff := now.Add(-time.Duration(retentionDays) * 24 * time.Hour)
+	if _, err := tx.Exec(ctx, `
+		DELETE FROM monitor_problems
+		WHERE source_id = $1 AND status = 'resolved' AND resolved_at < $2`,
+		sourceID, cutoff); err != nil {
+		return fmt.Errorf("清理过期已恢复告警: %w", err)
+	}
+	if _, err := tx.Exec(ctx, `
+		UPDATE monitor_sources
+		SET last_attempt_at = $2, last_success_at = $2, last_error = '', next_sync_at = $3
+		WHERE id = $1`,
+		sourceID, now, nextSync); err != nil {
+		return fmt.Errorf("更新监控源成功状态: %w", err)
+	}
+
+	if err := tx.Commit(ctx); err != nil {
+		return fmt.Errorf("提交快照事务: %w", err)
+	}
+	return nil
+}
+
+// MarkSyncFailure 记录一次拉取失败：仅更新尝试时间、脱敏截断的错误和下次同步时间，保留旧快照与成功时间
+func (s *Store) MarkSyncFailure(ctx context.Context, sourceID uuid.UUID, errMsg string, now, nextSync time.Time) error {
+	msg := sanitize(errMsg, "")
+	tag, err := s.pool.Exec(ctx, `
+		UPDATE monitor_sources
+		SET last_attempt_at = $2, last_error = $3, next_sync_at = $4
+		WHERE id = $1`,
+		sourceID, now, msg, nextSync)
+	if err != nil {
+		return fmt.Errorf("记录监控源同步失败: %w", err)
+	}
+	if tag.RowsAffected() == 0 {
+		return ErrNotFound
+	}
+	return nil
+}

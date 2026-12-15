@@ -522,3 +522,117 @@ func TestListSourceHostsFilterPaging(t *testing.T) {
 		t.Fatalf("不存在主机映射应返回 ErrNotFound，实际 %v", err)
 	}
 }
+
+// TestApplySnapshotStoreSemantics 验证快照应用事务的错误语义、保留期默认值、失败回滚与失败标记截断
+func TestApplySnapshotStoreSemantics(t *testing.T) {
+	env := newMonitorTestEnv(t)
+	now := time.Now().UTC()
+	unknown := uuid.New()
+	if err := env.store.ApplySnapshot(env.ctx, unknown, RemoteSnapshot{}, now, now.Add(time.Minute), 7); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("不存在源 ApplySnapshot 应返回 ErrNotFound，实际 %v", err)
+	}
+	if err := env.store.MarkSyncFailure(env.ctx, unknown, "x", now, now.Add(time.Minute)); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("不存在源 MarkSyncFailure 应返回 ErrNotFound，实际 %v", err)
+	}
+
+	src := env.createSourceWithToken(t, "snap-store", "tok-snap", 60, nil)
+	h := env.createHost(t, env.name("snap-host"), "10.30.0.1", false)
+
+	snap := RemoteSnapshot{
+		Hosts: []ZabbixHost{
+			{ZabbixHostID: "z1", Name: "z1", TechnicalName: "z1", IP: "10.30.0.1", Monitored: true},
+		},
+		Problems: []RemoteProblem{
+			{EventID: "R8", TriggerID: "T8", Name: "old resolved", Severity: 1, Clock: now.Add(-9 * 24 * time.Hour), Resolved: true, ResolvedAt: timePtr(now.Add(-8 * 24 * time.Hour))},
+			{EventID: "R6", TriggerID: "T6", Name: "recent resolved", Severity: 1, Clock: now.Add(-7 * 24 * time.Hour), Resolved: true, ResolvedAt: timePtr(now.Add(-6 * 24 * time.Hour))},
+		},
+		TriggerHosts: map[string][]string{},
+		Metrics: map[string]map[string]RemoteMetric{
+			"z1": {MetricCPU: {Value: "0.5"}},
+		},
+	}
+	next := now.Add(time.Minute)
+	// retentionDays=0 应按 7 天处理
+	if err := env.store.ApplySnapshot(env.ctx, src.ID, snap, now, next, 0); err != nil {
+		t.Fatalf("应用快照失败: %v", err)
+	}
+	if n := countRows(t, env, `select count(*) from monitor_problems where source_id = $1 and eventid = 'R8'`, src.ID); n != 0 {
+		t.Fatalf("超过默认 7 天保留期的告警应清理: %d", n)
+	}
+	if n := countRows(t, env, `select count(*) from monitor_problems where source_id = $1 and eventid = 'R6'`, src.ID); n != 1 {
+		t.Fatalf("保留期内已恢复告警应保留: %d", n)
+	}
+	got, err := env.store.GetSource(env.ctx, src.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.LastError != "" || got.LastAttemptAt == nil || got.LastSuccessAt == nil {
+		t.Fatalf("成功应用后源状态字段不符: %+v", got)
+	}
+	assertTimeNear(t, "last_success_at", *got.LastSuccessAt, now, 2*time.Second)
+	assertTimeNear(t, "next_sync_at", got.NextSyncAt, next, 2*time.Second)
+	row, err := env.store.GetSourceHost(env.ctx, src.ID, "z1")
+	if err != nil || row.Mapping != "auto" || row.HostID == nil || *row.HostID != h {
+		t.Fatalf("快照主机映射不符: %+v err=%v", row, err)
+	}
+	if v, ok := queryMetricValue(t, env, src.ID, "z1", MetricCPU); !ok || v != "0.5" {
+		t.Fatalf("快照指标不符: v=%q ok=%v", v, ok)
+	}
+
+	// 非法指标导致事务失败：旧快照与源成功时间保持不变
+	badSnap := RemoteSnapshot{
+		Hosts: []ZabbixHost{
+			{ZabbixHostID: "z2", Name: "z2", TechnicalName: "z2", IP: "10.30.0.99", Monitored: true},
+		},
+		TriggerHosts: map[string][]string{},
+		Metrics: map[string]map[string]RemoteMetric{
+			"z2": {"bad_metric": {Value: "1"}},
+		},
+	}
+	later := now.Add(5 * time.Minute)
+	if err := env.store.ApplySnapshot(env.ctx, src.ID, badSnap, later, later.Add(time.Minute), 7); err == nil {
+		t.Fatalf("非法指标应导致 ApplySnapshot 失败")
+	}
+	if n := countRows(t, env, `select count(*) from monitor_hosts where source_id = $1 and zabbix_hostid = 'z1'`, src.ID); n != 1 {
+		t.Fatalf("事务失败后旧主机应保留: %d", n)
+	}
+	if n := countRows(t, env, `select count(*) from monitor_hosts where source_id = $1 and zabbix_hostid = 'z2'`, src.ID); n != 0 {
+		t.Fatalf("事务失败后新主机不应写入: %d", n)
+	}
+	if v, ok := queryMetricValue(t, env, src.ID, "z1", MetricCPU); !ok || v != "0.5" {
+		t.Fatalf("事务失败后旧指标应保留: v=%q ok=%v", v, ok)
+	}
+	gotAfterFail, err := env.store.GetSource(env.ctx, src.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gotAfterFail.LastSuccessAt == nil || !gotAfterFail.LastSuccessAt.Equal(*got.LastSuccessAt) {
+		t.Fatalf("事务失败不应改变 last_success_at")
+	}
+
+	// MarkSyncFailure 仅更新尝试时间、错误与下次同步时间，错误截断 500 字符且保留 last_success_at
+	failNext := later.Add(time.Minute)
+	longMsg := strings.Repeat("错", 600)
+	if err := env.store.MarkSyncFailure(env.ctx, src.ID, longMsg, later, failNext); err != nil {
+		t.Fatalf("MarkSyncFailure 失败: %v", err)
+	}
+	failed, err := env.store.GetSource(env.ctx, src.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len([]rune(failed.LastError)) != maxErrorLen {
+		t.Fatalf("last_error 应截断到 %d 字符，实际 %d", maxErrorLen, len([]rune(failed.LastError)))
+	}
+	if failed.LastSuccessAt == nil || !failed.LastSuccessAt.Equal(*got.LastSuccessAt) {
+		t.Fatalf("失败不应改变 last_success_at")
+	}
+	if failed.LastAttemptAt == nil {
+		t.Fatalf("失败应写入 last_attempt_at")
+	}
+	assertTimeNear(t, "last_attempt_at", *failed.LastAttemptAt, later, 2*time.Second)
+	assertTimeNear(t, "next_sync_at", failed.NextSyncAt, failNext, 2*time.Second)
+	// 旧快照仍保留
+	if v, ok := queryMetricValue(t, env, src.ID, "z1", MetricCPU); !ok || v != "0.5" {
+		t.Fatalf("MarkSyncFailure 后旧指标应保留: v=%q ok=%v", v, ok)
+	}
+}
