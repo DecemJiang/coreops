@@ -16,6 +16,17 @@ export interface Host {
   os: string
   domain_id?: string
   tags: Record<string, string>
+  ssh_host_key: string
+  archived_at?: string
+  idc: string
+  rack: string
+  purpose: string
+  owner: string
+  env: string
+  asset_no: string
+  cpu_cores: number | null
+  mem_mb: number | null
+  disk_gb: number | null
   created_at: string
   updated_at: string
 }
@@ -35,16 +46,33 @@ export interface HostFilters {
   tag?: string
   node_id?: string
   domain_id?: string
+  idc?: string
+  owner?: string
+  env?: string
+  purpose?: string
+  os?: string
+  include_archived?: boolean
+  limit?: number
+  offset?: number
 }
 
 /** 列出主机；后端返回裸数组，兼容 {hosts: [...]} 包装 */
 export async function listHosts(filters: HostFilters = {}): Promise<Host[]> {
   const params = new URLSearchParams()
-  for (const key of ["q", "tag", "node_id", "domain_id"] as const) {
+  for (const key of ["q", "tag", "node_id", "domain_id", "idc", "owner", "env", "purpose", "os"] as const) {
     const value = filters[key]
     if (value) {
       params.set(key, value)
     }
+  }
+  if (filters.include_archived) {
+    params.set("include_archived", "1")
+  }
+  if (filters.limit !== undefined) {
+    params.set("limit", String(filters.limit))
+  }
+  if (filters.offset) {
+    params.set("offset", String(filters.offset))
   }
   const query = params.toString()
   const data = await api.get<Host[] | { hosts: Host[] }>(`/api/hosts${query ? `?${query}` : ""}`)
@@ -82,4 +110,14 @@ export async function addHostAccount(
     auth_type: authType,
     ciphertext_b64,
   })
+}
+
+/** 恢复已归档主机 */
+export function restoreHost(id: string): Promise<void> {
+  return api.post<void>(`/api/hosts/${id}/restore`)
+}
+
+/** 设置或清除（传空串）主机 SSH 密钥指纹 */
+export function setHostKey(id: string, fingerprint: string): Promise<void> {
+  return api.put<void>(`/api/hosts/${id}/host-key`, { fingerprint })
 }

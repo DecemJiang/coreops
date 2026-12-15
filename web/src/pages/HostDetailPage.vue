@@ -1,15 +1,26 @@
-<!-- 文件名: HostDetailPage.vue 描述: 主机详情页，展示资产与账户，按权限添加账户（客户端加密） 作者: 江超欢 创建日期: 2026-12-11 -->
+<!-- 文件名: HostDetailPage.vue 描述: 主机详情页，展示基础信息、CMDB 资产（编辑/历史/密钥指纹/归档恢复）与账户 作者: 江超欢 创建日期: 2026-12-11 -->
 <script setup lang="ts">
 import { ElMessage } from "element-plus"
 import { onMounted, reactive, ref } from "vue"
 import { useRoute, useRouter } from "vue-router"
 
+import {
+  canManageCmdb,
+  getHostAssets,
+  listCmdbFields,
+  updateHostAssets,
+  type AssetPayload,
+  type CmdbField,
+  type HostAssets,
+} from "../api/cmdb"
 import { ApiError, api } from "../api/client"
 import {
   addHostAccount,
   getHost,
   getNodePublicKey,
   listHostAccounts,
+  restoreHost,
+  setHostKey,
   type Host,
   type HostAccount,
 } from "../api/hosts"
@@ -18,6 +29,33 @@ import {
 interface Named {
   id: string
   name: string
+}
+
+// 固定资产文本字段与数值字段定义，表单与差异计算共用
+const textFields = [
+  { key: "idc", label: "机房" },
+  { key: "rack", label: "机柜" },
+  { key: "purpose", label: "用途" },
+  { key: "owner", label: "负责人" },
+  { key: "env", label: "环境" },
+  { key: "asset_no", label: "资产编号" },
+] as const
+const intFields = [
+  { key: "cpu_cores", label: "CPU 核数" },
+  { key: "mem_mb", label: "内存 (MB)" },
+  { key: "disk_gb", label: "磁盘 (GB)" },
+] as const
+
+interface FixedForm {
+  idc: string
+  rack: string
+  purpose: string
+  owner: string
+  env: string
+  asset_no: string
+  cpu_cores: string
+  mem_mb: string
+  disk_gb: string
 }
 
 const route = useRoute()
@@ -31,6 +69,8 @@ const domainName = ref("")
 const loading = ref(false)
 // canWrite 由节点公钥接口探测得出，不在前端维护权限模型
 const canWrite = ref(false)
+// canManage 由 /api/me 与本人授权探测，仅用于决定资产编辑按钮是否可用，最终仍由后端判定
+const canManage = ref(false)
 const dialogVisible = ref(false)
 const saving = ref(false)
 // targetVisible/targetAccount/pendingAction 多账户时先选别名再进入终端或文件浏览
@@ -39,9 +79,40 @@ const targetAccount = ref("")
 const pendingAction = ref<"terminal" | "files">("terminal")
 const form = reactive({ alias: "", username: "", auth_type: "password", password: "" })
 
+// 资产区块状态：资产数据、字段定义与编辑表单
+const assets = ref<HostAssets | null>(null)
+const fields = ref<CmdbField[]>([])
+const assetError = ref("")
+const editing = ref(false)
+const savingAsset = ref(false)
+const fixedForm = reactive<FixedForm>({
+  idc: "",
+  rack: "",
+  purpose: "",
+  owner: "",
+  env: "",
+  asset_no: "",
+  cpu_cores: "",
+  mem_mb: "",
+  disk_gb: "",
+})
+const customForm = reactive<Record<string, string>>({})
+const hostKeyInput = ref("")
+
 // formatTime 把 RFC3339 时间渲染为本地时间
 function formatTime(value: string): string {
   return value ? new Date(value).toLocaleString() : "-"
+}
+
+// formatValue 把资产变更历史中的值渲染为可读文本，空值显示为（空）
+function formatValue(value: unknown): string {
+  if (value === null || value === undefined || value === "") {
+    return "（空）"
+  }
+  if (typeof value === "object") {
+    return JSON.stringify(value)
+  }
+  return String(value)
 }
 
 // load 拉取主机与账户列表
@@ -74,6 +145,34 @@ async function loadNames() {
   }
 }
 
+// loadAssets 拉取资产与变更历史；无权限时给出提示而不是反复重试
+async function loadAssets() {
+  try {
+    assets.value = await getHostAssets(hostId)
+    assetError.value = ""
+  } catch (err) {
+    assetError.value = err instanceof ApiError && err.status === 403 ? "无权限查看资产信息" : "加载资产信息失败"
+  }
+}
+
+// loadFields 拉取自定义字段定义；无全局读取权限时保持为空
+async function loadFields() {
+  try {
+    fields.value = await listCmdbFields()
+  } catch {
+    fields.value = []
+  }
+}
+
+// probeManage 探测当前用户是否持有 cmdb:manage，控制编辑入口可用性
+async function probeManage() {
+  try {
+    canManage.value = await canManageCmdb()
+  } catch {
+    canManage.value = false
+  }
+}
+
 // probeWrite 只探测一次节点公钥接口：403/404 表示无权限或节点缺少公钥，隐藏写入口
 async function probeWrite() {
   try {
@@ -84,6 +183,153 @@ async function probeWrite() {
     if (!(err instanceof ApiError && (err.status === 403 || err.status === 404))) {
       ElMessage.error("检测写权限失败")
     }
+  }
+}
+
+// fillForms 用当前资产值填充编辑表单
+function fillForms() {
+  const a = assets.value
+  if (!a) {
+    return
+  }
+  for (const f of textFields) {
+    fixedForm[f.key] = a[f.key] ?? ""
+  }
+  for (const f of intFields) {
+    const v = a[f.key]
+    fixedForm[f.key] = v === null || v === undefined ? "" : String(v)
+  }
+  for (const k of Object.keys(customForm)) {
+    delete customForm[k]
+  }
+  for (const f of fields.value) {
+    const v = a.custom?.[f.key]
+    customForm[f.key] = v === null || v === undefined ? "" : String(v)
+  }
+}
+
+// startEdit 进入资产编辑态并重置表单
+function startEdit() {
+  if (!assets.value || !canManage.value) {
+    return
+  }
+  fillForms()
+  editing.value = true
+}
+
+// cancelEdit 放弃修改退出编辑态
+function cancelEdit() {
+  editing.value = false
+}
+
+// saveAssets 只把与当前资产不同的字段提交到 PUT /api/hosts/{id}/assets
+async function saveAssets() {
+  const a = assets.value
+  if (!a) {
+    return
+  }
+  const payload: AssetPayload = {}
+  for (const f of textFields) {
+    const next = fixedForm[f.key] ?? ""
+    if (next !== (a[f.key] ?? "")) {
+      payload[f.key] = next
+    }
+  }
+  for (const f of intFields) {
+    const raw = fixedForm[f.key].trim()
+    const orig = a[f.key] ?? null
+    let next: number | null
+    if (raw === "") {
+      next = null
+    } else {
+      const n = Number(raw)
+      if (!Number.isInteger(n)) {
+        ElMessage.error(`${f.label}需为整数`)
+        return
+      }
+      next = n
+    }
+    if (next !== orig) {
+      payload[f.key] = next
+    }
+  }
+  const custom: Record<string, unknown> = {}
+  for (const f of fields.value) {
+    const raw = (customForm[f.key] ?? "").trim()
+    const orig = a.custom?.[f.key] ?? null
+    let next: unknown
+    if (f.kind === "number") {
+      if (raw === "") {
+        next = null
+      } else {
+        const n = Number(raw)
+        if (!Number.isFinite(n)) {
+          ElMessage.error(`${f.label}需为数字`)
+          return
+        }
+        next = n
+      }
+    } else {
+      next = raw === "" ? null : raw
+    }
+    if (JSON.stringify(next) !== JSON.stringify(orig)) {
+      custom[f.key] = next
+    }
+  }
+  if (Object.keys(custom).length > 0) {
+    payload.custom = custom
+  }
+  if (Object.keys(payload).length === 0) {
+    ElMessage.info("没有修改")
+    return
+  }
+  savingAsset.value = true
+  try {
+    assets.value = await updateHostAssets(hostId, payload)
+    editing.value = false
+    ElMessage.success("资产已保存")
+  } catch (err) {
+    if (err instanceof ApiError && err.status === 409) {
+      ElMessage.error("主机已归档，禁止修改资产")
+    } else if (err instanceof ApiError && err.status === 403) {
+      canManage.value = false
+      editing.value = false
+      ElMessage.error("无权限修改资产")
+    } else {
+      ElMessage.error("保存资产失败")
+    }
+  } finally {
+    savingAsset.value = false
+  }
+}
+
+// saveHostKey 保存或清除主机 SSH 密钥指纹，清空传空串
+async function saveHostKey(clear: boolean) {
+  const fp = clear ? "" : hostKeyInput.value.trim()
+  try {
+    await setHostKey(hostId, fp)
+    ElMessage.success(clear ? "已清除密钥指纹" : "密钥指纹已保存")
+    hostKeyInput.value = ""
+    host.value = await getHost(hostId)
+  } catch (err) {
+    if (err instanceof ApiError && err.status === 403) {
+      ElMessage.error("无权限设置主机密钥")
+    } else if (err instanceof ApiError && err.status === 400) {
+      ElMessage.error("指纹格式不正确")
+    } else {
+      ElMessage.error("保存密钥指纹失败")
+    }
+  }
+}
+
+// restore 恢复已归档主机并刷新详情
+async function restore() {
+  try {
+    await restoreHost(hostId)
+    ElMessage.success("主机已恢复")
+    host.value = await getHost(hostId)
+  } catch {
+    ElMessage.error("恢复主机失败")
   }
 }
 
@@ -155,6 +401,9 @@ function confirmTarget() {
 
 onMounted(async () => {
   void probeWrite()
+  void probeManage()
+  void loadFields()
+  void loadAssets()
   await load()
   await loadNames()
 })
@@ -165,6 +414,11 @@ onMounted(async () => {
     <el-page-header content="主机详情" @back="router.push('/hosts')" />
 
     <el-card v-if="host" class="card">
+      <div v-if="host.archived_at" class="archived-row">
+        <el-tag type="warning" class="archived-tag">已归档</el-tag>
+        <span class="archived-time">归档时间：{{ formatTime(host.archived_at) }}</span>
+        <el-button type="primary" class="restore-host" @click="restore">恢复</el-button>
+      </div>
       <el-descriptions :column="2" border>
         <el-descriptions-item label="名称">{{ host.name }}</el-descriptions-item>
         <el-descriptions-item label="地址">{{ host.address }}</el-descriptions-item>
@@ -179,6 +433,94 @@ onMounted(async () => {
         <el-descriptions-item label="创建时间">{{ formatTime(host.created_at) }}</el-descriptions-item>
         <el-descriptions-item label="更新时间">{{ formatTime(host.updated_at) }}</el-descriptions-item>
       </el-descriptions>
+    </el-card>
+
+    <el-card class="card">
+      <div class="card-header">
+        <span>资产</span>
+        <div class="header-actions">
+          <el-button
+            v-if="!editing"
+            type="primary"
+            class="asset-edit"
+            :disabled="!canManage || !!host?.archived_at"
+            @click="startEdit"
+          >
+            编辑
+          </el-button>
+          <template v-else>
+            <el-button class="cancel-assets" @click="cancelEdit">取消</el-button>
+            <el-button type="primary" class="save-assets" :loading="savingAsset" @click="saveAssets">保存</el-button>
+          </template>
+        </div>
+      </div>
+      <div v-if="assetError" class="asset-error">{{ assetError }}</div>
+      <template v-else-if="assets">
+        <el-descriptions v-if="!editing" :column="2" border>
+          <el-descriptions-item v-for="f in textFields" :key="f.key" :label="f.label">
+            {{ assets[f.key] || "-" }}
+          </el-descriptions-item>
+          <el-descriptions-item v-for="f in intFields" :key="f.key" :label="f.label">
+            {{ assets[f.key] ?? "-" }}
+          </el-descriptions-item>
+          <el-descriptions-item v-for="f in fields" :key="f.key" :label="f.label">
+            {{ formatValue(assets.custom?.[f.key]) }}
+          </el-descriptions-item>
+        </el-descriptions>
+        <el-form v-else label-width="100px" class="asset-form" @submit.prevent="saveAssets">
+          <el-form-item v-for="f in textFields" :key="f.key" :label="f.label">
+            <el-input v-model="fixedForm[f.key]" :class="`field-${f.key}`" />
+          </el-form-item>
+          <el-form-item v-for="f in intFields" :key="f.key" :label="f.label">
+            <el-input v-model="fixedForm[f.key]" :class="`field-${f.key}`" placeholder="留空表示未设置" />
+          </el-form-item>
+          <el-form-item v-for="f in fields" :key="f.key" :label="f.label">
+            <el-input
+              v-model="customForm[f.key]"
+              :class="`custom-${f.key}`"
+              :placeholder="f.kind === 'date' ? 'YYYY-MM-DD' : f.kind === 'number' ? '数字' : '文本'"
+            />
+          </el-form-item>
+        </el-form>
+      </template>
+    </el-card>
+
+    <el-card class="card">
+      <div class="card-header">
+        <span>变更历史</span>
+      </div>
+      <template v-if="assets">
+        <div v-if="assets.history.length === 0" class="empty">暂无变更历史</div>
+        <div v-for="(item, idx) in assets.history" :key="idx" class="history-item">
+          <span class="history-time">{{ formatTime(item.changed_at) }}</span>
+          <span class="history-actor">{{ item.actor_id || "-" }}</span>
+          <span v-for="(change, field) in item.changes" :key="field" class="history-change">
+            {{ field }}: {{ formatValue(change.old) }} → {{ formatValue(change.new) }}
+          </span>
+        </div>
+      </template>
+      <div v-else class="empty">-</div>
+    </el-card>
+
+    <el-card class="card">
+      <div class="card-header">
+        <span>SSH 主机密钥指纹</span>
+      </div>
+      <div class="host-key">
+        <div class="host-key-current">
+          当前指纹：<code>{{ host?.ssh_host_key || "未固定" }}</code>
+        </div>
+        <div class="host-key-edit">
+          <el-input
+            v-model="hostKeyInput"
+            class="host-key-input"
+            placeholder="SHA256:...（留空保存将清除）"
+            clearable
+          />
+          <el-button type="primary" class="save-host-key" @click="saveHostKey(false)">保存指纹</el-button>
+          <el-button class="clear-host-key" :disabled="!host?.ssh_host_key" @click="saveHostKey(true)">清除</el-button>
+        </div>
+      </div>
     </el-card>
 
     <el-card class="card">
@@ -256,5 +598,42 @@ onMounted(async () => {
 }
 .tag {
   margin-right: 4px;
+}
+.archived-row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin-bottom: 12px;
+}
+.archived-time {
+  color: var(--el-text-color-secondary);
+}
+.asset-error {
+  color: var(--el-color-danger);
+}
+.asset-form {
+  max-width: 640px;
+}
+.empty {
+  color: var(--el-text-color-secondary);
+}
+.history-item {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px;
+  padding: 6px 0;
+  border-bottom: 1px solid var(--el-border-color-lighter);
+}
+.history-time,
+.history-actor {
+  color: var(--el-text-color-secondary);
+}
+.host-key-current {
+  margin-bottom: 12px;
+}
+.host-key-edit {
+  display: flex;
+  gap: 8px;
+  max-width: 720px;
 }
 </style>
