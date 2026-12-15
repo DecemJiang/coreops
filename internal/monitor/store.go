@@ -1,0 +1,585 @@
+// 文件名: store.go
+// 描述: 监控源持久化：源 CRUD、主机映射查询与手工映射事务
+// 作者: 江超欢
+// 创建日期: 2026-12-15
+package monitor
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"strings"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/pgxpool"
+)
+
+// 监控源相关哨兵错误，供 HTTP 层映射状态码
+var (
+	// ErrInvalid 参数不合法
+	ErrInvalid = errors.New("参数不合法")
+	// ErrNotFound 资源不存在
+	ErrNotFound = errors.New("资源不存在")
+	// ErrConflict 资源已存在
+	ErrConflict = errors.New("资源已存在")
+	// ErrForbidden 无权访问
+	ErrForbidden = errors.New("无权访问")
+	// ErrHostNotFound 绑定的 CoreOps 主机不存在
+	ErrHostNotFound = errors.New("主机不存在")
+	// ErrHostArchived 绑定的 CoreOps 主机已归档
+	ErrHostArchived = errors.New("主机已归档")
+)
+
+// SourceView 监控源管理视图，显式组装字段以确保不含 Token 密文
+type SourceView struct {
+	ID                  uuid.UUID         `json:"id"`
+	Name                string            `json:"name"`
+	APIURL              string            `json:"api_url"`
+	WebURL              string            `json:"web_url"`
+	SyncIntervalSeconds int               `json:"sync_interval_seconds"`
+	MetricKeys          map[string]string `json:"metric_keys"`
+	TokenSet            bool              `json:"token_set"`
+	Status              string            `json:"status"`
+	LastAttemptAt       *time.Time        `json:"last_attempt_at"`
+	LastSuccessAt       *time.Time        `json:"last_success_at"`
+	LastError           string            `json:"last_error"`
+	HostCount           int               `json:"host_count"`
+	MappedCount         int               `json:"mapped_count"`
+}
+
+// SourceHost 监控源下 Zabbix 主机与映射信息视图
+type SourceHost struct {
+	SourceID      uuid.UUID  `json:"source_id"`
+	ZabbixHostID  string     `json:"zabbix_hostid"`
+	Name          string     `json:"name"`
+	TechnicalName string     `json:"technical_name"`
+	IP            string     `json:"ip"`
+	Monitored     bool       `json:"monitored"`
+	Mapping       string     `json:"mapping"`
+	HostID        *uuid.UUID `json:"host_id"`
+	HostName      string     `json:"host_name"`
+	HostAddress   string     `json:"host_address"`
+	LastSeenAt    time.Time  `json:"last_seen_at"`
+}
+
+// SourceHostFilter Zabbix 主机列表筛选与分页条件
+type SourceHostFilter struct {
+	Mapping string
+	Query   string
+	Limit   int
+	Offset  int
+}
+
+// SourceHostPage 分页返回的 Zabbix 主机列表
+type SourceHostPage struct {
+	Items []SourceHost `json:"items"`
+	Total int          `json:"total"`
+}
+
+// MappingRequest 手工映射请求：mode 为 manual 时按 HostID 绑定或解绑，auto 时恢复自动匹配
+type MappingRequest struct {
+	Mode   string     `json:"mode"`
+	HostID *uuid.UUID `json:"host_id"`
+}
+
+// Store 监控源 PostgreSQL 存储
+type Store struct {
+	pool *pgxpool.Pool
+}
+
+// NewStore 构造监控源存储
+func NewStore(pool *pgxpool.Pool) *Store {
+	return &Store{pool: pool}
+}
+
+// sourceColumns monitor_sources 查询公共列，顺序与 scanSource 一致
+const sourceColumns = `id, name, api_url, web_url, token_ciphertext,
+	sync_interval_seconds, metric_keys, created_at, updated_at,
+	last_attempt_at, last_success_at, last_error, next_sync_at`
+
+// rowScanner pgx.Row 与 pgx.Rows 共用的扫描接口
+type rowScanner interface {
+	Scan(dest ...any) error
+}
+
+// scanSource 扫描监控源基础列并解码指标 key
+func scanSource(row rowScanner) (Source, error) {
+	var (
+		s   Source
+		raw []byte
+	)
+	if err := row.Scan(&s.ID, &s.Name, &s.APIURL, &s.WebURL, &s.TokenCiphertext,
+		&s.SyncIntervalSeconds, &raw, &s.CreatedAt, &s.UpdatedAt,
+		&s.LastAttemptAt, &s.LastSuccessAt, &s.LastError, &s.NextSyncAt); err != nil {
+		return Source{}, err
+	}
+	if err := decodeMetricKeys(raw, &s.MetricKeys); err != nil {
+		return Source{}, err
+	}
+	return s, nil
+}
+
+// scanSourceWithStats 扫描监控源基础列与主机/已映射统计列
+func scanSourceWithStats(row rowScanner) (Source, error) {
+	var (
+		s   Source
+		raw []byte
+	)
+	if err := row.Scan(&s.ID, &s.Name, &s.APIURL, &s.WebURL, &s.TokenCiphertext,
+		&s.SyncIntervalSeconds, &raw, &s.CreatedAt, &s.UpdatedAt,
+		&s.LastAttemptAt, &s.LastSuccessAt, &s.LastError, &s.NextSyncAt,
+		&s.HostCount, &s.MappedCount); err != nil {
+		return Source{}, err
+	}
+	if err := decodeMetricKeys(raw, &s.MetricKeys); err != nil {
+		return Source{}, err
+	}
+	return s, nil
+}
+
+// encodeMetricKeys 把指标覆盖 map 编码为 jsonb 文本，nil 视为空对象
+func encodeMetricKeys(keys map[string]string) (string, error) {
+	if len(keys) == 0 {
+		return "{}", nil
+	}
+	raw, err := json.Marshal(keys)
+	if err != nil {
+		return "", fmt.Errorf("编码指标 key: %w", err)
+	}
+	return string(raw), nil
+}
+
+// decodeMetricKeys 解码 jsonb 指标覆盖 map，保证返回非 nil
+func decodeMetricKeys(raw []byte, dst *map[string]string) error {
+	if len(raw) == 0 {
+		*dst = map[string]string{}
+		return nil
+	}
+	if err := json.Unmarshal(raw, dst); err != nil {
+		return fmt.Errorf("解码指标 key: %w", err)
+	}
+	if *dst == nil {
+		*dst = map[string]string{}
+	}
+	return nil
+}
+
+// nullableUUID 把可空 UUID 指针转换为 SQL 参数
+func nullableUUID(id *uuid.UUID) any {
+	if id == nil {
+		return nil
+	}
+	return *id
+}
+
+// mapSourceErr 把数据库约束错误映射为领域错误
+func mapSourceErr(op string, err error) error {
+	var pgErr *pgconn.PgError
+	if errors.As(err, &pgErr) {
+		switch pgErr.Code {
+		case "23505": // 唯一约束冲突
+			return fmt.Errorf("%s: %w", op, ErrConflict)
+		case "23503", "23514", "22P02": // 外键、检查约束、非法文本表示
+			return fmt.Errorf("%s: %w", op, ErrInvalid)
+		}
+	}
+	return fmt.Errorf("%s: %w", op, err)
+}
+
+// CreateSource 在事务中创建监控源并写 next_sync_at=now()，可选审计回调失败则回滚
+func (s *Store) CreateSource(ctx context.Context, src Source, auditFn func(context.Context, pgx.Tx, Source) error) (Source, error) {
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return Source{}, fmt.Errorf("开启监控源事务: %w", err)
+	}
+	defer tx.Rollback(ctx) // 已提交时为空操作
+
+	metrics, err := encodeMetricKeys(src.MetricKeys)
+	if err != nil {
+		return Source{}, err
+	}
+	var id any
+	if src.ID != uuid.Nil {
+		id = src.ID
+	}
+	row := tx.QueryRow(ctx, `
+		INSERT INTO monitor_sources
+			(id, name, api_url, web_url, token_ciphertext, sync_interval_seconds, metric_keys, next_sync_at)
+		VALUES (coalesce($1, gen_random_uuid()), $2, $3, $4, $5, $6, $7::jsonb, now())
+		RETURNING `+sourceColumns,
+		id, src.Name, src.APIURL, src.WebURL, src.TokenCiphertext,
+		src.SyncIntervalSeconds, metrics,
+	)
+	created, err := scanSource(row)
+	if err != nil {
+		return Source{}, mapSourceErr("创建监控源", err)
+	}
+	if auditFn != nil {
+		if err := auditFn(ctx, tx, created); err != nil {
+			return Source{}, err
+		}
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return Source{}, fmt.Errorf("提交监控源事务: %w", err)
+	}
+	return created, nil
+}
+
+// UpdateSource 全量更新监控源可编辑字段并刷新 next_sync_at，保留最近同步状态，审计失败则回滚
+func (s *Store) UpdateSource(ctx context.Context, src Source, auditFn func(context.Context, pgx.Tx, Source) error) (Source, error) {
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return Source{}, fmt.Errorf("开启监控源事务: %w", err)
+	}
+	defer tx.Rollback(ctx) // 已提交时为空操作
+
+	metrics, err := encodeMetricKeys(src.MetricKeys)
+	if err != nil {
+		return Source{}, err
+	}
+	row := tx.QueryRow(ctx, `
+		UPDATE monitor_sources
+		SET name = $2, api_url = $3, web_url = $4, token_ciphertext = $5,
+		    sync_interval_seconds = $6, metric_keys = $7::jsonb,
+		    updated_at = now(), next_sync_at = now()
+		WHERE id = $1
+		RETURNING `+sourceColumns,
+		src.ID, src.Name, src.APIURL, src.WebURL, src.TokenCiphertext,
+		src.SyncIntervalSeconds, metrics,
+	)
+	updated, err := scanSource(row)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return Source{}, ErrNotFound
+	}
+	if err != nil {
+		return Source{}, mapSourceErr("更新监控源", err)
+	}
+	if auditFn != nil {
+		if err := auditFn(ctx, tx, updated); err != nil {
+			return Source{}, err
+		}
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return Source{}, fmt.Errorf("提交监控源事务: %w", err)
+	}
+	return updated, nil
+}
+
+// DeleteSource 在事务中删除监控源并级联快照，审计回调失败则回滚
+func (s *Store) DeleteSource(ctx context.Context, id uuid.UUID, auditFn func(context.Context, pgx.Tx, Source) error) error {
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return fmt.Errorf("开启监控源事务: %w", err)
+	}
+	defer tx.Rollback(ctx) // 已提交时为空操作
+
+	row := tx.QueryRow(ctx,
+		`SELECT `+sourceColumns+` FROM monitor_sources WHERE id = $1 FOR UPDATE`, id)
+	old, err := scanSource(row)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return ErrNotFound
+	}
+	if err != nil {
+		return fmt.Errorf("锁定监控源: %w", err)
+	}
+	if _, err := tx.Exec(ctx, `DELETE FROM monitor_sources WHERE id = $1`, id); err != nil {
+		return fmt.Errorf("删除监控源: %w", err)
+	}
+	if auditFn != nil {
+		if err := auditFn(ctx, tx, old); err != nil {
+			return err
+		}
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return fmt.Errorf("提交监控源事务: %w", err)
+	}
+	return nil
+}
+
+// GetSource 按 ID 读取监控源，不存在返回 ErrNotFound
+func (s *Store) GetSource(ctx context.Context, id uuid.UUID) (Source, error) {
+	row := s.pool.QueryRow(ctx,
+		`SELECT `+sourceColumns+` FROM monitor_sources WHERE id = $1`, id)
+	src, err := scanSource(row)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return Source{}, ErrNotFound
+	}
+	if err != nil {
+		return Source{}, fmt.Errorf("读取监控源: %w", err)
+	}
+	return src, nil
+}
+
+// ListSources 列出全部监控源，含主机总数与已映射主机数，按名称排序
+func (s *Store) ListSources(ctx context.Context) ([]Source, error) {
+	rows, err := s.pool.Query(ctx, `
+		SELECT `+sourceColumns+`,
+			(SELECT count(*) FROM monitor_hosts mh WHERE mh.source_id = monitor_sources.id),
+			(SELECT count(*) FROM monitor_hosts mh WHERE mh.source_id = monitor_sources.id AND mh.host_id IS NOT NULL)
+		FROM monitor_sources
+		ORDER BY name`)
+	if err != nil {
+		return nil, fmt.Errorf("查询监控源: %w", err)
+	}
+	defer rows.Close()
+
+	out := make([]Source, 0)
+	for rows.Next() {
+		src, err := scanSourceWithStats(rows)
+		if err != nil {
+			return nil, fmt.Errorf("扫描监控源: %w", err)
+		}
+		out = append(out, src)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("读取监控源: %w", err)
+	}
+	return out, nil
+}
+
+// RequestSync 将监控源 next_sync_at 置为 now() 触发立即同步，不存在返回 ErrNotFound
+func (s *Store) RequestSync(ctx context.Context, id uuid.UUID) error {
+	tag, err := s.pool.Exec(ctx,
+		`UPDATE monitor_sources SET next_sync_at = now() WHERE id = $1`, id)
+	if err != nil {
+		return fmt.Errorf("触发立即同步: %w", err)
+	}
+	if tag.RowsAffected() == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+// sourceHostSelect 主机映射查询的公共 SELECT 与 JOIN
+const sourceHostSelect = `SELECT mh.source_id, mh.zabbix_hostid, mh.name, mh.technical_name, mh.ip,
+	mh.monitored, mh.mapping, mh.host_id, coalesce(h.name, ''), coalesce(h.address, ''), mh.last_seen_at
+	FROM monitor_hosts mh LEFT JOIN hosts h ON h.id = mh.host_id`
+
+// scanSourceHost 扫描主机映射查询的一行
+func scanSourceHost(row rowScanner) (SourceHost, error) {
+	var h SourceHost
+	if err := row.Scan(&h.SourceID, &h.ZabbixHostID, &h.Name, &h.TechnicalName, &h.IP,
+		&h.Monitored, &h.Mapping, &h.HostID, &h.HostName, &h.HostAddress, &h.LastSeenAt); err != nil {
+		return SourceHost{}, err
+	}
+	return h, nil
+}
+
+// sourceExists 检查监控源是否存在
+func sourceExists(ctx context.Context, q interface {
+	QueryRow(context.Context, string, ...any) pgx.Row
+}, id uuid.UUID) error {
+	var one int
+	err := q.QueryRow(ctx, `SELECT 1 FROM monitor_sources WHERE id = $1`, id).Scan(&one)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return ErrNotFound
+	}
+	if err != nil {
+		return fmt.Errorf("检查监控源: %w", err)
+	}
+	return nil
+}
+
+// ListSourceHosts 列出监控源下的 Zabbix 主机，支持映射状态过滤、模糊搜索与分页
+func (s *Store) ListSourceHosts(ctx context.Context, sourceID uuid.UUID, f SourceHostFilter) (SourceHostPage, error) {
+	if err := sourceExists(ctx, s.pool, sourceID); err != nil {
+		return SourceHostPage{}, err
+	}
+
+	where := []string{"mh.source_id = $1"}
+	args := []any{sourceID}
+	switch f.Mapping {
+	case "mapped":
+		where = append(where, "mh.host_id IS NOT NULL")
+	case "unmapped":
+		where = append(where, "mh.host_id IS NULL")
+	}
+	if f.Query != "" {
+		args = append(args, "%"+f.Query+"%")
+		n := len(args)
+		where = append(where, fmt.Sprintf(
+			"(mh.name ILIKE $%d OR mh.technical_name ILIKE $%d OR mh.ip ILIKE $%d)", n, n, n))
+	}
+	whereSQL := strings.Join(where, " AND ")
+
+	var total int
+	if err := s.pool.QueryRow(ctx,
+		`SELECT count(*) FROM monitor_hosts mh WHERE `+whereSQL, args...,
+	).Scan(&total); err != nil {
+		return SourceHostPage{}, fmt.Errorf("统计监控源主机: %w", err)
+	}
+
+	limit := f.Limit
+	if limit <= 0 {
+		limit = 100
+	}
+	if limit > 500 {
+		limit = 500
+	}
+	offset := f.Offset
+	if offset < 0 {
+		offset = 0
+	}
+	pageArgs := append(append([]any{}, args...), limit, offset)
+	query := sourceHostSelect + ` WHERE ` + whereSQL +
+		fmt.Sprintf(` ORDER BY mh.name, mh.zabbix_hostid LIMIT $%d OFFSET $%d`, len(args)+1, len(args)+2)
+	rows, err := s.pool.Query(ctx, query, pageArgs...)
+	if err != nil {
+		return SourceHostPage{}, fmt.Errorf("查询监控源主机: %w", err)
+	}
+	defer rows.Close()
+
+	items := make([]SourceHost, 0)
+	for rows.Next() {
+		item, err := scanSourceHost(rows)
+		if err != nil {
+			return SourceHostPage{}, fmt.Errorf("扫描监控源主机: %w", err)
+		}
+		items = append(items, item)
+	}
+	if err := rows.Err(); err != nil {
+		return SourceHostPage{}, fmt.Errorf("读取监控源主机: %w", err)
+	}
+	return SourceHostPage{Items: items, Total: total}, nil
+}
+
+// GetSourceHost 读取单条 Zabbix 主机映射，不存在返回 ErrNotFound
+func (s *Store) GetSourceHost(ctx context.Context, sourceID uuid.UUID, zhostID string) (SourceHost, error) {
+	row := s.pool.QueryRow(ctx,
+		sourceHostSelect+` WHERE mh.source_id = $1 AND mh.zabbix_hostid = $2`,
+		sourceID, zhostID)
+	h, err := scanSourceHost(row)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return SourceHost{}, ErrNotFound
+	}
+	if err != nil {
+		return SourceHost{}, fmt.Errorf("读取 Zabbix 主机映射: %w", err)
+	}
+	return h, nil
+}
+
+// getSourceHostTx 在事务中读取单条映射，forUpdate 为 true 时锁定 monitor_hosts 行
+func getSourceHostTx(ctx context.Context, tx pgx.Tx, sourceID uuid.UUID, zhostID string, forUpdate bool) (SourceHost, error) {
+	query := sourceHostSelect + ` WHERE mh.source_id = $1 AND mh.zabbix_hostid = $2`
+	if forUpdate {
+		query += ` FOR UPDATE OF mh`
+	}
+	row := tx.QueryRow(ctx, query, sourceID, zhostID)
+	h, err := scanSourceHost(row)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return SourceHost{}, ErrNotFound
+	}
+	if err != nil {
+		return SourceHost{}, fmt.Errorf("读取 Zabbix 主机映射: %w", err)
+	}
+	return h, nil
+}
+
+// SetMapping 在事务内锁行后设置单台 Zabbix 主机的映射，并刷新源 next_sync_at；
+// manual 绑定校验目标主机存在且未归档，auto 用全部未归档主机重算自动匹配，审计失败则回滚
+func (s *Store) SetMapping(ctx context.Context, sourceID uuid.UUID, zhostID string, req MappingRequest, auditFn func(context.Context, pgx.Tx, SourceHost, SourceHost) error) (SourceHost, error) {
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return SourceHost{}, fmt.Errorf("开启映射事务: %w", err)
+	}
+	defer tx.Rollback(ctx) // 已提交时为空操作
+
+	// 锁定源行，串行化同源映射变更
+	var lockedID uuid.UUID
+	err = tx.QueryRow(ctx,
+		`SELECT id FROM monitor_sources WHERE id = $1 FOR UPDATE`, sourceID).Scan(&lockedID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return SourceHost{}, ErrNotFound
+	}
+	if err != nil {
+		return SourceHost{}, fmt.Errorf("锁定监控源: %w", err)
+	}
+
+	// 锁定目标 Zabbix 主机映射行并取旧值
+	old, err := getSourceHostTx(ctx, tx, sourceID, zhostID, true)
+	if err != nil {
+		return SourceHost{}, err
+	}
+
+	switch req.Mode {
+	case "auto":
+		// 全部未归档 CoreOps 主机作为自动匹配候选
+		rows, err := tx.Query(ctx,
+			`SELECT id, name, address FROM hosts WHERE archived_at IS NULL`)
+		if err != nil {
+			return SourceHost{}, fmt.Errorf("查询自动映射候选主机: %w", err)
+		}
+		var candidates []HostCandidate
+		for rows.Next() {
+			var c HostCandidate
+			if err := rows.Scan(&c.ID, &c.Name, &c.Address); err != nil {
+				rows.Close()
+				return SourceHost{}, fmt.Errorf("扫描自动映射候选主机: %w", err)
+			}
+			candidates = append(candidates, c)
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			return SourceHost{}, fmt.Errorf("读取自动映射候选主机: %w", err)
+		}
+		rows.Close()
+		matched := AutoMatch(ZabbixHost{
+			ZabbixHostID:  old.ZabbixHostID,
+			Name:          old.Name,
+			TechnicalName: old.TechnicalName,
+			IP:            old.IP,
+		}, candidates)
+		if _, err := tx.Exec(ctx, `
+			UPDATE monitor_hosts SET mapping = 'auto', host_id = $3
+			WHERE source_id = $1 AND zabbix_hostid = $2`,
+			sourceID, zhostID, nullableUUID(matched)); err != nil {
+			return SourceHost{}, fmt.Errorf("写入自动映射: %w", err)
+		}
+	case "manual":
+		if req.HostID != nil {
+			var archivedAt *time.Time
+			err := tx.QueryRow(ctx,
+				`SELECT archived_at FROM hosts WHERE id = $1`, *req.HostID).Scan(&archivedAt)
+			if errors.Is(err, pgx.ErrNoRows) {
+				return SourceHost{}, ErrHostNotFound
+			}
+			if err != nil {
+				return SourceHost{}, fmt.Errorf("校验绑定主机: %w", err)
+			}
+			if archivedAt != nil {
+				return SourceHost{}, ErrHostArchived
+			}
+		}
+		if _, err := tx.Exec(ctx, `
+			UPDATE monitor_hosts SET mapping = 'manual', host_id = $3
+			WHERE source_id = $1 AND zabbix_hostid = $2`,
+			sourceID, zhostID, nullableUUID(req.HostID)); err != nil {
+			return SourceHost{}, fmt.Errorf("写入手工映射: %w", err)
+		}
+	default:
+		return SourceHost{}, ErrInvalid
+	}
+
+	if _, err := tx.Exec(ctx,
+		`UPDATE monitor_sources SET next_sync_at = now() WHERE id = $1`, sourceID); err != nil {
+		return SourceHost{}, fmt.Errorf("刷新监控源同步时间: %w", err)
+	}
+
+	updated, err := getSourceHostTx(ctx, tx, sourceID, zhostID, false)
+	if err != nil {
+		return SourceHost{}, err
+	}
+	if auditFn != nil {
+		if err := auditFn(ctx, tx, old, updated); err != nil {
+			return SourceHost{}, err
+		}
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return SourceHost{}, fmt.Errorf("提交映射事务: %w", err)
+	}
+	return updated, nil
+}

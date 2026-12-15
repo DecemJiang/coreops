@@ -1,0 +1,317 @@
+// 文件名: service.go
+// 描述: 监控源服务：参数校验、Token 加解密、审计与手工映射编排
+// 作者: 江超欢
+// 创建日期: 2026-12-15
+package monitor
+
+import (
+	"context"
+	"fmt"
+	"net/url"
+	"strings"
+	"unicode/utf8"
+
+	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
+
+	"github.com/coreops/coreops/internal/audit"
+	"github.com/coreops/coreops/internal/inventory"
+)
+
+// SourceInput 监控源管理接口的创建/更新输入；更新时 Token 留空表示保留原密文
+type SourceInput struct {
+	Name                string
+	APIURL              string
+	WebURL              string
+	Token               string
+	SyncIntervalSeconds int
+	MetricKeys          map[string]string
+}
+
+// Service 监控源管理服务
+type Service struct {
+	store   *Store
+	inv     inventory.Store
+	auditor *audit.Service
+	key     []byte
+}
+
+// NewService 构造监控源服务；key 为空时写操作无法加解密新 Token
+func NewService(store *Store, inv inventory.Store, auditor *audit.Service, key []byte) *Service {
+	return &Service{store: store, inv: inv, auditor: auditor, key: key}
+}
+
+// validateSourceInput 校验并归一化创建/更新输入（不含 Token 是否必填的创建期检查）
+func validateSourceInput(in SourceInput) (SourceInput, error) {
+	out := in
+	out.Name = strings.TrimSpace(in.Name)
+	if out.Name == "" || utf8.RuneCountInString(out.Name) > 100 {
+		return SourceInput{}, fmt.Errorf("%w: 名称不能为空且不超过 100 个字符", ErrInvalid)
+	}
+	out.APIURL = strings.TrimSpace(in.APIURL)
+	if err := validateHTTPURL(out.APIURL); err != nil {
+		return SourceInput{}, err
+	}
+	out.WebURL = strings.TrimSpace(in.WebURL)
+	if out.WebURL != "" {
+		if err := validateHTTPURL(out.WebURL); err != nil {
+			return SourceInput{}, err
+		}
+	}
+	if out.SyncIntervalSeconds == 0 {
+		out.SyncIntervalSeconds = 60
+	}
+	if out.SyncIntervalSeconds < 15 || out.SyncIntervalSeconds > 3600 {
+		return SourceInput{}, fmt.Errorf("%w: 同步间隔必须在 15 到 3600 秒之间", ErrInvalid)
+	}
+	out.MetricKeys = make(map[string]string, len(in.MetricKeys))
+	for k, v := range in.MetricKeys {
+		if !validMetricKey(k) {
+			return SourceInput{}, fmt.Errorf("%w: 未知指标 %s", ErrInvalid, k)
+		}
+		tv := strings.TrimSpace(v)
+		if tv == "" || utf8.RuneCountInString(tv) > 200 {
+			return SourceInput{}, fmt.Errorf("%w: 指标 %s 的 item key 不能为空且不超过 200 个字符", ErrInvalid, k)
+		}
+		out.MetricKeys[k] = tv
+	}
+	return out, nil
+}
+
+// validateHTTPURL 校验绝对 http/https URL 且带 host
+func validateHTTPURL(raw string) error {
+	u, err := url.Parse(raw)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return fmt.Errorf("%w: URL 必须为带 host 的 http/https 绝对地址", ErrInvalid)
+	}
+	return nil
+}
+
+// validMetricKey 判断指标 key 是否属于 OrderedMetrics 白名单
+func validMetricKey(key string) bool {
+	for _, m := range OrderedMetrics {
+		if key == m {
+			return true
+		}
+	}
+	return false
+}
+
+// metricKeysEqual 比较两份指标覆盖 map，nil 与空 map 视为相等
+func metricKeysEqual(a, b map[string]string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for k, v := range a {
+		if bv, ok := b[k]; !ok || bv != v {
+			return false
+		}
+	}
+	return true
+}
+
+// toSourceView 显式组装管理视图，确保不携带 Token 密文
+func toSourceView(s Source) SourceView {
+	keys := s.MetricKeys
+	if keys == nil {
+		keys = map[string]string{}
+	}
+	return SourceView{
+		ID:                  s.ID,
+		Name:                s.Name,
+		APIURL:              s.APIURL,
+		WebURL:              s.WebURL,
+		SyncIntervalSeconds: s.SyncIntervalSeconds,
+		MetricKeys:          keys,
+		TokenSet:            len(s.TokenCiphertext) > 0,
+		Status:              s.Status(),
+		LastAttemptAt:       s.LastAttemptAt,
+		LastSuccessAt:       s.LastSuccessAt,
+		LastError:           s.LastError,
+		HostCount:           s.HostCount,
+		MappedCount:         s.MappedCount,
+	}
+}
+
+// CreateSource 校验输入、加密 Token 并在同一事务中落库与写 monitor.source.create 审计
+func (s *Service) CreateSource(ctx context.Context, actor *uuid.UUID, in SourceInput) (SourceView, error) {
+	norm, err := validateSourceInput(in)
+	if err != nil {
+		return SourceView{}, err
+	}
+	if strings.TrimSpace(in.Token) == "" {
+		return SourceView{}, fmt.Errorf("%w: Token 不能为空", ErrInvalid)
+	}
+	if len(s.key) == 0 {
+		return SourceView{}, ErrNoSecretKey
+	}
+	cipher, err := SealToken(s.key, in.Token)
+	if err != nil {
+		return SourceView{}, err
+	}
+	src := Source{
+		Name:                norm.Name,
+		APIURL:              norm.APIURL,
+		WebURL:              norm.WebURL,
+		TokenCiphertext:     cipher,
+		SyncIntervalSeconds: norm.SyncIntervalSeconds,
+		MetricKeys:          norm.MetricKeys,
+	}
+	created, err := s.store.CreateSource(ctx, src, func(ctx context.Context, tx pgx.Tx, out Source) error {
+		return s.auditor.LogTx(ctx, tx, audit.Entry{
+			ActorID:    actor,
+			Action:     "monitor.source.create",
+			TargetType: "monitor_source",
+			TargetID:   out.ID.String(),
+			Detail: map[string]any{
+				"id":      out.ID.String(),
+				"name":    out.Name,
+				"api_url": out.APIURL,
+			},
+		})
+	})
+	if err != nil {
+		return SourceView{}, err
+	}
+	return toSourceView(created), nil
+}
+
+// UpdateSource 全量替换源可编辑字段（Token 留空保留旧密文），刷新同步时间并写变更字段名审计
+func (s *Service) UpdateSource(ctx context.Context, actor *uuid.UUID, id uuid.UUID, in SourceInput) (SourceView, error) {
+	norm, err := validateSourceInput(in)
+	if err != nil {
+		return SourceView{}, err
+	}
+	old, err := s.store.GetSource(ctx, id)
+	if err != nil {
+		return SourceView{}, err
+	}
+
+	cipher := old.TokenCiphertext
+	tokenChanged := strings.TrimSpace(in.Token) != ""
+	if tokenChanged {
+		if len(s.key) == 0 {
+			return SourceView{}, ErrNoSecretKey
+		}
+		cipher, err = SealToken(s.key, in.Token)
+		if err != nil {
+			return SourceView{}, err
+		}
+	}
+
+	changed := make([]string, 0, 6)
+	if old.Name != norm.Name {
+		changed = append(changed, "name")
+	}
+	if old.APIURL != norm.APIURL {
+		changed = append(changed, "api_url")
+	}
+	if old.WebURL != norm.WebURL {
+		changed = append(changed, "web_url")
+	}
+	if old.SyncIntervalSeconds != norm.SyncIntervalSeconds {
+		changed = append(changed, "sync_interval_seconds")
+	}
+	if !metricKeysEqual(old.MetricKeys, norm.MetricKeys) {
+		changed = append(changed, "metric_keys")
+	}
+	if tokenChanged {
+		changed = append(changed, "token")
+	}
+
+	src := old
+	src.Name = norm.Name
+	src.APIURL = norm.APIURL
+	src.WebURL = norm.WebURL
+	src.TokenCiphertext = cipher
+	src.SyncIntervalSeconds = norm.SyncIntervalSeconds
+	src.MetricKeys = norm.MetricKeys
+
+	updated, err := s.store.UpdateSource(ctx, src, func(ctx context.Context, tx pgx.Tx, out Source) error {
+		return s.auditor.LogTx(ctx, tx, audit.Entry{
+			ActorID:    actor,
+			Action:     "monitor.source.update",
+			TargetType: "monitor_source",
+			TargetID:   out.ID.String(),
+			Detail: map[string]any{
+				"id":      out.ID.String(),
+				"name":    out.Name,
+				"api_url": out.APIURL,
+				"changed": changed,
+			},
+		})
+	})
+	if err != nil {
+		return SourceView{}, err
+	}
+	return toSourceView(updated), nil
+}
+
+// DeleteSource 删除监控源并级联快照，写 monitor.source.delete 审计（失败即回滚）
+func (s *Service) DeleteSource(ctx context.Context, actor *uuid.UUID, id uuid.UUID) error {
+	return s.store.DeleteSource(ctx, id, func(ctx context.Context, tx pgx.Tx, old Source) error {
+		return s.auditor.LogTx(ctx, tx, audit.Entry{
+			ActorID:    actor,
+			Action:     "monitor.source.delete",
+			TargetType: "monitor_source",
+			TargetID:   old.ID.String(),
+			Detail: map[string]any{
+				"id":      old.ID.String(),
+				"name":    old.Name,
+				"api_url": old.APIURL,
+			},
+		})
+	})
+}
+
+// ListSources 列出全部监控源管理视图，不含 Token 密文
+func (s *Service) ListSources(ctx context.Context) ([]SourceView, error) {
+	sources, err := s.store.ListSources(ctx)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]SourceView, 0, len(sources))
+	for _, src := range sources {
+		out = append(out, toSourceView(src))
+	}
+	return out, nil
+}
+
+// RequestSync 置源 next_sync_at=now() 触发下一轮立即拉取，不写审计
+func (s *Service) RequestSync(ctx context.Context, id uuid.UUID) error {
+	return s.store.RequestSync(ctx, id)
+}
+
+// ListSourceHosts 列出监控源下的 Zabbix 主机与映射信息
+func (s *Service) ListSourceHosts(ctx context.Context, sourceID uuid.UUID, f SourceHostFilter) (SourceHostPage, error) {
+	return s.store.ListSourceHosts(ctx, sourceID, f)
+}
+
+// mappingHostID 把可空主机 ID 转为审计 detail 中的字符串或 null
+func mappingHostID(id *uuid.UUID) any {
+	if id == nil {
+		return nil
+	}
+	return id.String()
+}
+
+// SetMapping 设置单台 Zabbix 主机映射并写 monitor.mapping.update 审计（失败即回滚）
+func (s *Service) SetMapping(ctx context.Context, actor *uuid.UUID, sourceID uuid.UUID, zhostID string, req MappingRequest) (SourceHost, error) {
+	return s.store.SetMapping(ctx, sourceID, zhostID, req,
+		func(ctx context.Context, tx pgx.Tx, old, updated SourceHost) error {
+			return s.auditor.LogTx(ctx, tx, audit.Entry{
+				ActorID:    actor,
+				Action:     "monitor.mapping.update",
+				TargetType: "monitor_source",
+				TargetID:   sourceID.String(),
+				Detail: map[string]any{
+					"source_id":     sourceID.String(),
+					"zabbix_hostid": zhostID,
+					"zabbix_name":   updated.Name,
+					"old_host_id":   mappingHostID(old.HostID),
+					"new_host_id":   mappingHostID(updated.HostID),
+					"mode":          req.Mode,
+				},
+			})
+		})
+}
