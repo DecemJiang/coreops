@@ -35,6 +35,7 @@ async function logout() {
       <span class="title">CoreOps</span>
       <nav class="nav">
         <router-link to="/hosts">主机</router-link>
+        <router-link to="/sites">站点管理</router-link>
         <router-link to="/sessions">会话录像</router-link>
         <router-link to="/tasks">批量任务</router-link>
         <router-link to="/monitor">监控告警</router-link>

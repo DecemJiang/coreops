@@ -13,6 +13,7 @@ import MonitorPage from "./pages/MonitorPage.vue"
 import MonitorSourcesPage from "./pages/MonitorSourcesPage.vue"
 import ReplayPage from "./pages/ReplayPage.vue"
 import SessionsPage from "./pages/SessionsPage.vue"
+import SitesPage from "./pages/SitesPage.vue"
 import TaskDetailPage from "./pages/TaskDetailPage.vue"
 import TaskNewPage from "./pages/TaskNewPage.vue"
 import TasksPage from "./pages/TasksPage.vue"
@@ -38,6 +39,7 @@ const router = createRouter({
         { path: "tasks/:id", component: TaskDetailPage },
         { path: "monitor", component: MonitorPage },
         { path: "monitor/sources", component: MonitorSourcesPage },
+        { path: "sites", component: SitesPage },
       ],
     },
   ],

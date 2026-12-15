@@ -12,6 +12,13 @@ export interface NodeInfo {
   name: string
   status: string
   version: string
+  last_seen_at?: string | null
+}
+
+/** NodeCreated 新建节点响应；注册令牌仅返回一次 */
+export interface NodeCreated {
+  node_id: string
+  registration_token: string
 }
 
 /** NodePackage 升级包元信息，与后端 nodepkg.Package JSON 对应 */
@@ -25,9 +32,15 @@ export interface NodePackage {
   created_at: string
 }
 
-/** 列出全部控制节点 */
-export function listNodes(): Promise<NodeInfo[]> {
-  return api.get<NodeInfo[]>("/api/nodes")
+/** 列出控制节点，传入 siteId 时只返回该站点下的节点 */
+export function listNodes(siteId?: string): Promise<NodeInfo[]> {
+  const path = siteId ? `/api/nodes?site_id=${siteId}` : "/api/nodes"
+  return api.get<NodeInfo[]>(path)
+}
+
+/** 在站点下新建控制节点并签发一次性注册令牌 */
+export function createNode(siteId: string, name: string): Promise<NodeCreated> {
+  return api.post<NodeCreated>("/api/nodes", { site_id: siteId, name })
 }
 
 /** 列出节点升级包，仅平台管理员可调用 */
