@@ -5,8 +5,10 @@
 package httpapi
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"strings"
 	"testing"
@@ -478,5 +480,418 @@ func TestMonitorEndpointsTokenNeverInResponse(t *testing.T) {
 		if strings.Contains(body, "last_error") || strings.Contains(body, "upstream unavailable") {
 			t.Fatalf("GET %s 响应泄露 last_error: %s", path, body)
 		}
+	}
+}
+
+// TestMonitorAdminRequiresPlatformAdmin 验证 7 个管理接口仅平台管理员可访问：未登录 401、普通用户 403
+func TestMonitorAdminRequiresPlatformAdmin(t *testing.T) {
+	f := newMonitorHTTPFixture(t)
+	regularCookie := newTestSession(t, f.sessions, insertTestUser(t, f.pool, false))
+	id := uuid.NewString()
+	routes := []struct {
+		method string
+		path   string
+		body   string
+	}{
+		{http.MethodGet, "/api/monitor/sources", ""},
+		{http.MethodPost, "/api/monitor/sources", "{}"},
+		{http.MethodPut, "/api/monitor/sources/" + id, "{}"},
+		{http.MethodDelete, "/api/monitor/sources/" + id, ""},
+		{http.MethodPost, "/api/monitor/sources/" + id + "/sync", ""},
+		{http.MethodGet, "/api/monitor/sources/" + id + "/hosts", ""},
+		{http.MethodPut, "/api/monitor/sources/" + id + "/hosts/1001/mapping", `{"host_id":null}`},
+	}
+	for _, rt := range routes {
+		rec := doJSON(f.mux, rt.method, rt.path, nil, rt.body)
+		if rec.Code != http.StatusUnauthorized {
+			t.Fatalf("未登录 %s %s 状态码 = %d，期望 401", rt.method, rt.path, rec.Code)
+		}
+		rec = doJSON(f.mux, rt.method, rt.path, regularCookie, rt.body)
+		if rec.Code != http.StatusForbidden {
+			t.Fatalf("普通用户 %s %s 状态码 = %d，期望 403，响应 %s", rt.method, rt.path, rec.Code, rec.Body.String())
+		}
+	}
+}
+
+// TestMonitorSourceCRUDHTTP 验证监控源创建/列表/更新/删除、无密钥 503、Token 不回显与更新保留密文
+func TestMonitorSourceCRUDHTTP(t *testing.T) {
+	f := newMonitorHTTPFixture(t)
+
+	// 初始列表应为 [] 而非 null
+	rec := doJSON(f.mux, http.MethodGet, "/api/monitor/sources", f.adminCookie, "")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("列表状态码 = %d，期望 200，响应 %s", rec.Code, rec.Body.String())
+	}
+	var initial []monitor.SourceView
+	if err := json.Unmarshal(rec.Body.Bytes(), &initial); err != nil {
+		t.Fatalf("解析列表失败: %v (%s)", err, rec.Body.String())
+	}
+	if initial == nil {
+		t.Fatalf("空列表应返回 []: %s", rec.Body.String())
+	}
+
+	// 无密钥 Service 创建返回 503
+	noKeySvc := monitor.NewService(f.store, f.inv, audit.New(f.pool), nil)
+	noKeyMux := http.NewServeMux()
+	NewMonitor(noKeySvc).Register(noKeyMux, f.sessions)
+	const token = "crud-secret-token-http-xyz"
+	name := f.name("crud-src")
+	createBody := fmt.Sprintf(
+		`{"name":%q,"api_url":"http://zabbix.test/api_jsonrpc.php","web_url":"http://zabbix.test","token":%q,"sync_interval_seconds":60,"metric_keys":{"cpu":"system.cpu.load[percpu,avg1]"}}`,
+		name, token)
+	rec = doJSON(noKeyMux, http.MethodPost, "/api/monitor/sources", f.adminCookie, createBody)
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("无密钥创建状态码 = %d，期望 503，响应 %s", rec.Code, rec.Body.String())
+	}
+
+	// 管理员创建返回 201，响应不含 Token 原文/密文字段
+	rec = doJSON(f.mux, http.MethodPost, "/api/monitor/sources", f.adminCookie, createBody)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("创建状态码 = %d，期望 201，响应 %s", rec.Code, rec.Body.String())
+	}
+	body := rec.Body.String()
+	if strings.Contains(body, token) || strings.Contains(body, `"token":`) || strings.Contains(body, "token_ciphertext") {
+		t.Fatalf("创建响应泄露 Token: %s", body)
+	}
+	var created monitor.SourceView
+	if err := json.Unmarshal(rec.Body.Bytes(), &created); err != nil {
+		t.Fatalf("解析创建响应失败: %v (%s)", err, rec.Body.String())
+	}
+	if created.ID == uuid.Nil || created.Name != name || !created.TokenSet ||
+		created.SyncIntervalSeconds != 60 || created.MetricKeys["cpu"] != "system.cpu.load[percpu,avg1]" {
+		t.Fatalf("创建响应字段不符: %+v", created)
+	}
+	var cipherBefore []byte
+	if err := f.pool.QueryRow(f.ctx,
+		`select token_ciphertext from monitor_sources where id = $1`, created.ID).Scan(&cipherBefore); err != nil {
+		t.Fatal(err)
+	}
+
+	// 列表包含新源且 token_set=true，响应不含 Token
+	rec = doJSON(f.mux, http.MethodGet, "/api/monitor/sources", f.adminCookie, "")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("列表状态码 = %d，期望 200", rec.Code)
+	}
+	if strings.Contains(rec.Body.String(), token) || strings.Contains(rec.Body.String(), `"token":`) {
+		t.Fatalf("列表响应泄露 Token: %s", rec.Body.String())
+	}
+	var listed []monitor.SourceView
+	if err := json.Unmarshal(rec.Body.Bytes(), &listed); err != nil {
+		t.Fatalf("解析列表失败: %v", err)
+	}
+	var found bool
+	for _, src := range listed {
+		if src.ID == created.ID {
+			found = true
+			if !src.TokenSet {
+				t.Fatalf("列表 token_set = false，期望 true: %+v", src)
+			}
+		}
+	}
+	if !found {
+		t.Fatalf("列表未包含新建源 %s", created.ID)
+	}
+
+	// PUT 省略 token 只改同步间隔：密文保持不变
+	updateBody := fmt.Sprintf(
+		`{"name":%q,"api_url":"http://zabbix.test/api_jsonrpc.php","sync_interval_seconds":120}`, name)
+	rec = doJSON(f.mux, http.MethodPut, "/api/monitor/sources/"+created.ID.String(), f.adminCookie, updateBody)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("更新状态码 = %d，期望 200，响应 %s", rec.Code, rec.Body.String())
+	}
+	if strings.Contains(rec.Body.String(), token) || strings.Contains(rec.Body.String(), `"token":`) {
+		t.Fatalf("更新响应泄露 Token: %s", rec.Body.String())
+	}
+	var updated monitor.SourceView
+	if err := json.Unmarshal(rec.Body.Bytes(), &updated); err != nil {
+		t.Fatalf("解析更新响应失败: %v", err)
+	}
+	if updated.SyncIntervalSeconds != 120 || updated.WebURL != "" || len(updated.MetricKeys) != 0 || !updated.TokenSet {
+		t.Fatalf("更新响应字段不符: %+v", updated)
+	}
+	var cipherAfter []byte
+	if err := f.pool.QueryRow(f.ctx,
+		`select token_ciphertext from monitor_sources where id = $1`, created.ID).Scan(&cipherAfter); err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(cipherBefore, cipherAfter) {
+		t.Fatalf("省略 token 更新后密文发生变化")
+	}
+
+	// PUT 不存在返回 404
+	rec = doJSON(f.mux, http.MethodPut, "/api/monitor/sources/"+uuid.NewString(), f.adminCookie, updateBody)
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("更新不存在源状态码 = %d，期望 404，响应 %s", rec.Code, rec.Body.String())
+	}
+
+	// 重名创建返回 409
+	rec = doJSON(f.mux, http.MethodPost, "/api/monitor/sources", f.adminCookie, createBody)
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("重名创建状态码 = %d，期望 409，响应 %s", rec.Code, rec.Body.String())
+	}
+
+	// DELETE 返回 204，列表不再包含该源
+	rec = doJSON(f.mux, http.MethodDelete, "/api/monitor/sources/"+created.ID.String(), f.adminCookie, "")
+	if rec.Code != http.StatusNoContent {
+		t.Fatalf("删除状态码 = %d，期望 204，响应 %s", rec.Code, rec.Body.String())
+	}
+	rec = doJSON(f.mux, http.MethodGet, "/api/monitor/sources", f.adminCookie, "")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("删除后列表状态码 = %d，期望 200", rec.Code)
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &listed); err != nil {
+		t.Fatal(err)
+	}
+	for _, src := range listed {
+		if src.ID == created.ID {
+			t.Fatalf("删除后列表仍包含源 %s", created.ID)
+		}
+	}
+}
+
+// TestMonitorSourceCreateAuditFailClosedHTTP 验证审计服务不可用导致写审计失败时创建返回 500 且不落库
+func TestMonitorSourceCreateAuditFailClosedHTTP(t *testing.T) {
+	f := newMonitorHTTPFixture(t)
+	// nil 审计服务在 LogTx 内返回错误，模拟审计写库失败触发事务回滚
+	deadSvc := monitor.NewService(f.store, f.inv, nil, httpMonitorSecretKey())
+	mux := http.NewServeMux()
+	NewMonitor(deadSvc).Register(mux, f.sessions)
+
+	name := f.name("audit-fail-src")
+	body := fmt.Sprintf(
+		`{"name":%q,"api_url":"http://zabbix.test/api_jsonrpc.php","token":"audit-fail-token"}`, name)
+	rec := doJSON(mux, http.MethodPost, "/api/monitor/sources", f.adminCookie, body)
+	if rec.Code != http.StatusInternalServerError {
+		t.Fatalf("审计失败状态码 = %d，期望 500，响应 %s", rec.Code, rec.Body.String())
+	}
+	var count int
+	if err := f.pool.QueryRow(f.ctx,
+		`select count(*) from monitor_sources where name = $1`, name).Scan(&count); err != nil {
+		t.Fatal(err)
+	}
+	if count != 0 {
+		t.Fatalf("审计失败仍落库监控源 %d 条", count)
+	}
+}
+
+// TestMonitorSourcesSyncAndHostsHTTP 验证立即同步刷新 next_sync_at、主机列表筛选/搜索/分页与参数校验
+func TestMonitorSourcesSyncAndHostsHTTP(t *testing.T) {
+	f := newMonitorHTTPFixture(t)
+	f.createHost(t, "alpha-host", "10.254.63.1")
+	f.createHost(t, "beta-host", "10.254.63.2")
+	srcID := f.createSource(t, "sync-hosts-src", "http://zabbix.test", "sync-hosts-token")
+
+	base := time.Date(2026, 12, 15, 10, 0, 0, 0, time.UTC)
+	snap := monitor.RemoteSnapshot{
+		Hosts: []monitor.ZabbixHost{
+			{ZabbixHostID: "101", Name: "z-alpha", TechnicalName: "z-alpha-tech", IP: "10.254.63.1", Monitored: true},
+			{ZabbixHostID: "102", Name: "z-beta", TechnicalName: "z-beta-tech", IP: "10.254.63.2", Monitored: true},
+			{ZabbixHostID: "103", Name: "z-gamma", TechnicalName: "z-gamma-tech", IP: "10.254.63.3", Monitored: true},
+		},
+		Metrics: map[string]map[string]monitor.RemoteMetric{},
+	}
+	f.applySnapshot(t, srcID, snap, base)
+
+	// 先把 next_sync_at 推到未来，验证 sync 将其重置为当前附近
+	if _, err := f.pool.Exec(f.ctx,
+		`update monitor_sources set next_sync_at = now() + interval '1 hour' where id = $1`, srcID); err != nil {
+		t.Fatal(err)
+	}
+	rec := doJSON(f.mux, http.MethodPost, "/api/monitor/sources/"+srcID.String()+"/sync", f.adminCookie, "")
+	if rec.Code != http.StatusAccepted {
+		t.Fatalf("立即同步状态码 = %d，期望 202，响应 %s", rec.Code, rec.Body.String())
+	}
+	if rec.Body.Len() > 0 && !strings.Contains(rec.Body.String(), "queued") {
+		t.Fatalf("立即同步响应体不符: %s", rec.Body.String())
+	}
+	var nextSync time.Time
+	if err := f.pool.QueryRow(f.ctx,
+		`select next_sync_at from monitor_sources where id = $1`, srcID).Scan(&nextSync); err != nil {
+		t.Fatal(err)
+	}
+	if d := time.Since(nextSync); d < -time.Minute || d > time.Minute {
+		t.Fatalf("next_sync_at 未重置到当前附近: %v", nextSync)
+	}
+
+	// 不存在源立即同步返回 404
+	rec = doJSON(f.mux, http.MethodPost, "/api/monitor/sources/"+uuid.NewString()+"/sync", f.adminCookie, "")
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("不存在源同步状态码 = %d，期望 404", rec.Code)
+	}
+
+	hostsURL := "/api/monitor/sources/" + srcID.String() + "/hosts"
+	getHosts := func(query string) monitor.SourceHostPage {
+		t.Helper()
+		rec := doJSON(f.mux, http.MethodGet, hostsURL+query, f.adminCookie, "")
+		if rec.Code != http.StatusOK {
+			t.Fatalf("主机列表 %q 状态码 = %d，期望 200，响应 %s", query, rec.Code, rec.Body.String())
+		}
+		var page monitor.SourceHostPage
+		if err := json.Unmarshal(rec.Body.Bytes(), &page); err != nil {
+			t.Fatalf("解析主机列表失败: %v (%s)", err, rec.Body.String())
+		}
+		return page
+	}
+
+	// 默认列表返回全部 3 台，z-alpha 已自动映射，z-gamma 未映射
+	all := getHosts("")
+	if all.Total != 3 || len(all.Items) != 3 {
+		t.Fatalf("全部主机列表不符: %+v", all)
+	}
+	byID := map[string]monitor.SourceHost{}
+	for _, item := range all.Items {
+		byID[item.ZabbixHostID] = item
+	}
+	if byID["101"].HostID == nil || byID["103"].HostID != nil {
+		t.Fatalf("自动映射结果不符: %+v", all.Items)
+	}
+
+	unmapped := getHosts("?mapping=unmapped")
+	if unmapped.Total != 1 || len(unmapped.Items) != 1 || unmapped.Items[0].ZabbixHostID != "103" {
+		t.Fatalf("unmapped 筛选不符: %+v", unmapped)
+	}
+	mapped := getHosts("?mapping=mapped")
+	if mapped.Total != 2 || len(mapped.Items) != 2 {
+		t.Fatalf("mapped 筛选不符: %+v", mapped)
+	}
+	for _, item := range mapped.Items {
+		if item.HostID == nil {
+			t.Fatalf("mapped 筛选返回未映射主机: %+v", item)
+		}
+	}
+
+	// q 模糊搜索技术名与 IP
+	byTech := getHosts("?q=gamma-tech")
+	if byTech.Total != 1 || len(byTech.Items) != 1 || byTech.Items[0].ZabbixHostID != "103" {
+		t.Fatalf("q 技术名搜索不符: %+v", byTech)
+	}
+	byIP := getHosts("?q=10.254.63.2")
+	if byIP.Total != 1 || len(byIP.Items) != 1 || byIP.Items[0].ZabbixHostID != "102" {
+		t.Fatalf("q IP 搜索不符: %+v", byIP)
+	}
+
+	// 分页保留 total
+	paged := getHosts("?limit=1&offset=1")
+	if paged.Total != 3 || len(paged.Items) != 1 {
+		t.Fatalf("分页结果不符: %+v", paged)
+	}
+
+	// 非法 mapping/limit/offset 均返回 400
+	for _, query := range []string{
+		"?mapping=bogus",
+		"?limit=abc",
+		"?limit=0",
+		"?limit=501",
+		"?limit=-1",
+		"?offset=-1",
+		"?offset=abc",
+	} {
+		rec = doJSON(f.mux, http.MethodGet, hostsURL+query, f.adminCookie, "")
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("非法参数 %s 状态码 = %d，期望 400，响应 %s", query, rec.Code, rec.Body.String())
+		}
+	}
+
+	// 不存在源返回 404
+	rec = doJSON(f.mux, http.MethodGet, "/api/monitor/sources/"+uuid.NewString()+"/hosts", f.adminCookie, "")
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("不存在源主机列表状态码 = %d，期望 404，响应 %s", rec.Code, rec.Body.String())
+	}
+}
+
+// TestMonitorMappingHTTP 验证手工绑定/解绑/恢复自动、审计与 Token 不泄露及各类错误码
+func TestMonitorMappingHTTP(t *testing.T) {
+	f := newMonitorHTTPFixture(t)
+	h1 := f.createHost(t, "map-h1", "10.254.64.1")
+	h2 := f.createHost(t, "map-h2", "10.254.64.2")
+	hArchived := f.createHost(t, "map-archived", "10.254.64.3")
+	if err := f.inv.ArchiveHost(f.ctx, hArchived); err != nil {
+		t.Fatal(err)
+	}
+
+	const token = "mapping-secret-token-http"
+	srcID := f.createSource(t, "mapping-src", "http://zabbix.test", token)
+	base := time.Date(2026, 12, 15, 11, 0, 0, 0, time.UTC)
+	snap := monitor.RemoteSnapshot{
+		Hosts: []monitor.ZabbixHost{
+			{ZabbixHostID: "201", Name: "z-map", TechnicalName: "z-map-tech", IP: "10.254.64.1", Monitored: true},
+		},
+		Metrics: map[string]map[string]monitor.RemoteMetric{},
+	}
+	f.applySnapshot(t, srcID, snap, base)
+	mappingURL := "/api/monitor/sources/" + srcID.String() + "/hosts/201/mapping"
+
+	// 绑定 h2 返回 200、manual + host_id=h2
+	rec := doJSON(f.mux, http.MethodPut, mappingURL, f.adminCookie, fmt.Sprintf(`{"host_id":%q}`, h2.String()))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("绑定状态码 = %d，期望 200，响应 %s", rec.Code, rec.Body.String())
+	}
+	var host monitor.SourceHost
+	if err := json.Unmarshal(rec.Body.Bytes(), &host); err != nil {
+		t.Fatalf("解析绑定响应失败: %v (%s)", err, rec.Body.String())
+	}
+	if host.Mapping != "manual" || host.HostID == nil || *host.HostID != h2 {
+		t.Fatalf("绑定结果不符: %+v", host)
+	}
+
+	// 审计存在且 detail 不含 Token
+	var detail string
+	if err := f.pool.QueryRow(f.ctx,
+		`select detail::text from audit_logs where action = 'monitor.mapping.update' and target_id = $1 order by id desc limit 1`,
+		srcID.String()).Scan(&detail); err != nil {
+		t.Fatalf("查询映射审计失败: %v", err)
+	}
+	if strings.Contains(detail, token) {
+		t.Fatalf("映射审计 detail 泄露 Token: %s", detail)
+	}
+	if !strings.Contains(detail, "201") || !strings.Contains(detail, h2.String()) {
+		t.Fatalf("映射审计 detail 缺少关键字段: %s", detail)
+	}
+
+	// 解绑返回 manual + host_id=null
+	rec = doJSON(f.mux, http.MethodPut, mappingURL, f.adminCookie, `{"host_id":null}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("解绑状态码 = %d，期望 200，响应 %s", rec.Code, rec.Body.String())
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &host); err != nil {
+		t.Fatalf("解析解绑响应失败: %v", err)
+	}
+	if host.Mapping != "manual" || host.HostID != nil {
+		t.Fatalf("解绑结果不符: %+v", host)
+	}
+
+	// 恢复自动按 IP 重算，绑定到 h1
+	rec = doJSON(f.mux, http.MethodPut, mappingURL, f.adminCookie, `{"mode":"auto"}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("恢复自动状态码 = %d，期望 200，响应 %s", rec.Code, rec.Body.String())
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &host); err != nil {
+		t.Fatalf("解析自动映射响应失败: %v", err)
+	}
+	if host.Mapping != "auto" || host.HostID == nil || *host.HostID != h1 {
+		t.Fatalf("恢复自动结果不符: %+v", host)
+	}
+
+	// 绑定归档主机 409
+	rec = doJSON(f.mux, http.MethodPut, mappingURL, f.adminCookie, fmt.Sprintf(`{"host_id":%q}`, hArchived.String()))
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("绑定归档主机状态码 = %d，期望 409，响应 %s", rec.Code, rec.Body.String())
+	}
+	// 绑定不存在主机 404
+	rec = doJSON(f.mux, http.MethodPut, mappingURL, f.adminCookie, fmt.Sprintf(`{"host_id":%q}`, uuid.NewString()))
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("绑定不存在主机状态码 = %d，期望 404，响应 %s", rec.Code, rec.Body.String())
+	}
+	// 未知源 404
+	rec = doJSON(f.mux, http.MethodPut,
+		"/api/monitor/sources/"+uuid.NewString()+"/hosts/201/mapping", f.adminCookie, `{"mode":"auto"}`)
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("未知源映射状态码 = %d，期望 404，响应 %s", rec.Code, rec.Body.String())
+	}
+	// 未知 zhostid 404
+	rec = doJSON(f.mux, http.MethodPut,
+		"/api/monitor/sources/"+srcID.String()+"/hosts/999/mapping", f.adminCookie, `{"mode":"auto"}`)
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("未知 zhost 映射状态码 = %d，期望 404，响应 %s", rec.Code, rec.Body.String())
 	}
 }

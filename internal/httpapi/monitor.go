@@ -1,5 +1,5 @@
 // 文件名: monitor.go
-// 描述: 监控聚合 HTTP 接口：主机监控视图与全局告警列表（管理接口后续在同文件补充）
+// 描述: 监控聚合 HTTP 接口：主机监控视图、全局告警列表与监控源/映射管理接口
 // 作者: 江超欢
 // 创建日期: 2026-12-15
 package httpapi
@@ -33,6 +33,203 @@ func (h *Monitor) Register(mux *http.ServeMux, sessions *auth.Sessions) {
 	// 查看接口
 	mux.Handle("GET /api/hosts/{id}/monitor", require(h.hostMonitor))
 	mux.Handle("GET /api/monitor/problems", require(h.listProblems))
+	// 管理接口（仅平台管理员）
+	mux.Handle("GET /api/monitor/sources", require(h.listSources))
+	mux.Handle("POST /api/monitor/sources", require(h.createSource))
+	mux.Handle("PUT /api/monitor/sources/{id}", require(h.updateSource))
+	mux.Handle("DELETE /api/monitor/sources/{id}", require(h.deleteSource))
+	mux.Handle("POST /api/monitor/sources/{id}/sync", require(h.syncSource))
+	mux.Handle("GET /api/monitor/sources/{id}/hosts", require(h.listSourceHosts))
+	mux.Handle("PUT /api/monitor/sources/{id}/hosts/{zhostid}/mapping", require(h.setMapping))
+}
+
+// monitorSourceRequest 监控源创建/更新请求体
+type monitorSourceRequest struct {
+	Name                string            `json:"name"`
+	APIURL              string            `json:"api_url"`
+	WebURL              string            `json:"web_url"`
+	Token               string            `json:"token"`
+	SyncIntervalSeconds int               `json:"sync_interval_seconds"`
+	MetricKeys          map[string]string `json:"metric_keys"`
+}
+
+// monitorMappingRequest 手工映射请求体：mode 为 auto 时走自动匹配，否则按 host_id 手工绑定/解绑
+type monitorMappingRequest struct {
+	HostID *uuid.UUID `json:"host_id"`
+	Mode   string     `json:"mode"`
+}
+
+// listSources 处理 GET /api/monitor/sources，返回不含 Token 的监控源列表
+func (h *Monitor) listSources(w http.ResponseWriter, r *http.Request) {
+	if _, ok := requirePlatformAdmin(w, r); !ok {
+		return
+	}
+	sources, err := h.svc.ListSources(r.Context())
+	if err != nil {
+		writeMonitorErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, sources)
+}
+
+// createSource 处理 POST /api/monitor/sources，校验、加密 Token 并写审计后返回新建源
+func (h *Monitor) createSource(w http.ResponseWriter, r *http.Request) {
+	user, ok := requirePlatformAdmin(w, r)
+	if !ok {
+		return
+	}
+	var req monitorSourceRequest
+	if !decodeJSON(w, r, &req) {
+		return
+	}
+	view, err := h.svc.CreateSource(r.Context(), &user.ID, monitor.SourceInput{
+		Name:                req.Name,
+		APIURL:              req.APIURL,
+		WebURL:              req.WebURL,
+		Token:               req.Token,
+		SyncIntervalSeconds: req.SyncIntervalSeconds,
+		MetricKeys:          req.MetricKeys,
+	})
+	if err != nil {
+		writeMonitorErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusCreated, view)
+}
+
+// updateSource 处理 PUT /api/monitor/sources/{id}，全量替换可编辑字段（token 留空保留原密文）
+func (h *Monitor) updateSource(w http.ResponseWriter, r *http.Request) {
+	user, ok := requirePlatformAdmin(w, r)
+	if !ok {
+		return
+	}
+	id, ok := pathUUID(w, r)
+	if !ok {
+		return
+	}
+	var req monitorSourceRequest
+	if !decodeJSON(w, r, &req) {
+		return
+	}
+	view, err := h.svc.UpdateSource(r.Context(), &user.ID, id, monitor.SourceInput{
+		Name:                req.Name,
+		APIURL:              req.APIURL,
+		WebURL:              req.WebURL,
+		Token:               req.Token,
+		SyncIntervalSeconds: req.SyncIntervalSeconds,
+		MetricKeys:          req.MetricKeys,
+	})
+	if err != nil {
+		writeMonitorErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, view)
+}
+
+// deleteSource 处理 DELETE /api/monitor/sources/{id}，级联删除快照并写审计
+func (h *Monitor) deleteSource(w http.ResponseWriter, r *http.Request) {
+	user, ok := requirePlatformAdmin(w, r)
+	if !ok {
+		return
+	}
+	id, ok := pathUUID(w, r)
+	if !ok {
+		return
+	}
+	if err := h.svc.DeleteSource(r.Context(), &user.ID, id); err != nil {
+		writeMonitorErr(w, err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+// syncSource 处理 POST /api/monitor/sources/{id}/sync，置 next_sync_at=now() 触发下一轮拉取
+func (h *Monitor) syncSource(w http.ResponseWriter, r *http.Request) {
+	if _, ok := requirePlatformAdmin(w, r); !ok {
+		return
+	}
+	id, ok := pathUUID(w, r)
+	if !ok {
+		return
+	}
+	if err := h.svc.RequestSync(r.Context(), id); err != nil {
+		writeMonitorErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusAccepted, map[string]string{"status": "queued"})
+}
+
+// listSourceHosts 处理 GET /api/monitor/sources/{id}/hosts，解析筛选/分页参数并返回 Zabbix 主机映射列表
+func (h *Monitor) listSourceHosts(w http.ResponseWriter, r *http.Request) {
+	if _, ok := requirePlatformAdmin(w, r); !ok {
+		return
+	}
+	id, ok := pathUUID(w, r)
+	if !ok {
+		return
+	}
+	mapping := r.URL.Query().Get("mapping")
+	switch mapping {
+	case "", "all":
+		mapping = ""
+	case "unmapped", "mapped":
+	default:
+		http.Error(w, "invalid mapping", http.StatusBadRequest)
+		return
+	}
+	limit := 100
+	limitPtr, ok := queryOptionalInt(w, r, "limit")
+	if !ok {
+		return
+	}
+	if limitPtr != nil {
+		if *limitPtr < 1 || *limitPtr > 500 {
+			http.Error(w, "invalid limit", http.StatusBadRequest)
+			return
+		}
+		limit = *limitPtr
+	}
+	offset, ok := queryNonNegativeInt(w, r, "offset")
+	if !ok {
+		return
+	}
+	page, err := h.svc.ListSourceHosts(r.Context(), id, monitor.SourceHostFilter{
+		Mapping: mapping,
+		Query:   r.URL.Query().Get("q"),
+		Limit:   limit,
+		Offset:  offset,
+	})
+	if err != nil {
+		writeMonitorErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, page)
+}
+
+// setMapping 处理 PUT /api/monitor/sources/{id}/hosts/{zhostid}/mapping，mode=auto 恢复自动匹配，否则按 host_id 手工绑定/解绑
+func (h *Monitor) setMapping(w http.ResponseWriter, r *http.Request) {
+	user, ok := requirePlatformAdmin(w, r)
+	if !ok {
+		return
+	}
+	id, ok := pathUUID(w, r)
+	if !ok {
+		return
+	}
+	var req monitorMappingRequest
+	if !decodeJSON(w, r, &req) {
+		return
+	}
+	mappingReq := monitor.MappingRequest{Mode: "manual", HostID: req.HostID}
+	if req.Mode == "auto" {
+		mappingReq = monitor.MappingRequest{Mode: "auto"}
+	}
+	host, err := h.svc.SetMapping(r.Context(), &user.ID, id, r.PathValue("zhostid"), mappingReq)
+	if err != nil {
+		writeMonitorErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, host)
 }
 
 // hostMonitor 处理 GET /api/hosts/{id}/monitor，返回主机在映射监控源上的指标与最近告警
