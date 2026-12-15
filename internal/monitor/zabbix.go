@@ -69,6 +69,9 @@ type rpcRequest struct {
 	ID      int    `json:"id"`
 	Method  string `json:"method"`
 	Params  any    `json:"params"`
+	// Zabbix 6.0 只支持 auth 字段认证；同时保留 Bearer 头兼容 7.0+
+	// shortcut: 同时发送 auth 字段与 Bearer 头，升级到移除 auth 字段的 Zabbix 版本后删除 Auth
+	Auth string `json:"auth,omitempty"`
 }
 
 // rpcError JSON-RPC 错误对象（只读取 code/message，data 不对外返回）
@@ -140,7 +143,7 @@ func (c *HTTPClient) call(ctx context.Context, endpoint, token, method string, p
 		return fmt.Errorf("zabbix: method not allowed: %s", sanitize(method, token))
 	}
 
-	payload, err := json.Marshal(rpcRequest{JSONRPC: "2.0", ID: 1, Method: method, Params: params})
+	payload, err := json.Marshal(rpcRequest{JSONRPC: "2.0", ID: 1, Method: method, Params: params, Auth: token})
 	if err != nil {
 		return wrapSanitized(method, token, err)
 	}

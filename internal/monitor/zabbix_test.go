@@ -24,6 +24,7 @@ type rpcTestRequest struct {
 	ID      any             `json:"id"`
 	Method  string          `json:"method"`
 	Params  json.RawMessage `json:"params"`
+	Auth    string          `json:"auth"`
 }
 
 // decodeRPCRequest 解析假服务收到的 JSON-RPC 请求
@@ -58,6 +59,9 @@ func TestHTTPClientHostsParsesInterfaces(t *testing.T) {
 		req := decodeRPCRequest(t, r)
 		if req.Method != "host.get" {
 			t.Errorf("期望 host.get，实际 %s", req.Method)
+		}
+		if req.Auth != "test-token" {
+			t.Errorf("auth 字段不正确: %q", req.Auth)
 		}
 		writeRPCResult(w, []map[string]any{
 			{
