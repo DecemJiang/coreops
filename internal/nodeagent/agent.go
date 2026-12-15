@@ -99,6 +99,11 @@ type Agent struct {
 
 	// HandleFrame 处理注册控制帧之外的隧道帧；终端帧由 Agent 内部处理，其余从这里接入
 	HandleFrame func(tunnel.Envelope)
+
+	// executableFn 测试注入的当前可执行文件路径解析；为空时使用 os.Executable
+	executableFn func() (string, error)
+	// exitFn 测试注入的进程退出函数；为空时使用 os.Exit
+	exitFn func(int)
 }
 
 // Run 加载（必要时注册）节点身份并阻塞维持与中心的隧道连接，直到 ctx 取消
@@ -240,6 +245,11 @@ func (a *Agent) session(ctx context.Context) (registered bool, err error) {
 		if env.Type == tunnel.TypeCommandDispatch {
 			// 命令可能执行数分钟，放独立协程避免阻塞心跳与其他帧处理
 			go a.handleCommand(func(env tunnel.Envelope) error { return a.send(conn, env) }, env)
+			continue
+		}
+		if env.Type == tunnel.TypeNodeUpgrade {
+			// 升级包下载可能耗时数分钟，放独立协程避免阻塞心跳与读循环
+			go a.handleUpgrade(func(env tunnel.Envelope) error { return a.send(conn, env) }, env)
 			continue
 		}
 		if env.Type == tunnel.TypeRecordingAck {
