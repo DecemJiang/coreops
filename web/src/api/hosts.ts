@@ -56,6 +56,32 @@ export interface HostFilters {
   offset?: number
 }
 
+/** HostInput 新增/编辑主机的基础信息，不含资产等专用接口字段 */
+export interface HostInput {
+  node_id: string
+  name: string
+  address: string
+  port: number
+  os: string
+  domain_id: string | null
+  tags: Record<string, string>
+}
+
+/** 新增主机 */
+export function createHost(input: HostInput): Promise<Host> {
+  return api.post<Host>("/api/hosts", input)
+}
+
+/** 更新主机基础信息 */
+export function updateHost(id: string, input: HostInput): Promise<Host> {
+  return api.put<Host>(`/api/hosts/${id}`, input)
+}
+
+/** 归档主机（软删除，可通过 restoreHost 恢复） */
+export function archiveHost(id: string): Promise<void> {
+  return api.del<void>(`/api/hosts/${id}`)
+}
+
 /** 列出主机；后端返回裸数组，兼容 {hosts: [...]} 包装 */
 export async function listHosts(filters: HostFilters = {}): Promise<Host[]> {
   const params = new URLSearchParams()

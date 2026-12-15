@@ -11,7 +11,7 @@ vi.mock("../crypto/credential", () => ({
 
 import { encryptCredential } from "../crypto/credential"
 
-import { addHostAccount, listHosts } from "./hosts"
+import { addHostAccount, archiveHost, createHost, listHosts, updateHost } from "./hosts"
 
 afterEach(() => {
   vi.unstubAllGlobals()
@@ -59,6 +59,35 @@ describe("hosts api", () => {
     vi.stubGlobal("fetch", vi.fn().mockResolvedValue(jsonResponse([host])))
 
     await expect(listHosts()).resolves.toEqual([host])
+  })
+
+  it("creates, updates and archives host", async () => {
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(jsonResponse(host))
+      .mockResolvedValueOnce(jsonResponse(host))
+      .mockResolvedValueOnce(new Response(null, { status: 204 }))
+    vi.stubGlobal("fetch", fetchMock)
+    const input = {
+      node_id: host.node_id,
+      name: host.name,
+      address: host.address,
+      port: host.port,
+      os: host.os,
+      domain_id: host.domain_id,
+      tags: host.tags,
+    }
+
+    await createHost(input)
+    await updateHost(host.id, input)
+    await archiveHost(host.id)
+
+    expect(fetchMock.mock.calls[0][0]).toBe("/api/hosts")
+    expect(fetchMock.mock.calls[0][1].method).toBe("POST")
+    expect(fetchMock.mock.calls[1][0]).toBe(`/api/hosts/${host.id}`)
+    expect(fetchMock.mock.calls[1][1].method).toBe("PUT")
+    expect(fetchMock.mock.calls[2][0]).toBe(`/api/hosts/${host.id}`)
+    expect(fetchMock.mock.calls[2][1].method).toBe("DELETE")
   })
 
   it("encrypts password before put", async () => {

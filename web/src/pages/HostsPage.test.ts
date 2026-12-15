@@ -1,9 +1,9 @@
 // 文件名: HostsPage.test.ts
-// 描述: 主机列表页测试，覆盖资产筛选参数、归档标注与恢复操作
+// 描述: 主机列表页测试，覆盖资产筛选参数、新增/编辑/归档/恢复与权限入口
 // 作者: 江超欢
 // 创建日期: 2026-12-15
 import { flushPromises, mount } from "@vue/test-utils"
-import ElementPlus from "element-plus"
+import ElementPlus, { ElMessageBox } from "element-plus"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 
 const pushMock = vi.fn()
@@ -21,6 +21,8 @@ vi.mock("../api/client", async (importOriginal) => {
       ...actual.api,
       get: vi.fn(),
       post: vi.fn(),
+      put: vi.fn(),
+      del: vi.fn(),
     },
   }
 })
@@ -64,23 +66,36 @@ function stubResizeObserver() {
   )
 }
 
+// mockGet 按路径分发主机、节点、业务域与权限探测请求
+function mockGet(options: { hostList?: unknown[]; admin?: boolean } = {}) {
+  const { hostList = [host], admin = true } = options
+  vi.mocked(api.get).mockImplementation((path: string) => {
+    if (path.startsWith("/api/hosts")) return Promise.resolve(hostList)
+    if (path === "/api/nodes") return Promise.resolve([{ id: "node-1", name: "node-a" }])
+    if (path === "/api/domains") return Promise.resolve([{ id: "dom-1", name: "生产域" }])
+    if (path === "/api/me") return Promise.resolve({ is_platform_admin: admin })
+    if (path === "/api/grants") return Promise.resolve([])
+    return Promise.resolve([])
+  })
+}
+
 beforeEach(() => {
   stubResizeObserver()
   pushMock.mockReset()
   vi.mocked(api.get).mockReset()
   vi.mocked(api.post).mockReset()
+  vi.mocked(api.put).mockReset()
+  vi.mocked(api.del).mockReset()
 })
 
 afterEach(() => {
+  vi.restoreAllMocks()
   vi.unstubAllGlobals()
 })
 
 describe("HostsPage", () => {
   it("sends idc/owner/env filters to GET /api/hosts", async () => {
-    vi.mocked(api.get).mockImplementation((path: string) => {
-      if (path.startsWith("/api/hosts")) return Promise.resolve([host])
-      return Promise.resolve([])
-    })
+    mockGet()
     const wrapper = mount(HostsPage, { global: { plugins: [ElementPlus] } })
     await flushPromises()
 
@@ -100,12 +115,90 @@ describe("HostsPage", () => {
     expect(params.get("limit")).toBe("20")
   })
 
+  it("creates a host from dialog with parsed tags", async () => {
+    mockGet()
+    vi.mocked(api.post).mockResolvedValue(host)
+    const wrapper = mount(HostsPage, { global: { plugins: [ElementPlus] } })
+    await flushPromises()
+
+    await wrapper.find("button.add-host").trigger("click")
+    await flushPromises()
+    const selects = wrapper.findAllComponents({ name: "ElSelect" })
+    selects[0]!.vm.$emit("update:modelValue", "node-1")
+    selects[1]!.vm.$emit("update:modelValue", "dom-1")
+    await wrapper.find(".host-name input").setValue("web-02")
+    await wrapper.find(".host-address input").setValue("10.0.0.2")
+    await wrapper.find(".host-port input").setValue("2222")
+    await wrapper.find(".host-os input").setValue("ubuntu")
+    await wrapper.find(".host-tags textarea").setValue("env=prod\n role = web ")
+    await flushPromises()
+
+    await wrapper.find(".submit-host").trigger("click")
+    await flushPromises()
+
+    expect(api.post).toHaveBeenCalledWith("/api/hosts", {
+      node_id: "node-1",
+      name: "web-02",
+      address: "10.0.0.2",
+      port: 2222,
+      os: "ubuntu",
+      domain_id: "dom-1",
+      tags: { env: "prod", role: "web" },
+    })
+  })
+
+  it("edits a host with prefilled form and sends PUT", async () => {
+    mockGet()
+    vi.mocked(api.put).mockResolvedValue(host)
+    const wrapper = mount(HostsPage, { global: { plugins: [ElementPlus] } })
+    await flushPromises()
+
+    await wrapper.find("button.edit-host").trigger("click")
+    await flushPromises()
+    expect((wrapper.find(".host-name input").element as HTMLInputElement).value).toBe("web-01")
+    await wrapper.find(".host-address input").setValue("10.0.0.9")
+    await wrapper.find(".host-tags textarea").setValue("env=prod")
+    await wrapper.find(".submit-host").trigger("click")
+    await flushPromises()
+
+    expect(api.put).toHaveBeenCalledWith("/api/hosts/h-1", {
+      node_id: "node-1",
+      name: "web-01",
+      address: "10.0.0.9",
+      port: 22,
+      os: "linux",
+      domain_id: null,
+      tags: { env: "prod" },
+    })
+  })
+
+  it("archives a host after confirmation", async () => {
+    mockGet()
+    vi.spyOn(ElMessageBox, "confirm").mockResolvedValue("confirm" as never)
+    vi.mocked(api.del).mockResolvedValue(undefined)
+    const wrapper = mount(HostsPage, { global: { plugins: [ElementPlus] } })
+    await flushPromises()
+
+    await wrapper.find("button.archive-host").trigger("click")
+    await flushPromises()
+
+    expect(ElMessageBox.confirm).toHaveBeenCalled()
+    expect(api.del).toHaveBeenCalledWith("/api/hosts/h-1")
+  })
+
+  it("hides management buttons without inventory:manage", async () => {
+    mockGet({ admin: false })
+    const wrapper = mount(HostsPage, { global: { plugins: [ElementPlus] } })
+    await flushPromises()
+
+    expect(wrapper.find("button.add-host").exists()).toBe(false)
+    expect(wrapper.find("button.edit-host").exists()).toBe(false)
+    expect(wrapper.find("button.archive-host").exists()).toBe(false)
+  })
+
   it("marks archived hosts and only offers restore", async () => {
     const archived = { ...host, archived_at: "2026-12-14T00:00:00Z" }
-    vi.mocked(api.get).mockImplementation((path: string) => {
-      if (path.startsWith("/api/hosts")) return Promise.resolve([archived])
-      return Promise.resolve([])
-    })
+    mockGet({ hostList: [archived] })
     vi.mocked(api.post).mockResolvedValue(undefined)
     const wrapper = mount(HostsPage, { global: { plugins: [ElementPlus] } })
     await flushPromises()

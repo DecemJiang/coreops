@@ -1,11 +1,12 @@
-<!-- 文件名: HostsPage.vue 描述: 主机列表页，支持关键字/标签/资产字段筛选、归档恢复与服务端分页，行点击进详情 作者: 江超欢 创建日期: 2026-12-11 -->
+<!-- 文件名: HostsPage.vue 描述: 主机列表页，支持新增/编辑/归档/恢复、关键字/标签/资产字段筛选与服务端分页 作者: 江超欢 创建日期: 2026-12-11 -->
 <script setup lang="ts">
-import { ElMessage } from "element-plus"
-import { onMounted, ref } from "vue"
+import { ElMessage, ElMessageBox } from "element-plus"
+import { onMounted, reactive, ref } from "vue"
 import { useRouter } from "vue-router"
 
-import { api } from "../api/client"
-import { listHosts, restoreHost, type Host } from "../api/hosts"
+import { ApiError, api } from "../api/client"
+import { archiveHost, createHost, listHosts, restoreHost, updateHost, type Host } from "../api/hosts"
+import { canManageInventory } from "../api/sites"
 
 // Named 节点/业务域的通用命名结构，仅用于把 ID 渲染成名称
 interface Named {
@@ -17,6 +18,25 @@ const router = useRouter()
 const hosts = ref<Host[]>([])
 const nodeNames = ref<Record<string, string>>({})
 const domainNames = ref<Record<string, string>>({})
+const nodeOptions = ref<Named[]>([])
+const domainOptions = ref<Named[]>([])
+// canManage 仅控制界面入口显示，最终权限仍由后端 rbac 判定
+const canManage = ref(false)
+
+// 新增/编辑主机弹窗状态
+const hostDialogVisible = ref(false)
+const editingHost = ref<Host | null>(null)
+const savingHost = ref(false)
+const formError = ref("")
+const hostForm = reactive({
+  node_id: "",
+  name: "",
+  address: "",
+  port: "22",
+  os: "linux",
+  domain_id: "",
+  tags: "",
+})
 const keyword = ref("")
 const tag = ref("")
 const idc = ref("")
@@ -62,6 +82,8 @@ async function loadNames() {
       api.get<Named[]>("/api/nodes"),
       api.get<Named[]>("/api/domains"),
     ])
+    nodeOptions.value = nodes
+    domainOptions.value = domains
     nodeNames.value = Object.fromEntries(nodes.map((n) => [n.id, n.name]))
     domainNames.value = Object.fromEntries(domains.map((d) => [d.id, d.name]))
   } catch {
@@ -105,9 +127,149 @@ async function restore(host: Host) {
   }
 }
 
+// openCreateHost 打开新增主机弹窗并重置默认值
+function openCreateHost() {
+  editingHost.value = null
+  hostForm.node_id = nodeOptions.value.length === 1 ? nodeOptions.value[0].id : ""
+  hostForm.name = ""
+  hostForm.address = ""
+  hostForm.port = "22"
+  hostForm.os = "linux"
+  hostForm.domain_id = ""
+  hostForm.tags = ""
+  formError.value = ""
+  hostDialogVisible.value = true
+}
+
+// openEditHost 用当前行回填编辑表单，归档主机不提供编辑
+function openEditHost(host: Host) {
+  if (host.archived_at) {
+    return
+  }
+  editingHost.value = host
+  hostForm.node_id = host.node_id
+  hostForm.name = host.name
+  hostForm.address = host.address
+  hostForm.port = String(host.port)
+  hostForm.os = host.os
+  hostForm.domain_id = host.domain_id ?? ""
+  hostForm.tags = Object.entries(host.tags ?? {})
+    .map(([k, v]) => `${k}=${v}`)
+    .join("\n")
+  formError.value = ""
+  hostDialogVisible.value = true
+}
+
+// parseTags 把多行 k=v 文本解析为标签对象，任一行格式错误即拒绝提交
+function parseTags(text: string): { tags?: Record<string, string>; error?: string } {
+  const tags: Record<string, string> = {}
+  for (const raw of text.split("\n")) {
+    const line = raw.trim()
+    if (!line) {
+      continue
+    }
+    const idx = line.indexOf("=")
+    if (idx <= 0) {
+      return { error: `标签格式应为 k=v：${line}` }
+    }
+    const key = line.slice(0, idx).trim()
+    const value = line.slice(idx + 1).trim()
+    if (!key || !value) {
+      return { error: `标签格式应为 k=v：${line}` }
+    }
+    tags[key] = value
+  }
+  return { tags }
+}
+
+// errorText 把保存请求错误转为对话框内提示
+function saveErrorText(err: unknown): string {
+  if (err instanceof ApiError) {
+    if (err.status === 403) return "无权限保存主机"
+    if (err.status === 400) return "参数不合法，请检查填写内容"
+    if (err.status === 409) return "主机地址与端口冲突"
+    return `保存主机失败（HTTP ${err.status}）`
+  }
+  return "保存主机失败"
+}
+
+// submitHost 校验表单后创建或更新主机并刷新列表
+async function submitHost() {
+  const address = hostForm.address.trim()
+  if (!hostForm.node_id) {
+    formError.value = "请选择节点"
+    return
+  }
+  if (!address) {
+    formError.value = "请输入地址"
+    return
+  }
+  const port = Number(hostForm.port)
+  if (!Number.isInteger(port) || port < 1 || port > 65535) {
+    formError.value = "端口需为 1-65535 的整数"
+    return
+  }
+  const parsed = parseTags(hostForm.tags)
+  if (parsed.error) {
+    formError.value = parsed.error
+    return
+  }
+  const input = {
+    node_id: hostForm.node_id,
+    name: hostForm.name.trim(),
+    address,
+    port,
+    os: hostForm.os.trim() || "linux",
+    domain_id: hostForm.domain_id || null,
+    tags: parsed.tags ?? {},
+  }
+  savingHost.value = true
+  formError.value = ""
+  try {
+    if (editingHost.value) {
+      await updateHost(editingHost.value.id, input)
+      ElMessage.success("主机已更新")
+    } else {
+      await createHost(input)
+      ElMessage.success("主机已创建")
+    }
+    hostDialogVisible.value = false
+    await load()
+  } catch (err) {
+    formError.value = saveErrorText(err)
+  } finally {
+    savingHost.value = false
+  }
+}
+
+// archive 二次确认后归档主机，归档保留会话历史且可恢复
+async function archive(host: Host) {
+  try {
+    await ElMessageBox.confirm(`确定归档主机“${host.name || host.address}”吗？归档后保留历史，可随时恢复。`, "归档主机", {
+      type: "warning",
+    })
+  } catch {
+    return
+  }
+  try {
+    await archiveHost(host.id)
+    ElMessage.success("主机已归档")
+    await load()
+  } catch (err) {
+    if (err instanceof ApiError && err.status === 403) {
+      ElMessage.error("无权限归档主机")
+    } else {
+      ElMessage.error("归档主机失败")
+    }
+  }
+}
+
 onMounted(() => {
   void load()
   void loadNames()
+  void canManageInventory().then((ok) => {
+    canManage.value = ok
+  })
 })
 </script>
 
@@ -163,6 +325,8 @@ onMounted(() => {
 
     <el-card class="table-card">
       <div class="table-toolbar">
+        <el-button v-if="canManage" type="primary" class="add-host" @click="openCreateHost">新增主机</el-button>
+        <span class="toolbar-spacer" />
         <el-button link type="primary" class="toggle-more-columns" @click="showMore = !showMore">
           {{ showMore ? "收起更多列" : "更多列" }}
         </el-button>
@@ -212,10 +376,10 @@ onMounted(() => {
             {{ row.cpu_cores ?? "-" }} / {{ row.mem_mb ?? "-" }} / {{ row.disk_gb ?? "-" }}
           </template>
         </el-table-column>
-        <el-table-column label="操作" width="100">
+        <el-table-column label="操作" width="220">
           <template #default="{ row }">
             <el-button
-              v-if="row.archived_at"
+              v-if="row.archived_at && canManage"
               size="small"
               type="primary"
               class="restore-host"
@@ -223,7 +387,27 @@ onMounted(() => {
             >
               恢复
             </el-button>
-            <el-button v-else link type="primary" class="open-host" @click.stop="open(row)">详情</el-button>
+            <el-button v-if="!row.archived_at" link type="primary" class="open-host" @click.stop="open(row)">
+              详情
+            </el-button>
+            <el-button
+              v-if="canManage && !row.archived_at"
+              link
+              type="primary"
+              class="edit-host"
+              @click.stop="openEditHost(row)"
+            >
+              编辑
+            </el-button>
+            <el-button
+              v-if="canManage && !row.archived_at"
+              link
+              type="danger"
+              class="archive-host"
+              @click.stop="archive(row)"
+            >
+              归档
+            </el-button>
           </template>
         </el-table-column>
       </el-table>
@@ -236,6 +420,49 @@ onMounted(() => {
         @current-change="load"
       />
     </el-card>
+
+    <el-dialog v-model="hostDialogVisible" :title="editingHost ? '编辑主机' : '新增主机'" width="560px">
+      <el-form label-width="90px">
+        <el-form-item label="节点" required>
+          <el-select v-model="hostForm.node_id" class="host-node" placeholder="选择节点" filterable>
+            <el-option v-for="n in nodeOptions" :key="n.id" :label="n.name" :value="n.id" />
+          </el-select>
+        </el-form-item>
+        <el-form-item label="名称">
+          <el-input v-model="hostForm.name" class="host-name" placeholder="如 web-01" />
+        </el-form-item>
+        <el-form-item label="地址" required>
+          <el-input v-model="hostForm.address" class="host-address" placeholder="如 10.0.0.1" />
+        </el-form-item>
+        <el-form-item label="端口" required>
+          <el-input v-model="hostForm.port" class="host-port" />
+        </el-form-item>
+        <el-form-item label="操作系统">
+          <el-input v-model="hostForm.os" class="host-os" placeholder="linux" />
+        </el-form-item>
+        <el-form-item label="业务域">
+          <el-select v-model="hostForm.domain_id" class="host-domain" placeholder="可选" clearable>
+            <el-option v-for="d in domainOptions" :key="d.id" :label="d.name" :value="d.id" />
+          </el-select>
+        </el-form-item>
+        <el-form-item label="标签">
+          <el-input
+            v-model="hostForm.tags"
+            type="textarea"
+            class="host-tags"
+            :rows="3"
+            placeholder="每行一个 k=v，如 env=prod"
+          />
+        </el-form-item>
+        <div v-if="formError" class="form-error">{{ formError }}</div>
+      </el-form>
+      <template #footer>
+        <el-button @click="hostDialogVisible = false">取消</el-button>
+        <el-button type="primary" class="submit-host" :loading="savingHost" @click="submitHost">
+          保存
+        </el-button>
+      </template>
+    </el-dialog>
   </div>
 </template>
 
@@ -254,7 +481,20 @@ onMounted(() => {
 }
 .table-toolbar {
   display: flex;
-  justify-content: flex-end;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 12px;
+}
+.toolbar-spacer {
+  flex: 1;
+}
+.host-node,
+.host-domain {
+  width: 100%;
+}
+.form-error {
+  color: var(--el-color-danger);
+  margin-bottom: 8px;
 }
 .clickable :deep(.el-table__row) {
   cursor: pointer;
