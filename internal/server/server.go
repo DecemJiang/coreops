@@ -126,9 +126,14 @@ func New(cfg config.Config, deps Deps) (*http.Server, error) {
 		// 节点升级包：平台管理员上传/列表，节点凭 mTLS 客户端证书下载
 		pkgStore := nodepkg.NewStore(deps.Pool, cfg.NodePackageDir)
 		httpapi.NewNodePackages(pkgStore, registry, auditor).Register(mux, sessions)
+		// 危险命令规则：仅平台管理员维护，规则变更对终端后续输入立即生效
+		dangerStore := danger.NewStore(deps.Pool)
+		dangerSvc := danger.NewService(dangerStore, auditor)
+		httpapi.NewDanger(dangerSvc).Register(mux, sessions)
 		// 终端网关：升级前完成授权与节点在线检查，通过后经隧道桥接浏览器与节点
 		terminalGW := terminal.NewGateway(invStore, terminal.NewPGSessions(deps.Pool),
 			terminal.HubPeers(hub), auditor, httpapi.UserFrom)
+		terminalGW.SetDangerRules(dangerSvc)
 		mux.Handle("GET /api/hosts/{id}/terminal", httpapi.RequireUser(sessions)(terminalGW))
 		// SFTP：授权与审计在 handler 内完成，文件内容分块经隧道转发
 		sftpSvc := sftp.NewService(invStore, sftp.HubPeers(hub), auditor, httpapi.UserFrom)
@@ -155,10 +160,6 @@ func New(cfg config.Config, deps Deps) (*http.Server, error) {
 		httpapi.NewMonitor(monSvc).Register(mux, sessions)
 		poller := monitor.NewPoller(monStore, monitor.NewHTTPClient(), cfg.SecretKey, cfg.MonitorRetentionDays)
 		go poller.Run(schedCtx)
-		// 危险命令规则：仅平台管理员维护，规则变更对终端后续输入立即生效
-		dangerStore := danger.NewStore(deps.Pool)
-		dangerSvc := danger.NewService(dangerStore, auditor)
-		httpapi.NewDanger(dangerSvc).Register(mux, sessions)
 	}
 
 	return srv, nil

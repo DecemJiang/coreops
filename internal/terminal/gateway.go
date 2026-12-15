@@ -5,6 +5,7 @@
 package terminal
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/json"
@@ -22,6 +23,7 @@ import (
 
 	"github.com/coreops/coreops/internal/audit"
 	"github.com/coreops/coreops/internal/auth"
+	"github.com/coreops/coreops/internal/danger"
 	"github.com/coreops/coreops/internal/inventory"
 	"github.com/coreops/coreops/internal/rbac"
 	"github.com/coreops/coreops/internal/tunnel"
@@ -37,6 +39,18 @@ const browserWriteTimeout = 10 * time.Second
 const (
 	defaultCols = 80
 	defaultRows = 24
+)
+
+// 网关服务端事件帧类型（仅浏览器与中心之间，不经隧道发给节点）
+const (
+	// FrameTerminalDanger 命中危险规则事件帧
+	FrameTerminalDanger = "terminal_danger"
+	// FrameTerminalDangerExpired 危险命令确认超时事件帧
+	FrameTerminalDangerExpired = "terminal_danger_expired"
+	// FrameTerminalNotice 非致命提示事件帧
+	FrameTerminalNotice = "terminal_notice"
+	// FrameTerminalConfirm 浏览器确认/拒绝待确认命令帧
+	FrameTerminalConfirm = "terminal_confirm"
 )
 
 // Peer 网关依赖的节点隧道连接能力，便于用内存实现测试
@@ -76,6 +90,11 @@ type Auditor interface {
 	Log(ctx context.Context, e audit.Entry) error
 }
 
+// DangerRuleProvider 终端网关获取当前启用危险规则的接口
+type DangerRuleProvider interface {
+	EnabledCompiled(ctx context.Context) ([]danger.CompiledRule, error)
+}
+
 // Gateway 终端网关 HTTP handler
 type Gateway struct {
 	hosts       HostStore
@@ -85,6 +104,12 @@ type Gateway struct {
 	currentUser func(context.Context) (auth.User, bool)
 	upgrader    websocket.Upgrader
 	openTimeout time.Duration
+	dangerRules DangerRuleProvider
+}
+
+// SetDangerRules 注入危险规则提供者；传入 nil 时网关保持原样转发
+func (g *Gateway) SetDangerRules(p DangerRuleProvider) {
+	g.dangerRules = p
 }
 
 // NewGateway 构造终端网关；currentUser 用于从请求上下文取登录用户
@@ -139,6 +164,42 @@ type browserMessage struct {
 type errorFrame struct {
 	Type string `json:"type"`
 	Code string `json:"code"`
+}
+
+// sessionMeta 终端会话审计与事件所需的元信息
+type sessionMeta struct {
+	// userID 当前操作用户 ID
+	userID uuid.UUID
+	// hostID 目标主机 ID
+	hostID uuid.UUID
+	// alias 主机账户别名
+	alias string
+}
+
+// terminalDataPayload 终端数据帧载荷，data 为 base64 明文
+type terminalDataPayload struct {
+	Data string `json:"data"`
+}
+
+// eventFrame 中心发给浏览器的服务端事件帧
+type eventFrame struct {
+	Type    string `json:"type"`
+	Payload any    `json:"payload"`
+}
+
+// dangerPayload terminal_danger 事件载荷；block 无需 request_id
+type dangerPayload struct {
+	RequestID   string `json:"request_id,omitempty"`
+	Action      string `json:"action"`
+	RuleID      string `json:"rule_id"`
+	RuleName    string `json:"rule_name"`
+	Description string `json:"description"`
+}
+
+// noticePayload terminal_notice 非致命提示载荷
+type noticePayload struct {
+	Code    string `json:"code"`
+	Message string `json:"message"`
 }
 
 // ServeHTTP 处理 GET /api/hosts/{id}/terminal?account=<alias>&cols=..&rows=..
@@ -264,7 +325,8 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		g.finish(sessionID, "error")
 		return
 	}
-	g.bridge(browser, peer, sessionID, frames, unsubscribe)
+	meta := sessionMeta{userID: user.ID, hostID: host.ID, alias: alias}
+	g.bridge(browser, peer, sessionID, meta, frames, unsubscribe)
 }
 
 // authorize 以主机业务域、标签与账户别名做 host:terminal 判定，拒绝时写 403
@@ -296,7 +358,7 @@ func (g *Gateway) authorize(w http.ResponseWriter, r *http.Request, user auth.Us
 }
 
 // bridge 在浏览器与节点之间双向转发终端帧，保证会话只结束一次
-func (g *Gateway) bridge(browser *websocket.Conn, peer Peer, sessionID uuid.UUID, frames <-chan tunnel.Envelope, unsubscribe func()) {
+func (g *Gateway) bridge(browser *websocket.Conn, peer Peer, sessionID uuid.UUID, meta sessionMeta, frames <-chan tunnel.Envelope, unsubscribe func()) {
 	var (
 		writeMu sync.Mutex
 		once    sync.Once
@@ -310,6 +372,16 @@ func (g *Gateway) bridge(browser *websocket.Conn, peer Peer, sessionID uuid.UUID
 			return err
 		}
 		return browser.WriteJSON(v)
+	}
+	sendEvent := func(typ string, payload any) error {
+		return writeBrowser(eventFrame{Type: typ, Payload: payload})
+	}
+	sendPeerData := func(raw []byte) error {
+		env, err := newGatewayDataEnvelope(sessionID, raw)
+		if err != nil {
+			return err
+		}
+		return peer.Send(env)
 	}
 	// end 统一收尾：通知浏览器、关闭连接、通知节点、结束会话；sync.Once 保证只执行一次
 	end := func(status string, closeCode int, notifyOffline bool) {
@@ -357,7 +429,87 @@ func (g *Gateway) bridge(browser *websocket.Conn, peer Peer, sessionID uuid.UUID
 		end("error", websocket.CloseInternalServerErr, true)
 	}()
 
-	// 浏览器 → 节点：只转发数据与窗口调整，其余帧忽略
+	// 浏览器 → 节点：数据帧经危险命令行过滤器处理，窗口调整原样转发，其余帧忽略
+	filter := danger.NewLineFilter()
+	handleBrowserData := func(payload json.RawMessage) error {
+		var data terminalDataPayload
+		if err := json.Unmarshal(payload, &data); err != nil || data.Data == "" {
+			return nil
+		}
+		raw, err := base64.StdEncoding.DecodeString(data.Data)
+		if err != nil || len(raw) == 0 {
+			return nil
+		}
+		// 未注入规则提供者：保持原有载荷直通转发行为
+		if g.dangerRules == nil {
+			return peer.Send(tunnel.Envelope{
+				Type:      tunnel.TypeTerminalData,
+				SessionID: sessionID.String(),
+				Payload:   payload,
+			})
+		}
+		// 仅含换行的 chunk 才查询规则；逐键输入用 nil 规则只做缓冲与转发
+		if bytes.IndexAny(raw, "\r\n") < 0 {
+			for _, op := range filter.Feed(raw, nil) {
+				if op.Kind == danger.OpForward {
+					if err := sendPeerData(op.Data); err != nil {
+						return err
+					}
+				}
+			}
+			return nil
+		}
+		rules, err := g.dangerRules.EnabledCompiled(context.Background())
+		if err != nil {
+			// 规则不可用按失败关闭处理：丢弃该 chunk、清行、非致命提示，会话保持可用
+			log.Printf("终端会话 %s 查询危险命令规则失败: %v", sessionID, err)
+			filter = danger.NewLineFilter()
+			if err := sendPeerData([]byte{0x03}); err != nil {
+				return err
+			}
+			return sendEvent(FrameTerminalNotice, noticePayload{
+				Code:    "danger_rule_unavailable",
+				Message: "危险命令规则暂不可用，输入未执行",
+			})
+		}
+		for _, op := range filter.Feed(raw, rules) {
+			switch op.Kind {
+			case danger.OpForward:
+				if err := sendPeerData(op.Data); err != nil {
+					return err
+				}
+			case danger.OpBlock:
+				// 命中阻断：不转发回车，向节点发 Ctrl-C 清行并提示浏览器
+				if err := sendPeerData([]byte{0x03}); err != nil {
+					return err
+				}
+				if err := sendEvent(FrameTerminalDanger, dangerPayload{
+					Action:      "block",
+					RuleID:      op.Rule.ID.String(),
+					RuleName:    op.Rule.Name,
+					Description: op.Rule.Description,
+				}); err != nil {
+					return err
+				}
+				g.auditCommandBlocked(sessionID, meta, op.Rule)
+			case danger.OpConfirm:
+				// Task 5 实现待确认流程；先保守清行，不转发回车
+				if err := sendPeerData([]byte{0x03}); err != nil {
+					return err
+				}
+				if err := sendEvent(FrameTerminalDanger, dangerPayload{
+					Action:      "confirm",
+					RuleID:      op.Rule.ID.String(),
+					RuleName:    op.Rule.Name,
+					Description: op.Rule.Description,
+				}); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	}
+
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
@@ -369,20 +521,62 @@ func (g *Gateway) bridge(browser *websocket.Conn, peer Peer, sessionID uuid.UUID
 				return
 			}
 			switch msg.Type {
-			case tunnel.TypeTerminalData, tunnel.TypeTerminalResize:
+			case tunnel.TypeTerminalData:
+				if err := handleBrowserData(msg.Payload); err != nil {
+					end("error", websocket.CloseInternalServerErr, true)
+					return
+				}
+			case tunnel.TypeTerminalResize:
 				if err := peer.Send(tunnel.Envelope{
-					Type:      msg.Type,
+					Type:      tunnel.TypeTerminalResize,
 					SessionID: sessionID.String(),
 					Payload:   msg.Payload,
 				}); err != nil {
 					end("error", websocket.CloseInternalServerErr, true)
 					return
 				}
+			case FrameTerminalConfirm:
+				// Task 5 实现待确认处理，本任务识别后忽略
 			}
 		}
 	}()
 
 	wg.Wait()
+}
+
+// newGatewayDataEnvelope 组装发往节点的 terminal_data 帧，data 为 raw 的 base64 编码
+func newGatewayDataEnvelope(sessionID uuid.UUID, raw []byte) (tunnel.Envelope, error) {
+	// shortcut: terminal frames base64 in JSON, switch to binary framing if CPU/bandwidth becomes an issue
+	payload, err := json.Marshal(terminalDataPayload{Data: base64.StdEncoding.EncodeToString(raw)})
+	if err != nil {
+		return tunnel.Envelope{}, fmt.Errorf("生成终端数据载荷: %w", err)
+	}
+	return tunnel.Envelope{
+		Type:      tunnel.TypeTerminalData,
+		SessionID: sessionID.String(),
+		Payload:   payload,
+	}, nil
+}
+
+// auditCommandBlocked 写入终端命令阻断审计；失败只记录日志，不撤销阻断
+func (g *Gateway) auditCommandBlocked(sessionID uuid.UUID, meta sessionMeta, rule danger.Rule) {
+	actorID := meta.userID
+	if err := g.auditor.Log(context.Background(), audit.Entry{
+		ActorID:    &actorID,
+		Action:     "terminal.command_blocked",
+		TargetType: "terminal_session",
+		TargetID:   sessionID.String(),
+		Detail: map[string]any{
+			"session_id":    sessionID.String(),
+			"host_id":       meta.hostID.String(),
+			"account_alias": meta.alias,
+			"rule_id":       rule.ID.String(),
+			"rule_name":     rule.Name,
+			"action":        "block",
+		},
+	}); err != nil {
+		log.Printf("终端会话 %s 阻断审计失败: %v", sessionID, err)
+	}
 }
 
 // finish 结束会话记录；失败只记录日志，不影响已断开的连接

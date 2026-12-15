@@ -6,6 +6,7 @@ package terminal
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -23,6 +24,7 @@ import (
 
 	"github.com/coreops/coreops/internal/audit"
 	"github.com/coreops/coreops/internal/auth"
+	"github.com/coreops/coreops/internal/danger"
 	"github.com/coreops/coreops/internal/db"
 	"github.com/coreops/coreops/internal/inventory"
 	"github.com/coreops/coreops/internal/rbac"
@@ -693,6 +695,250 @@ func TestTerminalClosesBrowserWhenNodeDisconnects(t *testing.T) {
 	time.Sleep(100 * time.Millisecond)
 	if n := len(env.sessions.finishedSnapshot()); n != 1 {
 		t.Fatalf("会话结束写了 %d 次, 期望 1", n)
+	}
+}
+
+// fakeRuleProvider 内存版危险规则提供者，可按测试需要切换规则或注入错误
+type fakeRuleProvider struct {
+	mu    sync.Mutex
+	rules []danger.CompiledRule
+	err   error
+	calls int
+}
+
+// EnabledCompiled 返回当前预置规则与错误
+func (f *fakeRuleProvider) EnabledCompiled(context.Context) ([]danger.CompiledRule, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.calls++
+	if f.err != nil {
+		return nil, f.err
+	}
+	return append([]danger.CompiledRule(nil), f.rules...), nil
+}
+
+// set 替换规则与错误
+func (f *fakeRuleProvider) set(rules []danger.CompiledRule, err error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.rules = rules
+	f.err = err
+}
+
+// compiledBlockRule 构造一条 block 测试规则
+func compiledBlockRule(t *testing.T, name, pattern, desc string) danger.CompiledRule {
+	t.Helper()
+	compiled, err := danger.CompileRules([]danger.Rule{{
+		ID:          uuid.New(),
+		Name:        name,
+		Pattern:     pattern,
+		Action:      danger.ActionBlock,
+		Enabled:     true,
+		Description: desc,
+	}})
+	if err != nil {
+		t.Fatalf("编译测试规则: %v", err)
+	}
+	return compiled[0]
+}
+
+// sendTerminalData 向网关发送一条 base64 终端数据帧
+func sendTerminalData(t *testing.T, conn *websocket.Conn, raw string) {
+	t.Helper()
+	if err := conn.WriteJSON(map[string]any{
+		"type":    tunnel.TypeTerminalData,
+		"payload": map[string]string{"data": base64.StdEncoding.EncodeToString([]byte(raw))},
+	}); err != nil {
+		t.Fatalf("浏览器写终端数据: %v", err)
+	}
+}
+
+// readBrowserFrame 带超时读取一帧浏览器消息
+func readBrowserFrame(t *testing.T, conn *websocket.Conn) browserMessage {
+	t.Helper()
+	if err := conn.SetReadDeadline(time.Now().Add(3 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	var msg browserMessage
+	if err := conn.ReadJSON(&msg); err != nil {
+		t.Fatalf("读取浏览器帧: %v", err)
+	}
+	return msg
+}
+
+// peerDataBytes 解码并拼接节点收到的全部 terminal_data 数据
+func peerDataBytes(t *testing.T, peer *fakePeer) string {
+	t.Helper()
+	var buf []byte
+	for _, env := range peer.records() {
+		if env.Type != tunnel.TypeTerminalData {
+			continue
+		}
+		var payload struct {
+			Data string `json:"data"`
+		}
+		if err := json.Unmarshal(env.Payload, &payload); err != nil {
+			t.Fatalf("解析节点数据载荷: %v", err)
+		}
+		raw, err := base64.StdEncoding.DecodeString(payload.Data)
+		if err != nil {
+			t.Fatalf("解码节点数据: %v", err)
+		}
+		buf = append(buf, raw...)
+	}
+	return string(buf)
+}
+
+// TestGatewayNoRulesForwardsUnchanged 校验启用规则为空时含换行输入原样转发
+func TestGatewayNoRulesForwardsUnchanged(t *testing.T) {
+	env := newTestEnv(t, true)
+	env.gateway.SetDangerRules(&fakeRuleProvider{})
+	conn := env.dial(t, "")
+
+	sendTerminalData(t, conn, "ls\n")
+	waitFor(t, "节点收到转发数据", func() bool {
+		return peerDataBytes(t, env.peer) == "ls\n"
+	})
+}
+
+// TestGatewayBlockRuleSendsCtrlCAndAudit 校验命中 block 规则时不转发回车、发送 Ctrl-C、推送阻断帧并写审计
+func TestGatewayBlockRuleSendsCtrlCAndAudit(t *testing.T) {
+	env := newTestEnv(t, true)
+	rule := compiledBlockRule(t, "禁止删除根目录", `rm\s+-rf\s+/`, "根目录删除")
+	env.gateway.SetDangerRules(&fakeRuleProvider{rules: []danger.CompiledRule{rule}})
+	conn := env.dial(t, "")
+
+	sendTerminalData(t, conn, "rm -rf /\n")
+	waitFor(t, "节点收到阻断命令与 Ctrl-C", func() bool {
+		return peerDataBytes(t, env.peer) == "rm -rf /\x03"
+	})
+	if strings.Contains(peerDataBytes(t, env.peer), "\n") {
+		t.Fatalf("阻断时不应转发回车，实际 %q", peerDataBytes(t, env.peer))
+	}
+
+	frame := readBrowserFrame(t, conn)
+	if frame.Type != FrameTerminalDanger {
+		t.Fatalf("浏览器帧类型 = %q, 期望 %q", frame.Type, FrameTerminalDanger)
+	}
+	var payload struct {
+		Action      string `json:"action"`
+		RuleID      string `json:"rule_id"`
+		RuleName    string `json:"rule_name"`
+		Description string `json:"description"`
+	}
+	if err := json.Unmarshal(frame.Payload, &payload); err != nil {
+		t.Fatalf("解析阻断帧: %v", err)
+	}
+	if payload.Action != "block" || payload.RuleID != rule.Rule.ID.String() ||
+		payload.RuleName != rule.Rule.Name || payload.Description != rule.Rule.Description {
+		t.Fatalf("阻断帧载荷 = %+v", payload)
+	}
+
+	var entry audit.Entry
+	waitFor(t, "写入 terminal.command_blocked 审计", func() bool {
+		var ok bool
+		entry, ok = env.auditor.entryForAction("terminal.command_blocked")
+		return ok
+	})
+	if entry.TargetType != "terminal_session" || entry.TargetID == "" {
+		t.Fatalf("阻断审计目标 = %+v", entry)
+	}
+	detail, ok := entry.Detail.(map[string]any)
+	if !ok {
+		t.Fatalf("阻断审计 detail 类型异常: %T", entry.Detail)
+	}
+	if strings.Contains(fmt.Sprint(detail), "rm -rf /") {
+		t.Fatalf("阻断审计 detail 不应含命令文本: %+v", detail)
+	}
+	if detail["host_id"] != env.hostID.String() || detail["account_alias"] != "ops" ||
+		detail["rule_id"] != rule.Rule.ID.String() || detail["rule_name"] != rule.Rule.Name ||
+		detail["action"] != "block" || detail["session_id"] == "" {
+		t.Fatalf("阻断审计 detail = %+v", detail)
+	}
+}
+
+// TestGatewayRuleErrorFailsClosedWithNotice 校验规则查询失败时丢弃该 chunk、发送 Ctrl-C 与提示且会话继续可用
+func TestGatewayRuleErrorFailsClosedWithNotice(t *testing.T) {
+	env := newTestEnv(t, true)
+	provider := &fakeRuleProvider{err: errors.New("db down")}
+	env.gateway.SetDangerRules(provider)
+	conn := env.dial(t, "")
+
+	sendTerminalData(t, conn, "ls\r")
+	waitFor(t, "节点收到 Ctrl-C", func() bool {
+		return peerDataBytes(t, env.peer) == "\x03"
+	})
+	if strings.Contains(peerDataBytes(t, env.peer), "\r") {
+		t.Fatalf("规则失败时不应转发原输入，实际 %q", peerDataBytes(t, env.peer))
+	}
+	frame := readBrowserFrame(t, conn)
+	if frame.Type != FrameTerminalNotice {
+		t.Fatalf("浏览器帧类型 = %q, 期望 %q", frame.Type, FrameTerminalNotice)
+	}
+	var notice struct {
+		Code    string `json:"code"`
+		Message string `json:"message"`
+	}
+	if err := json.Unmarshal(frame.Payload, &notice); err != nil {
+		t.Fatalf("解析提示帧: %v", err)
+	}
+	if notice.Code != "danger_rule_unavailable" || notice.Message != "危险命令规则暂不可用，输入未执行" {
+		t.Fatalf("提示帧载荷 = %+v", notice)
+	}
+
+	// 恢复规则后会话可继续发送命令，且无 error 帧
+	provider.set(nil, nil)
+	sendTerminalData(t, conn, "pwd\n")
+	waitFor(t, "节点收到后续数据", func() bool {
+		return peerDataBytes(t, env.peer) == "\x03pwd\n"
+	})
+	if err := conn.SetReadDeadline(time.Now().Add(200 * time.Millisecond)); err != nil {
+		t.Fatal(err)
+	}
+	var extra browserMessage
+	if err := conn.ReadJSON(&extra); err == nil {
+		t.Fatalf("规则恢复后不应收到额外帧，实际 %+v", extra)
+	}
+}
+
+// TestGatewayRulesReloadedPerInput 校验每次含换行输入都重新查询规则，规则停用后立即生效
+func TestGatewayRulesReloadedPerInput(t *testing.T) {
+	env := newTestEnv(t, true)
+	rule := compiledBlockRule(t, "阻断根删除", `rm\s+-rf\s+/`, "")
+	provider := &fakeRuleProvider{rules: []danger.CompiledRule{rule}}
+	env.gateway.SetDangerRules(provider)
+	conn := env.dial(t, "")
+
+	sendTerminalData(t, conn, "rm -rf /\n")
+	waitFor(t, "首次命中被阻断", func() bool {
+		return peerDataBytes(t, env.peer) == "rm -rf /\x03"
+	})
+
+	provider.set(nil, nil)
+	sendTerminalData(t, conn, "rm -rf /\n")
+	waitFor(t, "规则清空后原样转发", func() bool {
+		return peerDataBytes(t, env.peer) == "rm -rf /\x03rm -rf /\n"
+	})
+	if n := env.auditor.countAction("terminal.command_blocked"); n != 1 {
+		t.Fatalf("阻断审计条数 = %d, 期望 1", n)
+	}
+}
+
+// TestGatewayBlockAuditFailureStillBlocks 校验阻断审计失败时仍阻断且发送 Ctrl-C
+func TestGatewayBlockAuditFailureStillBlocks(t *testing.T) {
+	env := newTestEnv(t, true)
+	env.auditor.failAction = "terminal.command_blocked"
+	rule := compiledBlockRule(t, "阻断根删除", `rm\s+-rf\s+/`, "")
+	env.gateway.SetDangerRules(&fakeRuleProvider{rules: []danger.CompiledRule{rule}})
+	conn := env.dial(t, "")
+
+	sendTerminalData(t, conn, "rm -rf /\n")
+	waitFor(t, "仍发送 Ctrl-C", func() bool {
+		return peerDataBytes(t, env.peer) == "rm -rf /\x03"
+	})
+	frame := readBrowserFrame(t, conn)
+	if frame.Type != FrameTerminalDanger {
+		t.Fatalf("浏览器帧类型 = %q, 期望 %q", frame.Type, FrameTerminalDanger)
 	}
 }
 
