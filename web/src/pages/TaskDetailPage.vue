@@ -1,7 +1,7 @@
 <!-- 文件名: TaskDetailPage.vue 描述: 任务详情页，展示进度汇总与逐台结果，按需加载输出并支持重试/回滚 作者: 江超欢 创建日期: 2026-12-15 -->
 <script setup lang="ts">
 import { ElMessage } from "element-plus"
-import { computed, onMounted, reactive, ref } from "vue"
+import { computed, reactive, ref, watch } from "vue"
 import { useRoute, useRouter } from "vue-router"
 
 import { ApiError } from "../api/client"
@@ -24,7 +24,8 @@ interface OutputState {
 
 const route = useRoute()
 const router = useRouter()
-const taskId = String(route.params.id)
+// taskId 随路由参数响应式变化，同一路由记录复用组件时也能切到新任务
+const taskId = computed(() => String(route.params.id))
 
 const task = ref<TaskDetail | null>(null)
 const loading = ref(false)
@@ -106,7 +107,7 @@ async function load() {
   loading.value = true
   errorText.value = ""
   try {
-    task.value = await getTask(taskId)
+    task.value = await getTask(taskId.value)
   } catch {
     errorText.value = "加载任务详情失败"
   } finally {
@@ -122,7 +123,7 @@ async function onExpandChange(row: TaskTargetResult, expandedRows: TaskTargetRes
   if (existing && (existing.loading || existing.data)) return
   outputs[row.target_id] = { loading: true, error: "" }
   try {
-    const data = await getTaskOutput(taskId, row.target_id)
+    const data = await getTaskOutput(taskId.value, row.target_id)
     outputs[row.target_id] = { loading: false, error: "", data }
   } catch {
     outputs[row.target_id] = { loading: false, error: "加载目标输出失败" }
@@ -134,7 +135,7 @@ async function retry() {
   actionError.value = ""
   actionLoading.value = true
   try {
-    const created = await retryTask(taskId)
+    const created = await retryTask(taskId.value)
     ElMessage.success("已创建重试任务")
     await router.push(`/tasks/${created.id}`)
   } catch (err) {
@@ -149,7 +150,7 @@ async function rollback() {
   actionError.value = ""
   actionLoading.value = true
   try {
-    const created = await rollbackTask(taskId)
+    const created = await rollbackTask(taskId.value)
     ElMessage.success("已创建回滚任务")
     await router.push(`/tasks/${created.id}`)
   } catch (err) {
@@ -159,7 +160,19 @@ async function rollback() {
   }
 }
 
-onMounted(load)
+// 路由 id 变化时清空旧输出缓存并重新加载；immediate 覆盖首次进入
+watch(
+  () => route.params.id,
+  () => {
+    for (const key of Object.keys(outputs)) {
+      delete outputs[key]
+    }
+    actionError.value = ""
+    task.value = null
+    void load()
+  },
+  { immediate: true },
+)
 </script>
 
 <template>

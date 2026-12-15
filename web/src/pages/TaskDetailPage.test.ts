@@ -8,11 +8,20 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 
 // pushMock 记录路由跳转参数
 const pushMock = vi.fn()
+// routeState.params 保存最近一次 useRoute 返回的响应式参数，供测试模拟路由 id 变化
+const routeState = vi.hoisted(() => ({ params: { id: "task-1" } }))
 
-vi.mock("vue-router", () => ({
-  useRoute: () => ({ params: { id: "task-1" }, query: {} }),
-  useRouter: () => ({ push: pushMock }),
-}))
+vi.mock("vue-router", async () => {
+  const { reactive } = await import("vue")
+  return {
+    useRoute: () => {
+      const params = reactive({ id: "task-1" })
+      routeState.params = params
+      return { params, query: {} }
+    },
+    useRouter: () => ({ push: pushMock }),
+  }
+})
 
 vi.mock("../api/client", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../api/client")>()
@@ -159,6 +168,26 @@ describe("TaskDetailPage", () => {
 
     expect(api.post).toHaveBeenCalledWith("/api/tasks/task-1/retry")
     expect(pushMock).toHaveBeenCalledWith("/tasks/task-2")
+  })
+
+  it("reloads task detail when route id changes", async () => {
+    vi.mocked(api.get).mockImplementation((path: string) => {
+      if (path === "/api/tasks/task-1") return Promise.resolve(baseTask())
+      if (path === "/api/tasks/task-2") {
+        return Promise.resolve(baseTask({ id: "task-2", status: "succeeded" }))
+      }
+      return Promise.reject(new Error(`unexpected ${path}`))
+    })
+    const wrapper = mount(TaskDetailPage, { global: { plugins: [ElementPlus] } })
+    await flushPromises()
+    expect(api.get).toHaveBeenCalledWith("/api/tasks/task-1")
+
+    // 模拟同一路由记录复用组件时 params.id 变化
+    routeState.params.id = "task-2"
+    await flushPromises()
+
+    expect(api.get).toHaveBeenCalledWith("/api/tasks/task-2")
+    expect(wrapper.text()).toContain("succeeded")
   })
 
   it("rolls back deploy task and navigates to the rollback task", async () => {
