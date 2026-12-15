@@ -5,12 +5,13 @@ CoreOps 是内部使用的云端运维平台（PaaS 形态），用于管理散�
 - **中心节点**：控制面与汇聚面，不直连内网主机，也不持有主机 SSH 凭据明文。
 - **控制节点**：部署在站点内，主动出向连接中心，执行终端、文件传输与批量操作。
 - **M1 能力**：浏览器内开终端、传文件、看录像，配套登录认证、RBAC 授权与审计哈希链。
+- **M2 能力**：批量命令/脚本/文件分发（分批、重试、备份回滚）、CMDB 资产与检索、控制节点升级；并补齐录像掉线重传、节点证书指纹校验、按范围 `audit:view`、主机归档与 SSH 主机密钥固定。
 
-更完整的设计见 `docs/superpowers/specs/2026-12-11-coreops-design.md`。
+更完整的设计见 `docs/superpowers/specs/2026-12-11-coreops-design.md`，M2 细化见 `docs/superpowers/specs/2026-12-14-coreops-m2-design.md`。
 
 ## 前置条件
 
-- Go 1.22+（本仓库 `go.mod` 要求更高补丁版本时以 `go.mod` 为准）
+- Go 1.27.5+（以 `go.mod` 为准）
 - Node.js 20+ 与 npm
 - PostgreSQL 16
 - Docker Desktop（仅 `docker compose` 冒烟需要）
@@ -103,6 +104,79 @@ PUT /api/hosts/{id}/accounts/web
 4. 打开终端：`wss://<center>/api/hosts/{id}/terminal?account=web&cols=80&rows=24`，发送 `{"type":"terminal_data","payload":{"data":"<base64 输入>"}}`。
 5. 会话结束后录像由节点上传，`GET /api/sessions` 查看，`GET /api/sessions/{id}/recording` 下载 asciicast v2。
 
+## M2 使用说明
+
+### 批量任务（命令 / 脚本 / 文件分发）
+
+在页面「任务」中创建，或调用接口：
+
+- 创建：`POST /api/tasks`，目标四选一：`targets.host_ids` / `domain_id` / `tag` / `node_id`；`strategy` 必填 `on_failure`（`continue` / `stop`），`batch_size`（默认 10）、`concurrency`（默认 10，上限 50）、`timeout_seconds`（默认 300，范围 1–3600）。
+- `kind=command`：`content.command` 为要执行的命令，或 `content.script_b64` 为 base64 脚本（与 `command` 二选一；页面「脚本」即此模式，节点用 `bash -s` 通过 stdin 执行）。
+- `kind=deploy`：`content.files` 为 `[{path, data_b64, sha256}]`，`content.backup=true` 时覆盖前把远端原文件备份到节点 `<DataDir>/backups/<task_id>/<host_id>/`；写入后校验 sha256。原本不存在的目标文件不记入备份清单，回滚不会删除它。
+- 逐台授权：命令/脚本需要目标主机 `host:exec`，文件分发需要 `deploy:run`；无权主机落 `unauthorized` 行。账户缺省取主机唯一账户，多账户需显式指定 `account_alias`。
+- 查看：`GET /api/tasks`、`GET /api/tasks/{id}`、`GET /api/tasks/{id}/targets/{hostID}/output`（输出单流上限 1 MiB，超出截断）。创建者、平台管理员、对任一目标有 `audit:view` 的人可查看。
+- 重试：`POST /api/tasks/{id}/retry` 为失败的 `command`/`deploy` 任务生成子任务，只重跑 `failed`/`interrupted` 目标。
+- 回滚：`POST /api/tasks/{id}/rollback` 仅用于 `kind=deploy` 且有备份清单的目标，生成新的 `rollback` 任务；节点校验备份路径不越界并校验 sha256 后写回。备份保留默认 7 天（`COREOPS_BACKUP_RETENTION_DAYS`），超期申请回滚返回 400。
+- 任务与输出默认保留 180 天（`COREOPS_TASK_RETENTION_DAYS`），中心启动时与每日自动清理过期终态任务；父任务被清理时，未过期子任务的 `parent_task_id` 置空。
+
+### CMDB 资产与检索
+
+- 资产写入：`PUT /api/hosts/{id}/assets`（按主机范围判定 `cmdb:manage`）是固定资产字段与自定义字段的唯一入口，固定字段为 `idc`、`rack`、`purpose`、`owner`、`env`、`cpu_cores`、`mem_mb`、`disk_gb`、`asset_no`，自定义字段放 `custom` 下；变更写入 `asset_history` 并审计 `cmdb.update`。`GET /api/hosts/{id}/assets`（`cmdb:read`）返回资产与最近 50 条历史。基础信息仍走 `PUT /api/hosts/{id}`，请求中出现资产字段会返回 400。
+- 自定义字段定义：`GET /api/cmdb/fields`（全局 `cmdb:read`）、`POST /api/cmdb/fields`（`{key,label,kind}`，`kind` 为 `text`/`number`/`date`）、`DELETE /api/cmdb/fields/{key}`（均需全局 `cmdb:manage`）；删除只移除定义，历史数据保留但不展示。
+- 检索：`GET /api/hosts?q=&idc=&owner=&env=&purpose=&os=&domain_id=&tag=&include_archived=&limit=&offset=`；`q` 模糊匹配 name/address/owner/purpose/asset_no，其余等值过滤，默认返回 100 条、上限 500。
+- 主机归档：`DELETE /api/hosts/{id}` 写 `archived_at` 并保留会话历史（审计沿用 `host.delete`，detail 含 `archived:true`）；`?include_archived=1` 可查已归档主机，`POST /api/hosts/{id}/restore` 恢复。已归档主机不可开终端、执行任务、写账户或写资产（资产写入返回 409）。
+- CSV 导入：在原有表头外可选 `idc,rack,purpose,owner,env,cpu_cores,mem_mb,disk_gb,asset_no` 列（支持中文别名，如机房、机柜、负责人、环境、资产编号）；导入写资产历史并跳过归档标记。
+- 自定义字段目前只存储与展示，不参与检索。
+
+### 控制节点升级
+
+1. 构建带版本号的节点二进制：
+
+```powershell
+make node VERSION=1.2.0
+# 或
+go build -ldflags "-X github.com/coreops/coreops/internal/nodeagent.Version=1.2.0" -o bin/coreops-node ./cmd/coreops-node
+```
+
+未注入版本时为 `dev`；`./coreops-node --version` 输出 `coreops-node <version>`，注册上报使用同一值。
+
+2. 平台管理员上传升级包：`POST /api/node-packages`（multipart：`version`、`arch` 可选、`file`，单包上限 200 MiB）；列表 `GET /api/node-packages`。升级包保存在 `COREOPS_NODE_PACKAGE_DIR`（默认 `<DataDir>/node-packages`）。
+3. 创建升级任务：`POST /api/tasks`，`{"kind":"node_upgrade","package_id":"<ID>","node_ids":["<节点ID>"]}`（或页面「任务 → 升级节点」）。默认逐台灰度、失败即停；中心下发后轮询节点以新版本重新上线，单台超时 120 秒。
+4. 节点侧前置条件：**仅支持 systemd 托管的二进制安装**，unit 需 `Restart=always`；节点进程用户必须对二进制所在目录可写，否则升级会先自检失败且不改动当前二进制。节点下载包后校验 sha256、运行 `--version` 自检，成功才替换并把旧文件保留为 `coreops-node.prev`，随后退出由 systemd 拉起。
+5. 人工回滚：升级后运行期崩溃不会自动回退；上传上一版本的升级包，再对问题节点发起一次 `node_upgrade` 任务即可。每次逐节点写 `node.upgrade` 审计（含旧版本、新版本、状态）。
+
+## 环境变量
+
+### 中心（coreops-server）
+
+| 变量 | 默认值 | 说明 |
+|---|---|---|
+| `COREOPS_DATABASE_URL` | 必填 | PostgreSQL 连接串 |
+| `COREOPS_LISTEN` | `:8080` | HTTP(S) 监听地址 |
+| `COREOPS_DATA_DIR` | `./data` | 本地数据目录（CA、录像等） |
+| `COREOPS_NODE_PACKAGE_DIR` | `<DataDir>/node-packages` | 节点升级包存储目录 |
+| `COREOPS_TLS_CERT` / `COREOPS_TLS_KEY` | 空 | HTTPS 证书与私钥，必须成对配置；都为空时以明文 HTTP 运行（仅开发） |
+| `COREOPS_COOKIE_SECURE` | `auto` | 会话 Cookie Secure 策略：`auto`（按请求 TLS 判断）/`true`/`false` |
+| `COREOPS_SESSION_TTL` | `8h` | 登录会话有效期 |
+| `COREOPS_WEB_DIR` | `./web/dist` | 前端构建产物目录 |
+| `COREOPS_BOOTSTRAP_ADMIN_USER` / `COREOPS_BOOTSTRAP_ADMIN_PASSWORD` | 空 | `users` 表为空时创建的初始管理员 |
+| `COREOPS_TASK_RETENTION_DAYS` | `180` | 任务与输出保留天数（正整数） |
+| `COREOPS_BACKUP_RETENTION_DAYS` | `7` | 文件分发备份保留天数（正整数），中心据此拒绝过期回滚 |
+| `COREOPS_LDAP_URL` | 空 | LDAP 地址，为空时不启用 LDAP 登录 |
+| `COREOPS_LDAP_BASE_DN` / `COREOPS_LDAP_BIND_DN` / `COREOPS_LDAP_BIND_PASSWORD` | 空 | LDAP 搜索起点与绑定账号 |
+| `COREOPS_LDAP_USER_FILTER` | `(uid=%s)` | LDAP 用户过滤条件 |
+
+### 控制节点（coreops-node）
+
+| 变量 | 默认值 | 说明 |
+|---|---|---|
+| `COREOPS_NODE_SERVER_URL` | 必填 | 中心地址，如 `https://center.example.com:8443` |
+| `COREOPS_NODE_TOKEN` | 空 | 一次性注册令牌；首次注册成功后可不设 |
+| `COREOPS_NODE_CA_FILE` | 空 | 校验中心服务端证书的 CA 文件；为空按系统根证书 |
+| `COREOPS_NODE_NAME` | 主机名 | 节点名称 |
+| `COREOPS_DATA_DIR` | `./data` | 节点数据目录（证书、录像、备份等） |
+| `COREOPS_BACKUP_RETENTION_DAYS` | `7` | 节点本地备份保留天数（正整数），启动与每日清理过期备份 |
+
 ## 容器方式运行控制节点
 
 镜像内同时包含中心与控制节点两个二进制，默认入口是中心。控制节点用同一镜像改入口启动：
@@ -130,15 +204,20 @@ docker run --rm --entrypoint /usr/local/bin/coreops-node `
 
 ## 已知限制
 
-- **删除有会话历史的主机返回 409**：`terminal_sessions.host_id` 外键没有 `ON DELETE` 级联，删除主机时若存在终端会话会被拒绝并返回 409 与“主机存在会话历史，无法删除”，以免丢失审计关联。需要后续任务定义归档或级联策略；当前冒烟测试会保留这类主机并打印 `cleanup skipped: host has session history (known FK limitation)`。
-- 冒烟测试每次运行会创建新节点与主机，重复运行会在数据库中累积资源。
-- M1 的录像落本地磁盘；隧道断开时未上传完的录像保留在节点本地，由节点在 M1.1 中重试上传，磁带/对象存储等长期存储不在 M1 范围内。
+- **节点升级只支持 systemd 二进制安装**：单元需 `Restart=always` 且节点用户对二进制目录可写；容器化节点不支持在线升级，需通过更新镜像完成。升级替换后运行期崩溃不会自动回退，需上传上一版本包再次发起升级任务人工回滚（自检失败场景才会自动保持原二进制）。
+- **任务输出可能含敏感数据**：输出不做内容脱敏，仅创建者、平台管理员及对目标主机有 `audit:view` 的用户可见；输出单流超过 1 MiB 会截断。
+- **SSH 主机密钥为 TOFU**：首次连接时固定节点观察到的主机指纹，首次连接前若已被劫持会固定攻击者指纹；管理员可通过 `PUT /api/hosts/{id}/host-key` 设置或清除指纹（重装主机后使用），变更写 `host.host_key` 审计。
+- **CMDB 自定义字段不参与检索**：字段只存储与展示，`GET /api/cmdb/fields` 及字段维护接口要求全局授权（范围授权会收到 403）；主机列表默认 100 条、上限 500，界面分页总数为近似值。
+- 录像与节点备份落本地磁盘；录像在隧道断开后保留在节点本地并在重连注册后整段重传；长期对象存储不在当前范围内。
+- 冒烟测试每次运行会创建新节点与主机，重复运行会在数据库中累积资源；端到端测试需要本地 PostgreSQL + sshd 或 Docker（或通过环境变量指向可用环境）。
 
 ## 常用命令
 
 ```powershell
 go test ./...                 # 单元测试（数据库测试自动跳过）
+go vet ./...
 cd web; npm test; npm run build
+make node VERSION=1.2.0       # 构建带版本号的控制节点
 go run ./scripts/gencert -dir data/tls
 powershell -File scripts/smoke.ps1
 ```

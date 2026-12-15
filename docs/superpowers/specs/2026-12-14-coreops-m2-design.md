@@ -105,7 +105,8 @@ M1 已交付：中心 + 控制节点、mTLS 隧道、浏览器终端与 SFTP、�
 
 ### 6.2 节点证书指纹
 
-- 注册时已写 `nodes.cert_fingerprint`。`/api/node/connect` 在现有 CA + CN + disabled 校验之后，比对客户端证书 SHA-256 指纹与该字段；不一致 403，不升级 WebSocket。为空（历史节点）时写回一次，视为迁移。
+- 注册时已写 `nodes.cert_fingerprint`。`/api/node/connect` 在现有 CA + CN + disabled 校验之后，比对客户端证书 SHA-256 指纹与该字段；不一致 403，不升级 WebSocket。为空（历史节点）时写回一次，视为迁移（同事务写 `node.fingerprint_pin` 审计，审计失败不写回）。
+- 指纹格式为证书 DER 的 SHA-256 小写十六进制、无前缀，与注册落库及节点下载升级包校验一致。
 
 ### 6.3 scoped `audit:view`
 
@@ -114,17 +115,17 @@ M1 已交付：中心 + 控制节点、mTLS 隧道、浏览器终端与 SFTP、�
 
 ### 6.4 主机归档
 
-- `hosts` 加 `archived_at timestamptz`；`DELETE /api/hosts/{id}` 改为写 `archived_at`（仍写 `host.delete` 审计，detail 标注 archive），返回 204；不再依赖外键 409。
+- `hosts` 加 `archived_at timestamptz`；`DELETE /api/hosts/{id}` 改为写 `archived_at`（仍写 `host.delete` 审计，detail 含 `archived:true`），返回 204；不再依赖外键 409；恢复写 `host.restore` 审计。
 - `GET /api/hosts` 默认排除已归档，`?include_archived=1` 可查；`POST /api/hosts/{id}/restore` 恢复。
 - 已归档主机不可开终端/执行任务/加账户（403 或 400），列表外键与历史保留。
 - 导入按 `(node_id,address,port)` 命中已归档主机时不自动恢复，只更新普通字段并跳过归档标记。
 
 ### 6.5 主机密钥固定（上游 R7 约定 M2）
 
-- `hosts` 加 `ssh_host_key`（SHA256 指纹）。
+- `hosts` 加 `ssh_host_key`（OpenSSH SHA256 指纹，格式 `SHA256:<43 位 base64>`）。
 - `terminal_open`、`sftp_open`、`command_dispatch` 载荷带 `host_key_fp`；节点连接时比对，不一致返回 `host_key_mismatch` 且不执行。
-- 为空时节点回传观察到的指纹：`command_result`、`terminal_opened`、`sftp_ok` 三个回执都带 `observed_host_key`，中心在会话/任务成功后写入（TOFU）。
-- 管理员可通过 `PUT /api/hosts/{id}/host-key`（`inventory:manage`）清除或设置指纹，用于重装主机场景；变更写审计。
+- 为空时节点回传观察到的指纹：`command_result`、`terminal_opened`、`sftp_ok` 三个回执都带 `observed_host_key`，中心在会话/任务成功后写入（TOFU）。TOFU 写回先写 `host.host_key` 审计（detail 含 `source:"tofu"`），审计失败则跳过写回，不阻断会话/任务结果。
+- 管理员可通过 `PUT /api/hosts/{id}/host-key`（`inventory:manage`）清除或设置指纹，用于重装主机场景；格式非法在审计与落库前返回 400，变更写 `host.host_key` 审计。
 
 ## 7. 批量执行与发布
 
@@ -133,7 +134,7 @@ M1 已交付：中心 + 控制节点、mTLS 隧道、浏览器终端与 SFTP、�
 ```
 tasks (
   id uuid pk,
-  kind text not null check (kind in ('command','deploy','rollback')),
+  kind text not null check (kind in ('command','deploy','rollback','node_upgrade')),
   created_by uuid not null references users(id),
   parent_task_id uuid references tasks(id),   -- 重试/回滚指向原任务
   status text not null check (status in ('pending','running','succeeded','failed','partial','interrupted','canceled')),
@@ -143,7 +144,7 @@ tasks (
 )
 task_targets (
   task_id uuid references tasks(id) on delete cascade,
-  target_type text not null check (target_type in ('host')),
+  target_type text not null check (target_type in ('host','node')),
   target_id uuid not null,          -- host id
   node_id uuid not null references nodes(id),
   account_alias text not null default '',
@@ -158,7 +159,7 @@ task_targets (
 
 - 输出上限每台每流 1 MiB，超出截断并置 `output_truncated`（`shortcut:` 需要完整日志时改用节点落盘 + 对象存储）。
 - `account_alias` 记录该目标实际使用的系统账户；`unauthorized` 目标也落行并写明原因，便于事后回答"谁批的、用哪个账户"。审计 detail 只记聚合（见 §11）。
-- 任务记录保留 180 天（配置 `COREOPS_TASK_RETENTION_DAYS`），启动时清理过期任务与输出。
+- 任务记录保留 180 天（配置 `COREOPS_TASK_RETENTION_DAYS`，正整数，默认 180）；调度器启动时与每日清理过期终态任务与输出（含 `task_targets` 级联），被引用的过期父任务先将其子任务 `parent_task_id` 置空再删除。该清理属系统维护，不写审计，失败只记日志。
 
 ### 7.2 流程
 
@@ -185,7 +186,8 @@ task_targets (
 - `POST /api/tasks/{id}/rollback`：仅当原任务 `kind=deploy` 且至少一台目标有非空 `backup` 清单。生成 `kind=rollback` 的新任务，目标为原任务这些主机，内容为 `{task_id, files:[{dest, backup, sha256}]}`（逐台取各自清单）。
 - 节点校验 `backup` 必须位于自己的备份根目录内（`filepath.Clean` 前缀比对，不跟随符号链接），校验备份文件 sha256 后覆盖 `dest`。
 - 部分文件没备份（原本不存在）时回滚跳过，不删除；回滚报告里标明跳过的文件数。
-- 备份保留 7 天，节点启动与每日扫描清理；清理后回滚请求返回 400「备份已过期」。
+- 备份保留 7 天（`COREOPS_BACKUP_RETENTION_DAYS`，中心与节点各自读取，默认 7），节点启动与每日扫描清理；中心在回滚请求时以目标 `finished_at`（缺失回退任务 `finished_at`/`created_at`）对比中心保留期，超期返回 400「备份已过期」。
+- 节点侧备份已缺失时（已被清理或文件损坏），回滚目标返回通用失败错误，不泄露本地路径细节。
 
 ### 7.5 接口与页面
 
@@ -211,9 +213,10 @@ asset_history(id bigserial pk, host_id uuid not null references hosts(id), actor
 ### 8.2 维护与检索
 
 - `PUT /api/hosts/{id}/assets`（`cmdb:manage`，范围按主机判定）：**这是唯一写资产固定字段与自定义字段的入口**；固定字段 + `{custom:{...}}`，按 `asset_fields.kind` 校验类型。
-- 现有 `PUT /api/hosts/{id}` 继续只改基础字段（name/address/port/os/domain_id/tags），请求里出现资产字段直接 400，避免两个入口双写。
-- `GET /api/hosts/{id}/assets`（`cmdb:read`）返回固定字段、自定义字段与最近 50 条历史。
-- `GET /api/cmdb/fields` / `POST /api/cmdb/fields`（`cmdb:manage` 全局）：自定义字段定义；删除字段只从定义里移除，历史数据保留在 `host_assets.data` 中不展示。
+- 现有 `PUT /api/hosts/{id}` 继续只改基础字段（name/address/port/os/domain_id/tags），请求里出现资产字段、`ssh_host_key` 或 `archived_at` 直接 400，避免两个入口双写。
+- `GET /api/hosts/{id}/assets`（`cmdb:read`）返回固定字段、自定义字段与最近 50 条历史；已归档主机 GET 允许。
+- `PUT /api/hosts/{id}/assets` 对已归档主机返回 409（与账户写入一致）。
+- `GET /api/cmdb/fields` 要求全局 `cmdb:read`；`POST /api/cmdb/fields` / `DELETE /api/cmdb/fields/{key}` 要求全局 `cmdb:manage`（`GET` 亦要求全局授权，范围授权不匹配）。自定义字段定义写 `cmdb.field.create`/`cmdb.field.delete` 审计，先写审计再落库；删除字段只从定义里移除，历史数据保留在 `host_assets.data` 中不展示。
 - 检索：`GET /api/hosts?q=&idc=&owner=&env=&purpose=&os=&domain_id=&tag=&include_archived=`。`q` 对 name/address/owner/purpose/asset_no 做 `ILIKE`；其余等值。结果按 `updated_at desc` 排序，默认 100 条、`limit/offset` 分页。不引入 pg_trgm。
 - 导入：CSV 表头识别新增固定字段（`idc,rack,purpose,owner,env,cpu_cores,mem_mb,disk_gb,asset_no`），可选列；导入写 `asset_history`（actor 为导入人）。
 
@@ -226,38 +229,39 @@ asset_history(id bigserial pk, host_id uuid not null references hosts(id), actor
 
 ### 9.1 升级包
 
-- `POST /api/node-packages`（`platform:admin`）：上传二进制，字段 `version`、`arch`；中心存 `<DataDir>/node-packages/<id>`，记录 `sha256`、大小。列表 `GET /api/node-packages`。
+- `POST /api/node-packages`（`platform:admin`）：上传二进制（上限 200 MiB），字段 `version`、`arch`；中心存 `<COREOPS_NODE_PACKAGE_DIR>/<id>`（默认 `<DataDir>/node-packages`），记录 `sha256`、大小，先写 `node.package.upload` 审计再落盘落库。列表 `GET /api/node-packages`（仅平台管理员）。
 - 节点下载：`GET /api/node/packages/{id}/file`，仅接受已注册节点证书（CN=节点 UUID），流式返回；节点用自身 mTLS 客户端下载。
 
 ### 9.2 升级任务
 
 - 复用 `tasks`：`kind` 扩展 `node_upgrade`，`task_targets.target_type='node'`，`node_id=target_id`。
-- `POST /api/tasks` 增加 `kind=node_upgrade` + `package_id` + `node_ids`；仅平台管理员可发。
-- 调度：默认 `batch_size=1`（灰度），一批只有该节点重新以新版本注册成功后才发下一批；单台超时 120s 判失败。
-- 流程：`node_upgrade` 帧 → 节点下载包 → 校验 sha256 → 写 `coreops-node.new` → 执行 `<new> --version` 自检（输出必须等于包版本）→ 当前二进制改名 `coreops-node.prev`，新文件改名就位 → 节点退出，systemd 拉起 → 重新注册上报新版本。
-- 成功判定：调度器**轮询 `nodes` 表**（间隔 2s、直到 120s 超时），该目标节点 `version == 包版本` 且 `status='online'` 即成功。不改 Hub 的回调；`register` 本来就会写版本与在线状态。写审计 `node.upgrade`（detail：节点、旧版本、新版本）。超时未回归 → 目标失败；节点保留 `.prev`，用"对上一版本包再发一次升级任务"人工回退（README 写明）。
-- 部署契约（M2 范围）：**只支持 systemd 托管的二进制安装**，单元必须 `Restart=always`；节点进程用户必须对二进制目录可写，否则收到 `node_upgrade` 时先自检目录可写并回失败。容器化节点升级不在 M2 范围（README 与升级接口错误信息写明）。
-- 版本号：`cmd/coreops-node` 增加 `--version`（打印 `coreops-node <version>`），版本用 `-ldflags "-X github.com/coreops/coreops/internal/nodeagent.Version=<v>"` 注入；`Makefile`/`Dockerfile` 传版本，未注入时为 `dev`。`register` 与 `--version` 用同一个值。
+- `POST /api/tasks` 增加 `{"kind":"node_upgrade","package_id":"...","node_ids":["..."]}`；仅平台管理员可发，拒绝不存在或已禁用节点，写 `task.create` 审计（detail：kind、目标数、version）。`retry`/`rollback` 不适用于 `node_upgrade` 任务。
+- 调度：默认 `batch_size=1`（灰度）、`concurrency=1`、`on_failure=stop`、单台超时 120s；一批只有该节点重新以新版本注册成功后才发下一批。升级任务内容存 `{package_id, version, sha256, size, download_path}`，`download_path` 必须为以 `/` 开头的中心相对路径（`/api/node/packages/<id>/file`）。
+- 流程：`node_upgrade` 帧 → 节点下载包 → 校验大小与 sha256 → 写 `.coreops-node.new` → 执行 `<new> --version` 自检（输出必须等于 `coreops-node <版本>`）→ 当前二进制改名 `coreops-node.prev`，新文件改名就位（失败尽力恢复旧文件）→ 节点退出，systemd 拉起 → 重新注册上报新版本。下载路径缺失或不以 `/` 开头、校验和/大小非法时直接失败。
+- 调度器用 `Peer.Request` 下发 `node_upgrade` 帧，请求超时固定 120s（节点下载、校验与自检后才回帧）。
+- 成功判定：调度器**轮询 `nodes` 表**（间隔 2s、直到 120s 超时），该目标节点 `version == 包版本` 且 `status='online'` 即成功。不改 Hub 的回调；`register` 本来就会写版本与在线状态。每个节点目标写一条 `node.upgrade` 审计（target_type=node，detail 含 `node_id`、`old_version`、`new_version`、`status`），成功与失败都写；成功结果若审计失败降级为失败（节点已替换无法回滚，仅记日志）。超时未回归 → 目标失败并提示可能需要人工回滚；节点保留 `.prev`，用"对上一版本包再发一次升级任务"人工回退（README 写明）。
+- 部署契约（M2 范围）：**只支持 systemd 托管的二进制安装**，单元必须 `Restart=always`；节点进程用户必须对二进制目录可写，否则收到 `node_upgrade` 时先自检目录可写并回失败（`binary dir not writable`）。容器化节点升级不在 M2 范围（README 与升级接口错误信息写明）。
+- 版本号：`cmd/coreops-node` 增加 `--version`（打印 `coreops-node <version>`），版本用 `-ldflags "-X github.com/coreops/coreops/internal/nodeagent.Version=<v>"` 注入（`make node VERSION=...` 或 `go build -ldflags`）；`Dockerfile` 通过 `ARG VERSION` 传版本，未注入时为 `dev`。`register` 与 `--version` 用同一个值。
 - 失败自检（下载校验失败、`--version` 输出不匹配、目录不可写）→ 不动当前二进制，直接回 `node_upgrade_result` 失败。
 
 ## 10. 协议扩展（`internal/tunnel/protocol.go`）
 
 | 帧 | 方向 | 载荷 |
 |---|---|---|
-| `command_dispatch` | 中心→节点 | `{task_id, host_id, kind, address, port, username, ciphertext_b64, host_key_fp, command?, script_b64?, files?:[{path,data_b64,sha256}], backup, timeout_sec}` |
+| `command_dispatch` | 中心→节点 | `{task_id, host_id, kind, address, port, username, ciphertext_b64, host_key_fp, command?, script_b64?, files?:[{path,data_b64,sha256}], backup, backups:[{dest,backup,sha256}], timeout_sec}`；`backups` 用于 `kind=rollback` |
 | `command_result` | 节点→中心 | `{task_id, host_id, status, exit_code, stdout_b64, stderr_b64, truncated, error, backup?:[{dest,backup,sha256}], observed_host_key, duration_ms}` |
 | `node_upgrade` | 中心→节点 | `{task_id, node_id, version, package_id, sha256, size, download_path}` |
 | `node_upgrade_result` | 节点→中心 | `{task_id, node_id, status, version_before, error}` |
 
 - 结果帧带 `id` 走 `Peer.Request`；大载荷（stdout 1 MiB）在 JSON 里 base64，沿用 M1 取舍并标注 `shortcut:`。
 - 节点 `HandleFrame` 处理新帧；中心 Hub 按 `task_id` 关联等待方（沿用 `Request`），不新增会话订阅通道。
-- 主机密钥回执：`terminal_opened` 与 `sftp_ok` 载荷各加 `observed_host_key`（为空表示节点未观察或已匹配），中心网关据此补写 `hosts.ssh_host_key`。
+- 主机密钥回执：`terminal_opened`、`sftp_ok` 与 `command_result` 载荷各加 `observed_host_key`（为空表示节点未观察或已匹配），中心网关/调度器据此补写 `hosts.ssh_host_key`。
 
 ## 11. 审计与安全
 
-- 新增审计动作：`task.create`、`task.finish`、`task.retry`、`task.rollback`、`cmdb.field.create`、`cmdb.field.delete`、`cmdb.update`、`host.archive`、`host.restore`、`host.host_key`、`node.package.upload`、`node.upgrade`。
+- 新增审计动作：`task.create`、`task.finish`、`task.retry`、`task.rollback`、`cmdb.field.create`、`cmdb.field.delete`、`cmdb.update`、`host.restore`、`host.host_key`、`node.package.upload`、`node.upgrade`；主机归档沿用 `host.delete`（detail 含 `archived:true`），节点证书指纹首次写回写 `node.fingerprint_pin`。
 - 权限：任务按目标逐台判定（§7.2）；CMDB 按主机范围；节点包与升级仅平台管理员。
-- 每台目标的执行账户落在 `task_targets.account_alias`，授权结论落在 `status`/`error_message`；审计只记聚合（`task.create` detail 含目标数与被授权数、使用的账户别名去重列表；`task.finish` 含状态计数），不逐台写审计行，避免批量任务把审计表打爆。
+- 每台目标的执行账户落在 `task_targets.account_alias`，授权结论落在 `status`/`error_message`；审计只记聚合（`task.create` detail 含目标数与被授权数、使用的账户别名去重列表，节点升级任务为 kind/目标数/version；`task.finish` 含状态计数），不逐台写审计行，避免批量任务把审计表打爆；`node.upgrade` 例外，按设计 §9.2 逐节点记录。
 - 任务输出可能含业务敏感数据：仅创建者/管理员/范围内审计可见；不写入审计 detail。
 - 节点侧备份目录：`<DataDir>/backups/<task_id>/...`，回滚时校验前缀；不跟随符号链接。
 - 审计失败一律中止（创建任务、资产更新、升级任务）。
@@ -268,7 +272,7 @@ asset_history(id bigserial pk, host_id uuid not null references hosts(id), actor
 - 新包：`internal/task`（调度、执行、报告）、`internal/cmdb`（资产字段、历史、检索参数）、`internal/nodepkg`（升级包存储与下载）。
 - 修改：`tunnel/protocol.go`、`nodeagent/agent.go`（命令/升级帧接入）、`nodeagent/terminal.go`（录制重传与主机密钥回执）、`nodeagent/sftp.go`（文件分发复用）、`cmd/coreops-node/main.go`（`--version`）、`httpapi/*`（任务、CMDB、节点包、归档、HostKey）、`web/`（三个新页面 + 主机详情资产区块）、`Makefile`/`Dockerfile`（版本注入）。
 - `tunnel/hub.go` 不需要改动：任务响应用 `Peer.Request`，升级成功用轮询 `nodes` 表判定。
-- 配置：`COREOPS_TASK_RETENTION_DAYS`（默认 180）、`COREOPS_BACKUP_RETENTION_DAYS`（默认 7，节点侧以启动参数/环境变量提供）。
+- 配置：`COREOPS_TASK_RETENTION_DAYS`（中心，默认 180）、`COREOPS_BACKUP_RETENTION_DAYS`（默认 7，中心用于回滚过期判定、节点用于本地备份清理，均从环境变量读取）、`COREOPS_NODE_PACKAGE_DIR`（中心升级包目录，默认 `<DataDir>/node-packages`）。
 
 ## 13. 交付判定（对应上游 M2）
 
