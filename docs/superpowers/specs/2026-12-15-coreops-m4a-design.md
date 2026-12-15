@@ -47,7 +47,7 @@ M1–M3 已具备终端、SFTP、批量任务、CMDB、监控与审计哈希链�
 
 ## 3. 约束
 
-- 延续模块化单体 + PostgreSQL；新增迁移 `0009_m4a_security.sql`（规则表与审计查询索引）。
+- 延续模块化单体 + PostgreSQL；新增迁移 `0010_m4a_security.sql`（规则表与审计查询索引）。
 - 不新增第三方依赖；正则用 Go 标准库 `regexp`（RE2，天然拒绝回溯/后向引用）。
 - 中心单副本：待确认状态保存在对应 WebSocket 连接的网关内存中，不落库；断线即丢弃待确认并关闭 shell。
 - 注释中文，文件头/结构体/函数注释齐全（AGENTS.md）。
@@ -88,9 +88,9 @@ M1–M3 已具备终端、SFTP、批量任务、CMDB、监控与审计哈希链�
 
 - 不新增环境变量。
 - 常量：二次确认超时 30s；规则名称 ≤100 字符、正则 ≤500 字符、说明 ≤500 字符；启用规则上限 200 条（超过创建/更新返回 400）；审计列表/导出搜索参数与时间范围校验失败返回 400；列表 `limit` 默认 50、上限 200。
-- 迁移 `0009_m4a_security.sql`（见 §7）。
+- 迁移 `0010_m4a_security.sql`（见 §7）。
 
-## 7. 数据模型（迁移 `0009_m4a_security.sql`）
+## 7. 数据模型（迁移 `0010_m4a_security.sql`）
 
 ```
 danger_rules (
@@ -195,7 +195,7 @@ danger_rules (
 - `internal/httpapi/audit.go`（新文件）：审计查询/导出/验链路由与权限判定、CSV/JSONL 流式输出、导出审计 fail-closed。
 - `internal/httpapi/danger.go`（新文件）：规则 CRUD 路由（平台管理员）与薄 handler。
 - `internal/server/server.go`：构造 danger 服务并注入终端网关；注册审计与规则路由；不新增后台 goroutine、不改节点。
-- 迁移 `0009_m4a_security.sql`。
+- 迁移 `0010_m4a_security.sql`。
 - 前端：
   - `web/src/terminal/socket.ts`：解析 `terminal_danger`、`terminal_danger_expired`，新增 `onDanger`/`onDangerExpired` 回调与 `confirmDanger(requestId, approve)` 发送 `terminal_confirm`；现有数据帧行为不变。
   - `web/src/pages/TerminalPage.vue`：收到 `confirm` 规则命中时显示模态确认框（规则名/说明，按钮“执行/取消”）；`block` 显示警告提示；超时关闭确认框；`TerminalPage` 需避免确认框抢走键盘焦点导致误输入（弹窗期间终端禁用输入或由服务端丢弃输入）。
@@ -221,7 +221,7 @@ danger_rules (
 - 规则 DB/API：非管理员 403；非法正则/空名/超长/未知 action/重名/超过 200 条返回 400；CRUD 成功写审计；审计失败回滚（nil auditor/失败注入）。
 - 审计 API/DB：权限（管理员、全局 allow、全局 allow+主机 deny、仅 scoped `audit:view` 403、无关用户 403）；过滤（时间半开区间、action、actor、host_id 覆盖 host 目标与 detail.host_id、target）；分页与排序；导出 JSONL/CSV 内容与哈希 hex 正确、审计失败返回 500 无数据；`audit.Export` 先于查询写入；不指定过滤条件导出时结果不含本次 `audit.export`，且导出后新增的审计记录不出现在该次导出中；验链接口正常与篡改后 `ok:false`。
 - 前端 Vitest：TerminalSocket 危险帧/非致命提示帧/确认帧、TerminalPage 确认框/阻断提示/超时关闭/规则不可用提示且会话不中断、DangerRulesPage CRUD 校验与错误提示、AuditPage 筛选/导出/验链/403。
-- 迁移测试更新到 `0009`。
+- 迁移测试更新到 `0010`。
 
 **交付判定**
 
@@ -233,7 +233,7 @@ danger_rules (
 
 ## 13. 影响面
 
-- 新增迁移 `0009_m4a_security.sql`、新包 `internal/danger`、`internal/httpapi/danger.go`、`internal/httpapi/audit.go`。
+- 新增迁移 `0010_m4a_security.sql`、新包 `internal/danger`、`internal/httpapi/danger.go`、`internal/httpapi/audit.go`。
 - 修改 `internal/terminal/gateway.go` 与其测试、`internal/audit`（如导出查询辅助）、`internal/server/server.go`。
 - 前端 `socket.ts`/`TerminalPage.vue`、新 `DangerRulesPage.vue`/`AuditPage.vue`/`api/audit.ts`、`router.ts`/`AppLayout.vue`、README。
 - 不改 `internal/tunnel`、`internal/nodeagent`、节点升级包与现有监控/任务行为；不新增依赖。

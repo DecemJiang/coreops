@@ -7,8 +7,9 @@ CoreOps 是内部使用的云端运维平台（PaaS 形态），用于管理散�
 - **M1 能力**：浏览器内开终端、传文件、看录像，配套登录认证、RBAC 授权与审计哈希链。
 - **M2 能力**：批量命令/脚本/文件分发（分批、重试、备份回滚）、CMDB 资产与检索、控制节点升级；并补齐录像掉线重传、节点证书指纹校验、按范围 `audit:view`、主机归档与 SSH 主机密钥固定。
 - **M3 能力**：多套 Zabbix 只读聚合、主机自动/手工映射、主机详情监控区块与全局告警列表。
+- **M4a 能力**：危险命令规则与交互式终端二次确认（中心网关 best-effort 匹配）、审计查询/导出（JSONL/CSV）与哈希链校验。
 
-更完整的设计见 `docs/superpowers/specs/2026-12-11-coreops-design.md`，M2 细化见 `docs/superpowers/specs/2026-12-14-coreops-m2-design.md`，M3 细化见 `docs/superpowers/specs/2026-12-15-coreops-m3-design.md`。
+更完整的设计见 `docs/superpowers/specs/2026-12-11-coreops-design.md`，M2 细化见 `docs/superpowers/specs/2026-12-14-coreops-m2-design.md`，M3 细化见 `docs/superpowers/specs/2026-12-15-coreops-m3-design.md`，M4a 细化见 `docs/superpowers/specs/2026-12-15-coreops-m4a-design.md`。
 
 ## 前置条件
 
@@ -182,6 +183,37 @@ go build -ldflags "-X github.com/coreops/coreops/internal/nodeagent.Version=1.2.
 - **降级语义**：拉取失败时保留上次成功快照并将该源标记为“监控暂不可用”（degraded），下次成功自动恢复；其他监控源与平台其他功能不受影响。
 - **保留与清理**：已恢复告警保留 `COREOPS_MONITOR_RETENTION_DAYS` 天（默认 7），启动与每日清理，维护操作不写审计。
 
+## M4a 使用说明
+
+### 危险命令规则与二次确认
+
+- **规则管理**：仅平台管理员可访问「设置 → 危险命令规则」（路由 `/settings/danger-rules`）与 `GET/POST /api/danger-rules`、`PUT/DELETE /api/danger-rules/{id}`。字段为名称（非空、≤100 字符、唯一）、匹配正则（非空、≤500 字符、Go RE2 语法，天然拒绝回溯/后向引用）、动作 `block`（阻断）或 `confirm`（需确认）、启用开关、说明（≤500 字符）；最多 200 条启用规则。新增/修改/删除先写 fail-closed 审计（`danger_rule.create/update/delete`），审计失败则回滚。
+- **默认空表**：不预置任何启用规则，未配置规则时终端行为与改造前一致；管理员需按环境自行配置。示例正则：`rm\s+-rf\s+/`（`block`）、`reboot`（`confirm`）、`shutdown`（`confirm`）、`mkfs`（`block`）。
+- **匹配位置与生效**：匹配在**中心终端网关**按行缓冲完成（best-effort），仅处理交互式 Web 终端；规则变更对已打开会话的下一行立即生效，无需重开会话或重启中心。`block` 优先于 `confirm`，同动作多规则命中取创建最早的一条展示。
+- **命中阻断**：不向节点转发回车，网关向 shell 发送 Ctrl-C（`\x03`）清掉当前行，页面提示已被阻断，写审计 `terminal.command_blocked`（detail 不含命令文本）。
+- **二次确认**：命中 `confirm` 时网关扣住回车，浏览器弹出确认框（“执行/取消”）；确认期间普通键盘输入被丢弃（窗口调整仍生效）；30 秒未操作自动按拒绝处理。确认后先写 `terminal.command_confirmed` 审计，写库成功才放行命令，审计失败则按拒绝处理、命令不执行；取消或超时发送 Ctrl-C 清行并写 `terminal.command_rejected`（`reason: canceled|timeout`）。
+- **规则不可用时**：规则加载/编译失败按失败关闭处理——回车被阻止、发送 Ctrl-C，页面显示“危险命令规则暂不可用，输入未执行”提示，会话保持可用不中断。
+
+### 审计查询、导出与验链
+
+- **页面与接口**：「审计日志」页（`/audit`）支持按时间范围（`from`/`to`，RFC3339 半开区间）、动作、用户名、主机筛选与分页；对应 `GET /api/audit/logs`、`GET /api/audit/export?format=jsonl|csv`、`POST /api/audit/verify`。
+- **权限**：查询、导出、验链共用同一判定——平台管理员，或持有全局 `audit:view` allow 且不存在任何 `audit:view` deny 的用户；仅持有主机/业务域/标签范围 `audit:view` 的用户访问返回 403（仍可查看其范围内会话/录像）。规则管理接口非平台管理员返回 403。
+- **导出**：流式输出 JSONL 或 CSV（CSV 含表头 `id,ts,actor_id,actor_username,action,target_type,target_id,detail,prev_hash,hash`），每条记录保留 `prev_hash`/`hash` 供复核；过滤后的导出不保证哈希链连续。导出前先写 `audit.export` 审计（含过滤参数与快照上界 `up_to_id`），审计失败返回 500 且不输出任何数据；导出结果不包含本次 `audit.export` 自身及导出开始后并发写入的记录。
+- **验链**：`POST /api/audit/verify` 重算整条哈希链，返回 `{ok:true}` 或 `{ok:false, message}`（指出第一条损坏记录 id）；验链本身不写审计。
+
+### 上线检查清单
+
+- **单副本部署**：M4a 仅支持中心单副本运行；待确认状态保存在网关内存，中心重启或断线会终止会话。
+- **PostgreSQL 备份与恢复**：定期备份并演练恢复；`audit_logs` 只追加、哈希链需整体保留。
+- **`COREOPS_DATA_DIR` 备份**：包含中心 CA（`ca/`）与本地录像等；更换数据目录等于更换 CA，已注册节点会全部失联。
+- **TLS 与反代/WAF**：生产必须成对配置 `COREOPS_TLS_CERT` / `COREOPS_TLS_KEY` 并前置反向代理/WAF 与限流；中心仅暴露 443。
+- **Cookie 安全**：HTTPS 部署确认 `COREOPS_COOKIE_SECURE=true`（或 `auto` 且反代正确传递 TLS 信息），避免明文传输会话 Cookie。
+- **`COREOPS_SECRET_KEY`**：生成并妥善保管 32 字节密钥（`openssl rand -base64 32` 或 64 位 hex）用于监控源 Token 加密；更换密钥会导致已有 Token 无法解密，需在「监控源」页重新录入 Token，并提前规划轮换流程。
+- **节点 CA/凭据密钥保护**：保护 `COREOPS_DATA_DIR/ca` 下的中心 CA 私钥、节点客户端证书与私钥、注册令牌及主机凭据密文；限制数据目录权限并纳入备份与访问审计。
+- **初始管理员与 LDAP 保底**：`COREOPS_BOOTSTRAP_ADMIN_USER/PASSWORD` 仅在 `users` 表为空时创建初始管理员，上线后及时修改密码；启用 LDAP 时保留本地管理员应急登录通道，避免 LDAP 故障导致无法管理。
+- **按环境配置危险命令规则**：默认无启用规则；上线前由平台管理员按业务环境配置 `block`/`confirm` 规则并验证终端行为与审计记录。
+- **审计与录像保留**：确认任务/备份/监控告警保留期配置及磁盘容量；导出重要审计记录归档留存，定期执行“验链”确认哈希链完整。
+
 ## 环境变量
 
 ### 中心（coreops-server）
@@ -252,6 +284,10 @@ docker run --rm --entrypoint /usr/local/bin/coreops-node `
 - **Zabbix 跳转链接与 API 版本差异**：链接按标准 `<web_url>/tr_events.php?triggerid=...&eventid=...` 生成，不同 Zabbix 版本页面路径可能有差异，需按实际版本核对；`problem.get` 的 `recent`、`item.get` 的 `lastvalue` 亦按标准 API 实现。当前仅用内置假 Zabbix 服务自动化测试，尚未与真实 Zabbix 环境联调验收。
 - **告警恢复时间**：源故障期间发生的告警恢复，会在恢复后的下一轮同步才对账为 `resolved`；若 API 未返回 `r_clock`，`resolved_at` 取该轮对账轮询时间而非真实恢复时间。已恢复告警默认保留 7 天（`COREOPS_MONITOR_RETENTION_DAYS`）。
 - **监控源密钥轮换**：更换 `COREOPS_SECRET_KEY` 会使已有 Token 无法解密，需在「监控源」页面重新录入 Token；未实现多密钥轮换。
+- **危险命令规则仅 best-effort**：按行匹配无法防变量拼接、别名、脚本、base64、heredoc、TUI 程序、非行编辑模式、tab 补全/方向键历史改写等绕过；命中提示与确认弹窗是用户提示与留痕机制，不是防恶意用户手段，有终端授权的用户仍可通过脚本或批量任务操作主机。
+- **危险命令管控仅覆盖交互式终端**：不含批量任务/脚本/文件分发/节点升级；未做内置审批单流程（提交-审批-执行状态机），M4a 仅当前用户在浏览器二次确认，审批流、HA 多副本、节点灰度升级编排与 200 并发压测均未实现（留待 M4b）。
+- **二次确认的边界**：确认期间键盘输入被丢弃；确认放行依赖审计写库成功（fail-closed）；在个别 TUI/非常规 readline 模式下取消发送的 Ctrl-C 可能表现异常。
+- **审计导出与验链规模**：导出流式无行数上限，超大区间耗时较长；验链为同步全表重算，数据量大时接口耗时增加；审计日志无自动保留期清理（沿用现状）。
 - 录像与节点备份落本地磁盘；录像在隧道断开后保留在节点本地并在重连注册后整段重传；长期对象存储不在当前范围内。
 - 冒烟测试每次运行会创建新节点与主机，重复运行会在数据库中累积资源；端到端测试需要本地 PostgreSQL + sshd 或 Docker（或通过环境变量指向可用环境）。
 
