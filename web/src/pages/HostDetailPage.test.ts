@@ -88,8 +88,69 @@ function stubResizeObserver() {
   )
 }
 
-// mockApi 按路径分发详情页所需的 GET 请求
-function mockApi(isAdmin: boolean, grants: unknown[] = []) {
+// 测试用监控响应：单个 ok 源，含 4 个指标（1 个空值）与 1 条带外链告警
+const monitorWithSource = {
+  sources: [
+    {
+      source_id: "s-1",
+      source_name: "主力 Zabbix",
+      zabbix_hostid: "10001",
+      zabbix_host_name: "web-01",
+      status: "ok",
+      last_success_at: "2026-12-15T10:00:00Z",
+      metrics: [
+        { key: "cpu", label: "CPU", value: "42", units: "%", clock: "2026-12-15T10:00:00Z" },
+        { key: "memory", label: "内存", value: "8", units: "GB", clock: "2026-12-15T10:00:00Z" },
+        { key: "disk", label: "磁盘", value: "60", units: "%", clock: "2026-12-15T10:00:00Z" },
+        { key: "uptime", label: "运行时间", value: "", units: "", clock: undefined },
+      ],
+      problems: [
+        {
+          eventid: "e-1",
+          triggerid: "t-1",
+          name: "CPU 使用率过高",
+          severity: 4,
+          status: "problem",
+          started_at: "2026-12-15T09:00:00Z",
+          resolved_at: null,
+          acknowledged: false,
+          link: "http://zabbix.example/tr_events.php?eventid=e-1",
+        },
+      ],
+    },
+  ],
+}
+
+// 测试用降级监控响应：源 degraded 但仍携带旧快照指标与告警
+const monitorDegraded = {
+  sources: [
+    {
+      source_id: "s-1",
+      source_name: "主力 Zabbix",
+      zabbix_hostid: "10001",
+      zabbix_host_name: "web-01",
+      status: "degraded",
+      last_success_at: "2026-12-15T09:00:00Z",
+      metrics: [{ key: "cpu", label: "CPU", value: "77", units: "%", clock: "2026-12-15T09:00:00Z" }],
+      problems: [
+        {
+          eventid: "e-2",
+          triggerid: "t-2",
+          name: "磁盘空间不足",
+          severity: 3,
+          status: "problem",
+          started_at: "2026-12-15T08:00:00Z",
+          resolved_at: null,
+          acknowledged: false,
+          link: "",
+        },
+      ],
+    },
+  ],
+}
+
+// mockApi 按路径分发详情页所需的 GET 请求；monitor 参数可传入监控响应或需要 reject 的错误
+function mockApi(isAdmin: boolean, grants: unknown[] = [], monitor: unknown = { sources: [] }) {
   vi.mocked(api.get).mockImplementation((path: string) => {
     if (path === "/api/me") return Promise.resolve({ id: "u-1", username: "u", display_name: "U", is_platform_admin: isAdmin })
     if (path === "/api/grants") return Promise.resolve(grants)
@@ -97,6 +158,9 @@ function mockApi(isAdmin: boolean, grants: unknown[] = []) {
     if (path === "/api/hosts/h-1/accounts") return Promise.resolve([])
     if (path === "/api/hosts/h-1/assets") return Promise.resolve(assets)
     if (path === "/api/hosts/h-1/node-public-key") return Promise.reject(new ApiError(403))
+    if (path === "/api/hosts/h-1/monitor") {
+      return monitor instanceof Error ? Promise.reject(monitor) : Promise.resolve(monitor)
+    }
     if (path === "/api/cmdb/fields") return Promise.resolve(fields)
     if (path === "/api/nodes" || path === "/api/domains") return Promise.resolve([])
     return Promise.reject(new Error(`unexpected ${path}`))
@@ -159,5 +223,63 @@ describe("HostDetailPage", () => {
 
     const edit = wrapper.find("button.asset-edit")
     expect(edit.attributes("disabled")).toBeUndefined()
+  })
+
+  it("shows monitor metrics and problems", async () => {
+    mockApi(true, [], monitorWithSource)
+    const wrapper = mount(HostDetailPage, { global: { plugins: [ElementPlus] } })
+    await flushPromises()
+
+    const text = wrapper.text()
+    expect(text).toContain("主力 Zabbix")
+    expect(text).toContain("42")
+    expect(text).toContain("运行时间")
+    expect(text).toContain("—")
+    expect(text).toContain("CPU 使用率过高")
+    const link = wrapper.find('a[href="http://zabbix.example/tr_events.php?eventid=e-1"]')
+    expect(link.exists()).toBe(true)
+    expect(link.attributes("target")).toBe("_blank")
+    expect(link.attributes("rel")).toBe("noopener")
+  })
+
+  it("shows degraded monitor without breaking host page", async () => {
+    mockApi(true, [], monitorDegraded)
+    const wrapper = mount(HostDetailPage, { global: { plugins: [ElementPlus] } })
+    await flushPromises()
+
+    const text = wrapper.text()
+    expect(text).toContain("监控暂不可用")
+    expect(text).toContain("部分监控源暂不可用，展示最近一次成功数据")
+    expect(text).toContain("77")
+    expect(text).toContain("磁盘空间不足")
+    expect(text).toContain("web-01")
+  })
+
+  it("monitor 403 shows permission message and other sections still load", async () => {
+    mockApi(true, [], new ApiError(403))
+    const wrapper = mount(HostDetailPage, { global: { plugins: [ElementPlus] } })
+    await flushPromises()
+
+    const text = wrapper.text()
+    expect(text).toContain("无权限查看监控")
+    expect(text).toContain("web-01")
+    expect(text).toContain("A0 → A1")
+  })
+
+  it("monitor generic error shows failure message without breaking host page", async () => {
+    mockApi(true, [], new Error("boom"))
+    const wrapper = mount(HostDetailPage, { global: { plugins: [ElementPlus] } })
+    await flushPromises()
+
+    expect(wrapper.text()).toContain("加载监控信息失败")
+    expect(wrapper.text()).toContain("web-01")
+  })
+
+  it("no mapped source shows empty text", async () => {
+    mockApi(true, [], { sources: [] })
+    const wrapper = mount(HostDetailPage, { global: { plugins: [ElementPlus] } })
+    await flushPromises()
+
+    expect(wrapper.text()).toContain("暂无映射的监控源")
   })
 })

@@ -9,6 +9,8 @@ import FilesPage from "./pages/FilesPage.vue"
 import HostDetailPage from "./pages/HostDetailPage.vue"
 import HostsPage from "./pages/HostsPage.vue"
 import LoginPage from "./pages/LoginPage.vue"
+import MonitorPage from "./pages/MonitorPage.vue"
+import MonitorSourcesPage from "./pages/MonitorSourcesPage.vue"
 import ReplayPage from "./pages/ReplayPage.vue"
 import SessionsPage from "./pages/SessionsPage.vue"
 import TaskDetailPage from "./pages/TaskDetailPage.vue"
@@ -34,6 +36,8 @@ const router = createRouter({
         { path: "tasks", component: TasksPage },
         { path: "tasks/new", component: TaskNewPage },
         { path: "tasks/:id", component: TaskDetailPage },
+        { path: "monitor", component: MonitorPage },
+        { path: "monitor/sources", component: MonitorSourcesPage },
       ],
     },
   ],

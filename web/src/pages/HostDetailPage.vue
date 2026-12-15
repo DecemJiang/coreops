@@ -1,7 +1,7 @@
 <!-- 文件名: HostDetailPage.vue 描述: 主机详情页，展示基础信息、CMDB 资产（编辑/历史/密钥指纹/归档恢复）与账户 作者: 江超欢 创建日期: 2026-12-11 -->
 <script setup lang="ts">
 import { ElMessage } from "element-plus"
-import { onMounted, reactive, ref } from "vue"
+import { computed, onMounted, reactive, ref } from "vue"
 import { useRoute, useRouter } from "vue-router"
 
 import {
@@ -24,6 +24,7 @@ import {
   type Host,
   type HostAccount,
 } from "../api/hosts"
+import { getHostMonitor, type HostMonitor } from "../api/monitor"
 
 // Named 节点/业务域的通用命名结构，仅用于把 ID 渲染成名称
 interface Named {
@@ -99,9 +100,54 @@ const fixedForm = reactive<FixedForm>({
 const customForm = reactive<Record<string, string>>({})
 const hostKeyInput = ref("")
 
+// 监控区块状态：独立于主机/资产/账户加载，失败不影响其他区块
+const monitor = ref<HostMonitor | null>(null)
+const monitorError = ref("")
+const monitorLoading = ref(false)
+// hasDegraded 只要存在降级源就在区块顶部提示展示的是旧快照
+const hasDegraded = computed(() => (monitor.value?.sources ?? []).some((s) => s.status === "degraded"))
+
+// 告警等级文案，对应 Zabbix severity 0–5
+const severityLabels: Record<number, string> = {
+  0: "未分类",
+  1: "信息",
+  2: "警告",
+  3: "一般严重",
+  4: "严重",
+  5: "灾难",
+}
+
 // formatTime 把 RFC3339 时间渲染为本地时间
-function formatTime(value: string): string {
+function formatTime(value?: string | null): string {
   return value ? new Date(value).toLocaleString() : "-"
+}
+
+// monitorStatusLabel 监控源状态到中文文案
+function monitorStatusLabel(status: string): string {
+  if (status === "ok") return "正常"
+  if (status === "degraded") return "监控暂不可用"
+  if (status === "pending") return "未同步"
+  return status
+}
+
+// monitorStatusType 监控源状态到标签颜色
+function monitorStatusType(status: string): "success" | "danger" | "info" {
+  if (status === "ok") return "success"
+  if (status === "degraded") return "danger"
+  return "info"
+}
+
+// severityType 告警等级到标签颜色
+function severityType(value: number): "info" | "warning" | "danger" {
+  if (value >= 4) return "danger"
+  if (value >= 2) return "warning"
+  return "info"
+}
+
+// formatMetric 渲染指标值与单位，空值显示破折号
+function formatMetric(value: string, units: string): string {
+  if (!value) return "—"
+  return units ? `${value} ${units}` : value
 }
 
 // formatValue 把资产变更历史中的值渲染为可读文本，空值显示为（空）
@@ -152,6 +198,19 @@ async function loadAssets() {
     assetError.value = ""
   } catch (err) {
     assetError.value = err instanceof ApiError && err.status === 403 ? "无权限查看资产信息" : "加载资产信息失败"
+  }
+}
+
+// loadMonitor 独立拉取主机监控快照；403 与其余错误只影响监控区块
+async function loadMonitor() {
+  monitorLoading.value = true
+  try {
+    monitor.value = await getHostMonitor(hostId)
+    monitorError.value = ""
+  } catch (err) {
+    monitorError.value = err instanceof ApiError && err.status === 403 ? "无权限查看监控" : "加载监控信息失败"
+  } finally {
+    monitorLoading.value = false
   }
 }
 
@@ -404,6 +463,7 @@ onMounted(async () => {
   void probeManage()
   void loadFields()
   void loadAssets()
+  void loadMonitor()
   await load()
   await loadNames()
 })
@@ -433,6 +493,49 @@ onMounted(async () => {
         <el-descriptions-item label="创建时间">{{ formatTime(host.created_at) }}</el-descriptions-item>
         <el-descriptions-item label="更新时间">{{ formatTime(host.updated_at) }}</el-descriptions-item>
       </el-descriptions>
+    </el-card>
+
+    <el-card v-loading="monitorLoading" class="card monitor-card">
+      <div class="card-header">
+        <span>监控</span>
+      </div>
+      <div v-if="monitorError" class="monitor-error">{{ monitorError }}</div>
+      <template v-else-if="monitor">
+        <el-alert
+          v-if="hasDegraded"
+          class="monitor-degraded"
+          type="warning"
+          show-icon
+          :closable="false"
+          title="部分监控源暂不可用，展示最近一次成功数据"
+        />
+        <div v-if="monitor.sources.length === 0" class="empty">暂无映射的监控源</div>
+        <div v-for="source in monitor.sources" :key="source.source_id" class="monitor-source">
+          <div class="source-header">
+            <span class="source-name">{{ source.source_name }}</span>
+            <el-tag :type="monitorStatusType(source.status)" size="small">{{ monitorStatusLabel(source.status) }}</el-tag>
+            <span class="source-success">最近成功：{{ formatTime(source.last_success_at) }}</span>
+          </div>
+          <div v-if="source.metrics.length" class="metrics">
+            <div v-for="metric in source.metrics" :key="metric.key" class="metric-card">
+              <div class="metric-label">{{ metric.label }}</div>
+              <div class="metric-value">{{ formatMetric(metric.value, metric.units) }}</div>
+            </div>
+          </div>
+          <div v-if="source.problems.length === 0" class="empty">暂无告警</div>
+          <div v-for="problem in source.problems" :key="problem.eventid" class="problem-item">
+            <el-tag :type="severityType(problem.severity)" size="small">
+              {{ problem.severity }} {{ severityLabels[problem.severity] ?? problem.severity }}
+            </el-tag>
+            <el-tag :type="problem.status === 'resolved' ? 'success' : 'danger'" size="small">
+              {{ problem.status === "resolved" ? "已恢复" : "未恢复" }}
+            </el-tag>
+            <span class="problem-name">{{ problem.name }}</span>
+            <span class="problem-started">{{ formatTime(problem.started_at) }}</span>
+            <a v-if="problem.link" :href="problem.link" target="_blank" rel="noopener">在 Zabbix 查看</a>
+          </div>
+        </div>
+      </template>
     </el-card>
 
     <el-card class="card">
@@ -635,5 +738,59 @@ onMounted(async () => {
   display: flex;
   gap: 8px;
   max-width: 720px;
+}
+.monitor-error {
+  color: var(--el-color-danger);
+}
+.monitor-degraded {
+  margin-bottom: 12px;
+}
+.monitor-source + .monitor-source {
+  margin-top: 16px;
+  padding-top: 16px;
+  border-top: 1px solid var(--el-border-color-lighter);
+}
+.source-header {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin-bottom: 12px;
+}
+.source-name {
+  font-weight: 600;
+}
+.source-success {
+  color: var(--el-text-color-secondary);
+}
+.metrics {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(160px, 1fr));
+  gap: 12px;
+  margin-bottom: 12px;
+}
+.metric-card {
+  padding: 10px 12px;
+  border: 1px solid var(--el-border-color-lighter);
+  border-radius: 4px;
+}
+.metric-label {
+  color: var(--el-text-color-secondary);
+  font-size: 13px;
+}
+.metric-value {
+  font-size: 18px;
+  font-weight: 600;
+  margin-top: 4px;
+}
+.problem-item {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 12px;
+  padding: 6px 0;
+  border-bottom: 1px solid var(--el-border-color-lighter);
+}
+.problem-started {
+  color: var(--el-text-color-secondary);
 }
 </style>

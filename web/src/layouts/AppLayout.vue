@@ -37,6 +37,8 @@ async function logout() {
         <router-link to="/hosts">主机</router-link>
         <router-link to="/sessions">会话录像</router-link>
         <router-link to="/tasks">批量任务</router-link>
+        <router-link to="/monitor">监控告警</router-link>
+        <router-link to="/monitor/sources">监控源</router-link>
       </nav>
       <div class="user">
         <span v-if="me">{{ me.display_name || me.username }}</span>
