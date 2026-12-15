@@ -420,6 +420,11 @@ func (h *Inventory) putHostKey(w http.ResponseWriter, r *http.Request) {
 	if !decodeJSON(w, r, &req) {
 		return
 	}
+	// 格式错误在审计与落库前返回 400
+	if err := inventory.ValidateHostKeyFingerprint(req.Fingerprint); err != nil {
+		writeInventoryErr(w, err)
+		return
+	}
 	existing, err := h.store.GetHost(r.Context(), id)
 	if err != nil {
 		writeInventoryErr(w, err)

@@ -117,6 +117,8 @@ type Store interface {
 	RestoreHost(ctx context.Context, id uuid.UUID) error
 	// SetHostKey 设置或清除主机 SSH 主机密钥指纹，空串表示清除
 	SetHostKey(ctx context.Context, id uuid.UUID, fingerprint string) error
+	// PinHostKey 仅在主机指纹为空时写入观察值（TOFU），已有值时不覆盖且不报错
+	PinHostKey(ctx context.Context, id uuid.UUID, fingerprint string) error
 	// UpsertHostAccount 写入或覆盖主机账户
 	UpsertHostAccount(ctx context.Context, a HostAccount) error
 	// ListHostAccounts 列出主机账户；不返回凭据密文以外的敏感字段

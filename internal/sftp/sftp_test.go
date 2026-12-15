@@ -120,8 +120,8 @@ type stubHosts struct {
 	setKeyErr error
 }
 
-// SetHostKey 记录 TOFU 写回的指纹；setKeyErr 非空时模拟写库失败
-func (s *stubHosts) SetHostKey(_ context.Context, _ uuid.UUID, fingerprint string) error {
+// PinHostKey 记录 TOFU 写回的指纹；setKeyErr 非空时模拟写库失败
+func (s *stubHosts) PinHostKey(_ context.Context, _ uuid.UUID, fingerprint string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.setKeyErr != nil {
@@ -171,6 +171,38 @@ func (stubAuditor) Log(context.Context, audit.Entry) error {
 	return nil
 }
 
+// recordingAuditor 记录审计条目，failAction 命中时返回错误
+type recordingAuditor struct {
+	mu         sync.Mutex
+	entries    []audit.Entry
+	failAction string
+}
+
+// Log 记录审计条目；failAction 命中时模拟审计失败
+func (a *recordingAuditor) Log(_ context.Context, e audit.Entry) error {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.failAction != "" && e.Action == a.failAction {
+		return errors.New("audit down")
+	}
+	a.entries = append(a.entries, e)
+	return nil
+}
+
+// entryForAction 返回最近一条指定动作的审计条目
+func (a *recordingAuditor) entryForAction(action string) (audit.Entry, bool) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	var found audit.Entry
+	ok := false
+	for _, e := range a.entries {
+		if e.Action == action {
+			found, ok = e, true
+		}
+	}
+	return found, ok
+}
+
 // TestDownloadStopsAtActualSizeLimit 验证节点 Size 偏小时仍按实际字节停在注入的上限并关闭会话
 func TestDownloadStopsAtActualSizeLimit(t *testing.T) {
 	peer := &streamPeer{}
@@ -205,11 +237,12 @@ func TestDownloadStopsAtActualSizeLimit(t *testing.T) {
 
 // TestSFTPOpenSendsAndPinsHostKey 校验 sftp_open 下发固定指纹；空指纹时按 TOFU 回写观察值
 func TestSFTPOpenSendsAndPinsHostKey(t *testing.T) {
-	// 已固定指纹：下发 host_key_fp 且不回写
+	// 已固定指纹：下发 host_key_fp 且不回写、不写 host.host_key 审计
 	peer := &streamPeer{}
 	host := inventory.Host{ID: uuid.New(), NodeID: uuid.New(), Address: "127.0.0.1", Port: 22, SSHHostKey: "SHA256:pinned"}
 	hosts := &stubHosts{host: host, account: inventory.HostAccount{HostID: host.ID, Alias: "app", Username: "tester"}}
-	svc := NewService(hosts, stubPeers{peer: peer}, stubAuditor{},
+	pinnedAuditor := &recordingAuditor{}
+	svc := NewService(hosts, stubPeers{peer: peer}, pinnedAuditor,
 		func(context.Context) (auth.User, bool) {
 			return auth.User{ID: uuid.New(), IsPlatformAdmin: true}, true
 		})
@@ -227,12 +260,16 @@ func TestSFTPOpenSendsAndPinsHostKey(t *testing.T) {
 	if writes := hosts.keyWrites(); len(writes) != 0 {
 		t.Fatalf("已固定指纹不应回写，实际写入 %v", writes)
 	}
+	if _, ok := pinnedAuditor.entryForAction("host.host_key"); ok {
+		t.Fatal("已固定指纹不应写 host.host_key 审计")
+	}
 
-	// 指纹为空：回写 observed_host_key；写库失败不影响操作
+	// 指纹为空：先写源为 tofu 的审计（actor 为空）再回写 observed_host_key
 	emptyHost := inventory.Host{ID: uuid.New(), NodeID: uuid.New(), Address: "127.0.0.1", Port: 22}
 	peer2 := &streamPeer{openedHostKey: "SHA256:observed"}
 	hosts2 := &stubHosts{host: emptyHost, account: inventory.HostAccount{HostID: emptyHost.ID, Alias: "app", Username: "tester"}}
-	svc2 := NewService(hosts2, stubPeers{peer: peer2}, stubAuditor{},
+	auditor2 := &recordingAuditor{}
+	svc2 := NewService(hosts2, stubPeers{peer: peer2}, auditor2,
 		func(context.Context) (auth.User, bool) {
 			return auth.User{ID: uuid.New(), IsPlatformAdmin: true}, true
 		})
@@ -247,10 +284,41 @@ func TestSFTPOpenSendsAndPinsHostKey(t *testing.T) {
 	if writes := hosts2.keyWrites(); len(writes) != 1 || writes[0] != "SHA256:observed" {
 		t.Fatalf("TOFU 回写 = %v, 期望 [SHA256:observed]", writes)
 	}
+	entry, ok := auditor2.entryForAction("host.host_key")
+	if !ok {
+		t.Fatal("TOFU 回写未写 host.host_key 审计")
+	}
+	if entry.ActorID != nil || entry.TargetType != "host" || entry.TargetID != emptyHost.ID.String() {
+		t.Fatalf("TOFU 审计条目 = %+v", entry)
+	}
+	detail, ok := entry.Detail.(map[string]any)
+	if !ok || detail["fingerprint"] != "SHA256:observed" || detail["source"] != "tofu" {
+		t.Fatalf("TOFU 审计 detail = %+v", entry.Detail)
+	}
+
+	// 审计失败跳过回写（fail-closed），但不影响 SFTP 操作
+	peerAuditFail := &streamPeer{openedHostKey: "SHA256:observed"}
+	hostsAuditFail := &stubHosts{host: emptyHost, account: inventory.HostAccount{HostID: emptyHost.ID, Alias: "app", Username: "tester"}}
+	auditFail := &recordingAuditor{failAction: "host.host_key"}
+	svcAuditFail := NewService(hostsAuditFail, stubPeers{peer: peerAuditFail}, auditFail,
+		func(context.Context) (auth.User, bool) {
+			return auth.User{ID: uuid.New(), IsPlatformAdmin: true}, true
+		})
+	reqAuditFail := httptest.NewRequest(http.MethodGet,
+		"/api/hosts/"+emptyHost.ID.String()+"/sftp/list?account=app&path=/", nil)
+	reqAuditFail.SetPathValue("id", emptyHost.ID.String())
+	recAuditFail := httptest.NewRecorder()
+	svcAuditFail.List(recAuditFail, reqAuditFail)
+	if recAuditFail.Code != http.StatusOK {
+		t.Fatalf("审计失败不应影响会话，状态码 = %d，响应 %s", recAuditFail.Code, recAuditFail.Body.String())
+	}
+	if writes := hostsAuditFail.keyWrites(); len(writes) != 0 {
+		t.Fatalf("审计失败不应回写，实际写入 %v", writes)
+	}
 
 	peer3 := &streamPeer{openedHostKey: "SHA256:observed"}
 	hosts3 := &stubHosts{host: emptyHost, account: inventory.HostAccount{HostID: emptyHost.ID, Alias: "app", Username: "tester"}, setKeyErr: errors.New("db down")}
-	svc3 := NewService(hosts3, stubPeers{peer: peer3}, stubAuditor{},
+	svc3 := NewService(hosts3, stubPeers{peer: peer3}, &recordingAuditor{},
 		func(context.Context) (auth.User, bool) {
 			return auth.User{ID: uuid.New(), IsPlatformAdmin: true}, true
 		})

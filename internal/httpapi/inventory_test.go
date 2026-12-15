@@ -86,6 +86,9 @@ func (stubInventoryStore) UpsertHost(_ context.Context, h inventory.Host) (inven
 // SetHostKey 返回成功
 func (stubInventoryStore) SetHostKey(context.Context, uuid.UUID, string) error { return nil }
 
+// PinHostKey 返回成功
+func (stubInventoryStore) PinHostKey(context.Context, uuid.UUID, string) error { return nil }
+
 // ArchiveHost 返回成功
 func (stubInventoryStore) ArchiveHost(context.Context, uuid.UUID) error { return nil }
 
@@ -738,11 +741,12 @@ func doMultipart(h http.Handler, path string, cookie *http.Cookie, field, filena
 	return rec
 }
 
-// TestPutHostKeySetsClearsAndAudits 集成：管理员设置/清除主机指纹，校验范围权限与 host.host_key 审计
+// TestPutHostKeySetsClearsAndAudits 集成：管理员设置/清除主机指纹，校验范围权限、格式与 host.host_key 审计
 func TestPutHostKeySetsClearsAndAudits(t *testing.T) {
 	ctx, pool := integrationPool(t)
 	store := inventory.NewPGStore(pool)
 	suffix := fmt.Sprintf("%d", time.Now().UnixNano())
+	validFP := "SHA256:" + strings.Repeat("A", 43)
 	site, err := store.CreateSite(ctx, "指纹测试站点-"+suffix, "")
 	if err != nil {
 		t.Fatal(err)
@@ -769,7 +773,7 @@ func TestPutHostKeySetsClearsAndAudits(t *testing.T) {
 
 	deniedID := insertTestUser(t, pool, false)
 	rec := doJSON(mux, http.MethodPut, "/api/hosts/"+host.ID.String()+"/host-key",
-		newTestSession(t, sessions, deniedID), `{"fingerprint":"SHA256:pin"}`)
+		newTestSession(t, sessions, deniedID), fmt.Sprintf(`{"fingerprint":%q}`, validFP))
 	if rec.Code != http.StatusForbidden {
 		t.Fatalf("无授权用户状态码 = %d, 期望 403，响应 %s", rec.Code, rec.Body.String())
 	}
@@ -777,7 +781,7 @@ func TestPutHostKeySetsClearsAndAudits(t *testing.T) {
 	adminID := insertTestUser(t, pool, true)
 	adminCookie := newTestSession(t, sessions, adminID)
 	rec = doJSON(mux, http.MethodPut, "/api/hosts/"+host.ID.String()+"/host-key", adminCookie,
-		`{"fingerprint":"SHA256:pin"}`)
+		fmt.Sprintf(`{"fingerprint":%q}`, validFP))
 	if rec.Code != http.StatusNoContent {
 		t.Fatalf("设置指纹状态码 = %d, 期望 204，响应 %s", rec.Code, rec.Body.String())
 	}
@@ -785,8 +789,8 @@ func TestPutHostKeySetsClearsAndAudits(t *testing.T) {
 	if err := pool.QueryRow(ctx, `select ssh_host_key from hosts where id = $1`, host.ID).Scan(&got); err != nil {
 		t.Fatal(err)
 	}
-	if got != "SHA256:pin" {
-		t.Fatalf("ssh_host_key = %q, 期望 SHA256:pin", got)
+	if got != validFP {
+		t.Fatalf("ssh_host_key = %q, 期望 %q", got, validFP)
 	}
 	var detail string
 	if err := pool.QueryRow(ctx,
@@ -794,8 +798,24 @@ func TestPutHostKeySetsClearsAndAudits(t *testing.T) {
 		host.ID.String()).Scan(&detail); err != nil {
 		t.Fatal(err)
 	}
-	if detail != `{"fingerprint": "SHA256:pin"}` && detail != `{"fingerprint":"SHA256:pin"}` {
+	if detail != fmt.Sprintf(`{"fingerprint": "%s"}`, validFP) && detail != fmt.Sprintf(`{"fingerprint":"%s"}`, validFP) {
 		t.Fatalf("审计 detail = %s, 只应包含 fingerprint", detail)
+	}
+
+	// 非法格式返回 400，不写审计也不改库
+	rec = doJSON(mux, http.MethodPut, "/api/hosts/"+host.ID.String()+"/host-key", adminCookie,
+		`{"fingerprint":"SHA256:short"}`)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("非法指纹状态码 = %d, 期望 400，响应 %s", rec.Code, rec.Body.String())
+	}
+	var n int
+	if err := pool.QueryRow(ctx,
+		`select count(*) from audit_logs where action = 'host.host_key' and target_id = $1`,
+		host.ID.String()).Scan(&n); err != nil {
+		t.Fatal(err)
+	}
+	if n != 1 {
+		t.Fatalf("非法指纹不应写审计，host.host_key 条数 = %d, 期望 1", n)
 	}
 
 	rec = doJSON(mux, http.MethodPut, "/api/hosts/"+host.ID.String()+"/host-key", adminCookie,
@@ -809,7 +829,6 @@ func TestPutHostKeySetsClearsAndAudits(t *testing.T) {
 	if got != "" {
 		t.Fatalf("清除后 ssh_host_key = %q, 期望为空", got)
 	}
-	var n int
 	if err := pool.QueryRow(ctx,
 		`select count(*) from audit_logs where action = 'host.host_key' and target_id = $1`,
 		host.ID.String()).Scan(&n); err != nil {
@@ -817,6 +836,21 @@ func TestPutHostKeySetsClearsAndAudits(t *testing.T) {
 	}
 	if n != 2 {
 		t.Fatalf("host.host_key 审计条数 = %d, 期望 2", n)
+	}
+
+	// PinHostKey 条件更新：空值时固定；已有值时并发写不覆盖且不报错
+	if err := store.PinHostKey(ctx, host.ID, validFP); err != nil {
+		t.Fatalf("PinHostKey 空值固定: %v", err)
+	}
+	otherFP := "SHA256:" + strings.Repeat("B", 43)
+	if err := store.PinHostKey(ctx, host.ID, otherFP); err != nil {
+		t.Fatalf("PinHostKey 已有值不应报错: %v", err)
+	}
+	if err := pool.QueryRow(ctx, `select ssh_host_key from hosts where id = $1`, host.ID).Scan(&got); err != nil {
+		t.Fatal(err)
+	}
+	if got != validFP {
+		t.Fatalf("PinHostKey 覆盖了已有指纹: got %q, 期望 %q", got, validFP)
 	}
 }
 

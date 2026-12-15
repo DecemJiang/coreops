@@ -59,8 +59,8 @@ type HostStore interface {
 	GetHost(ctx context.Context, id uuid.UUID) (inventory.Host, error)
 	GetHostAccount(ctx context.Context, hostID uuid.UUID, alias string) (inventory.HostAccount, error)
 	ListGrantsForUser(ctx context.Context, userID uuid.UUID) ([]rbac.Grant, error)
-	// SetHostKey 主机未固定指纹时写入观察值（TOFU）
-	SetHostKey(ctx context.Context, hostID uuid.UUID, fingerprint string) error
+	// PinHostKey 主机未固定指纹时写入观察值（TOFU，条件更新不覆盖已有值）
+	PinHostKey(ctx context.Context, hostID uuid.UUID, fingerprint string) error
 }
 
 // SessionStore 终端会话元信息落库
@@ -241,10 +241,18 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if host.SSHHostKey == "" {
-		// 首次连接（TOFU）回写观察到的指纹；失败只记日志，不影响已建立的会话
+		// 首次连接（TOFU）回写观察到的指纹；审计失败则跳过写入（fail-closed），均不影响会话
 		var openedPayload tunnel.TerminalOpenedPayload
 		if err := json.Unmarshal(opened.Payload, &openedPayload); err == nil && openedPayload.ObservedHostKey != "" {
-			if err := g.hosts.SetHostKey(r.Context(), host.ID, openedPayload.ObservedHostKey); err != nil {
+			fp := openedPayload.ObservedHostKey
+			if err := g.auditor.Log(r.Context(), audit.Entry{
+				Action:     "host.host_key",
+				TargetType: "host",
+				TargetID:   host.ID.String(),
+				Detail:     map[string]any{"fingerprint": fp, "source": "tofu"},
+			}); err != nil {
+				log.Printf("终端网关主机 %s 指纹审计失败，跳过回写: %v", host.ID, err)
+			} else if err := g.hosts.PinHostKey(r.Context(), host.ID, fp); err != nil {
 				log.Printf("终端网关回写主机 %s 密钥指纹失败: %v", host.ID, err)
 			}
 		}

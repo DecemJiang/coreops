@@ -93,6 +93,9 @@ func (s *stubStore) RestoreHost(context.Context, uuid.UUID) error { return nil }
 // SetHostKey 设置主机密钥指纹
 func (s *stubStore) SetHostKey(context.Context, uuid.UUID, string) error { return nil }
 
+// PinHostKey 固定主机密钥指纹
+func (s *stubStore) PinHostKey(context.Context, uuid.UUID, string) error { return nil }
+
 // UpsertHostAccount 记录账户
 func (s *stubStore) UpsertHostAccount(context.Context, HostAccount) error { return nil }
 
@@ -274,4 +277,28 @@ func containsHost(hosts []Host, id uuid.UUID) bool {
 		}
 	}
 	return false
+}
+
+// TestSetHostKeyValidatesFingerprint 校验非空指纹必须为 SHA256:<43 位 base64>，空串允许清除
+func TestSetHostKeyValidatesFingerprint(t *testing.T) {
+	svc := NewService(&stubStore{})
+	id := uuid.New()
+	bad := []string{
+		"SHA256:short",
+		"SHA256:" + strings.Repeat("A", 42),
+		"SHA256:" + strings.Repeat("A", 44),
+		"MD5:" + strings.Repeat("A", 43),
+		"SHA256:" + strings.Repeat("-", 43),
+	}
+	for _, fp := range bad {
+		if err := svc.SetHostKey(context.Background(), id, fp); !errors.Is(err, ErrInvalid) {
+			t.Fatalf("SetHostKey(%q) err = %v, 期望 ErrInvalid", fp, err)
+		}
+	}
+	if err := svc.SetHostKey(context.Background(), id, "SHA256:"+strings.Repeat("A", 43)); err != nil {
+		t.Fatalf("合法指纹应通过: %v", err)
+	}
+	if err := svc.SetHostKey(context.Background(), id, ""); err != nil {
+		t.Fatalf("空指纹应允许清除: %v", err)
+	}
 }

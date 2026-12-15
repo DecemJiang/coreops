@@ -77,10 +77,41 @@ func (s *Service) ListHosts(ctx context.Context, f HostFilter) ([]Host, error) {
 	return hosts, nil
 }
 
-// SetHostKey 设置或清除主机 SSH 主机密钥指纹，空串表示清除
+// ValidateHostKeyFingerprint 校验主机密钥指纹格式：空串表示清除，非空须为 SHA256:<43 位 base64>
+func ValidateHostKeyFingerprint(fingerprint string) error {
+	if fingerprint == "" {
+		return nil
+	}
+	if !strings.HasPrefix(fingerprint, "SHA256:") {
+		return fmt.Errorf("%w: 主机密钥指纹须以 SHA256: 开头", ErrInvalid)
+	}
+	rest := strings.TrimPrefix(fingerprint, "SHA256:")
+	if len(rest) != 43 {
+		return fmt.Errorf("%w: 主机密钥指纹须为 SHA256:<43 位 base64>", ErrInvalid)
+	}
+	for _, c := range rest {
+		if !(c >= 'A' && c <= 'Z' || c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '+' || c == '/') {
+			return fmt.Errorf("%w: 主机密钥指纹含非法字符", ErrInvalid)
+		}
+	}
+	return nil
+}
+
+// SetHostKey 校验并设置或清除主机 SSH 主机密钥指纹，空串表示清除
 func (s *Service) SetHostKey(ctx context.Context, id uuid.UUID, fingerprint string) error {
+	if err := ValidateHostKeyFingerprint(fingerprint); err != nil {
+		return err
+	}
 	if err := s.store.SetHostKey(ctx, id, fingerprint); err != nil {
 		return fmt.Errorf("设置主机密钥指纹: %w", err)
+	}
+	return nil
+}
+
+// PinHostKey 仅在主机指纹为空时写入观察值（TOFU）
+func (s *Service) PinHostKey(ctx context.Context, id uuid.UUID, fingerprint string) error {
+	if err := s.store.PinHostKey(ctx, id, fingerprint); err != nil {
+		return fmt.Errorf("固定主机密钥指纹: %w", err)
 	}
 	return nil
 }

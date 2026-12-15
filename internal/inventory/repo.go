@@ -291,6 +291,17 @@ func (s *PGStore) SetHostKey(ctx context.Context, id uuid.UUID, fingerprint stri
 	return nil
 }
 
+// PinHostKey 仅在 ssh_host_key 为空时写入指纹（TOFU）；已有值或主机不存在均返回 nil
+func (s *PGStore) PinHostKey(ctx context.Context, id uuid.UUID, fingerprint string) error {
+	if _, err := s.pool.Exec(ctx,
+		`update hosts set ssh_host_key = $2, updated_at = now() where id = $1 and ssh_host_key = ''`,
+		id, fingerprint,
+	); err != nil {
+		return fmt.Errorf("固定主机密钥指纹: %w", err)
+	}
+	return nil
+}
+
 // UpsertHostAccount 写入或覆盖主机账户，凭据只保存密文
 func (s *PGStore) UpsertHostAccount(ctx context.Context, a HostAccount) error {
 	_, err := s.pool.Exec(ctx,

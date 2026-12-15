@@ -183,8 +183,8 @@ func (f fakeSFTPStore) ListGrantsForUser(context.Context, uuid.UUID) ([]rbac.Gra
 	return f.grants, nil
 }
 
-// SetHostKey 忽略 TOFU 写回
-func (f *fakeSFTPStore) SetHostKey(context.Context, uuid.UUID, string) error { return nil }
+// PinHostKey 忽略 TOFU 写回
+func (f *fakeSFTPStore) PinHostKey(context.Context, uuid.UUID, string) error { return nil }
 
 // fakeSFTPAuditor 记录审计条目
 type fakeSFTPAuditor struct {

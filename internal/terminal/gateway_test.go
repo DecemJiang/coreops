@@ -40,8 +40,8 @@ type fakeHostStore struct {
 	setKeyErr error
 }
 
-// SetHostKey 记录 TOFU 写回的指纹；setKeyErr 非空时模拟写库失败
-func (f *fakeHostStore) SetHostKey(_ context.Context, _ uuid.UUID, fingerprint string) error {
+// PinHostKey 记录 TOFU 写回的指纹；setKeyErr 非空时模拟写库失败
+func (f *fakeHostStore) PinHostKey(_ context.Context, _ uuid.UUID, fingerprint string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if f.setKeyErr != nil {
@@ -218,14 +218,33 @@ func (f *fakeSessions) finishedSnapshot() []finishRecord {
 type fakeAuditor struct {
 	mu      sync.Mutex
 	entries []audit.Entry
+	// failAction 非空时指定动作的审计写入返回错误
+	failAction string
 }
 
-// Log 记录审计条目
+// Log 记录审计条目；failAction 命中时返回错误
 func (f *fakeAuditor) Log(_ context.Context, e audit.Entry) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.failAction != "" && e.Action == f.failAction {
+		return errors.New("audit down")
+	}
 	f.entries = append(f.entries, e)
 	return nil
+}
+
+// entryForAction 返回最近一条指定动作的审计条目
+func (f *fakeAuditor) entryForAction(action string) (audit.Entry, bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	var found audit.Entry
+	ok := false
+	for _, e := range f.entries {
+		if e.Action == action {
+			found, ok = e, true
+		}
+	}
+	return found, ok
 }
 
 // countAction 统计指定动作的审计条数
@@ -440,6 +459,9 @@ func TestTerminalOpenSendsPinnedHostKey(t *testing.T) {
 	if writes := env.hosts.keyWrites(); len(writes) != 0 {
 		t.Fatalf("已固定指纹不应回写，实际写入 %v", writes)
 	}
+	if n := env.auditor.countAction("host.host_key"); n != 0 {
+		t.Fatalf("已固定指纹不应写 host.host_key 审计，实际 %d 条", n)
+	}
 }
 
 // TestTerminalOpenWritesObservedHostKey 校验主机指纹为空时按 TOFU 回写观察值；写库失败不影响会话
@@ -450,6 +472,29 @@ func TestTerminalOpenWritesObservedHostKey(t *testing.T) {
 
 	if writes := env.hosts.keyWrites(); len(writes) != 1 || writes[0] != "SHA256:observed" {
 		t.Fatalf("TOFU 回写 = %v, 期望 [SHA256:observed]", writes)
+	}
+	entry, ok := env.auditor.entryForAction("host.host_key")
+	if !ok {
+		t.Fatal("TOFU 回写未写 host.host_key 审计")
+	}
+	if entry.ActorID != nil || entry.TargetType != "host" || entry.TargetID != env.hostID.String() {
+		t.Fatalf("TOFU 审计条目 = %+v", entry)
+	}
+	detail, ok := entry.Detail.(map[string]any)
+	if !ok || detail["fingerprint"] != "SHA256:observed" || detail["source"] != "tofu" {
+		t.Fatalf("TOFU 审计 detail = %+v", entry.Detail)
+	}
+
+	// 审计失败则跳过回写（fail-closed），但不影响终端会话建立
+	auditFailEnv := newTestEnv(t, true)
+	auditFailEnv.auditor.failAction = "host.host_key"
+	auditFailEnv.peer.openedHostKey = "SHA256:observed"
+	_ = auditFailEnv.dial(t, "")
+	if writes := auditFailEnv.hosts.keyWrites(); len(writes) != 0 {
+		t.Fatalf("审计失败不应回写，实际写入 %v", writes)
+	}
+	if n := auditFailEnv.sessions.startedCount(); n != 1 {
+		t.Fatalf("审计失败不应影响会话，创建了 %d 条", n)
 	}
 
 	// 写库失败只记录日志，不影响终端会话建立
