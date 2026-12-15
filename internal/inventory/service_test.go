@@ -11,7 +11,6 @@ import (
 	"os"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/google/uuid"
 
@@ -216,7 +215,7 @@ func TestListHostsFiltersByTagAndQuery(t *testing.T) {
 
 	store := NewPGStore(pool)
 	svc := NewService(store)
-	suffix := fmt.Sprintf("%d", time.Now().UnixNano())
+	suffix := fmt.Sprintf("%s", uuid.NewString())
 
 	site, err := store.CreateSite(ctx, "站点-"+suffix, "")
 	if err != nil {
@@ -287,7 +286,7 @@ func TestHostSearchCombinesFilters(t *testing.T) {
 
 	store := NewPGStore(pool)
 	svc := NewService(store)
-	suffix := fmt.Sprintf("%d", time.Now().UnixNano())
+	suffix := fmt.Sprintf("%s", uuid.NewString())
 
 	site, err := store.CreateSite(ctx, "检索测试站点-"+suffix, "")
 	if err != nil {

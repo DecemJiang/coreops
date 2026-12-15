@@ -31,7 +31,7 @@ func TestSessionRoundTripAndExpiry(t *testing.T) {
 	defer pool.Close()
 
 	// 直接插入测试用户，保持唯一用户名避免重复运行冲突
-	username := fmt.Sprintf("sess-test-%d", time.Now().UnixNano())
+	username := fmt.Sprintf("sess-test-%s", uuid.NewString())
 	var userID uuid.UUID
 	if err := pool.QueryRow(ctx,
 		`insert into users (username, display_name, source) values ($1, $2, 'local') returning id`,

@@ -10,7 +10,6 @@ import (
 	"fmt"
 	"os"
 	"testing"
-	"time"
 
 	"github.com/google/uuid"
 
@@ -107,7 +106,7 @@ func TestLDAPUserStoreUpsertIsIdempotent(t *testing.T) {
 	}
 	defer pool.Close()
 
-	username := fmt.Sprintf("ldap-test-%d", time.Now().UnixNano())
+	username := fmt.Sprintf("ldap-test-%s", uuid.NewString())
 	t.Cleanup(func() {
 		pool.Exec(context.Background(), `delete from users where username = $1`, username)
 	})
@@ -156,7 +155,7 @@ func TestLDAPUserStoreRejectsLocalUser(t *testing.T) {
 	}
 	defer pool.Close()
 
-	username := fmt.Sprintf("ldap-conflict-%d", time.Now().UnixNano())
+	username := fmt.Sprintf("ldap-conflict-%s", uuid.NewString())
 	if _, err := pool.Exec(ctx,
 		`insert into users (username, display_name, source) values ($1, $2, 'local')`,
 		username, "本地用户",

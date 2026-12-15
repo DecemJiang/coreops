@@ -322,7 +322,7 @@ func insertTunnelTestNode(t *testing.T) (context.Context, *pgxpool.Pool, uuid.UU
 		t.Fatal(err)
 	}
 
-	suffix := fmt.Sprintf("%d", time.Now().UnixNano())
+	suffix := fmt.Sprintf("%s", uuid.NewString())
 	var siteID uuid.UUID
 	if err := pool.QueryRow(ctx,
 		`insert into sites (name) values ($1) returning id`, "隧道站点-"+suffix,

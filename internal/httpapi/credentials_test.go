@@ -47,7 +47,7 @@ func TestCredentialRoutesRequireAuth(t *testing.T) {
 func TestCredentialEndpointStoresCiphertextOnly(t *testing.T) {
 	ctx, pool := integrationPool(t)
 	store := inventory.NewPGStore(pool)
-	suffix := fmt.Sprintf("%d", time.Now().UnixNano())
+	suffix := fmt.Sprintf("%s", uuid.NewString())
 
 	site, err := store.CreateSite(ctx, "凭据测试站点-"+suffix, "")
 	if err != nil {
@@ -144,7 +144,7 @@ func TestCredentialEndpointStoresCiphertextOnly(t *testing.T) {
 func TestCredentialWritesRequireInventoryManage(t *testing.T) {
 	ctx, pool := integrationPool(t)
 	store := inventory.NewPGStore(pool)
-	suffix := fmt.Sprintf("%d", time.Now().UnixNano())
+	suffix := fmt.Sprintf("%s", uuid.NewString())
 
 	site, err := store.CreateSite(ctx, "凭据鉴权站点-"+suffix, "")
 	if err != nil {
@@ -188,7 +188,7 @@ func TestCredentialWritesRequireInventoryManage(t *testing.T) {
 func TestAccountBodyRejectsOversizedAndInvalid(t *testing.T) {
 	ctx, pool := integrationPool(t)
 	store := inventory.NewPGStore(pool)
-	suffix := fmt.Sprintf("%d", time.Now().UnixNano())
+	suffix := fmt.Sprintf("%s", uuid.NewString())
 
 	site, err := store.CreateSite(ctx, "账户校验站点-"+suffix, "")
 	if err != nil {
@@ -262,7 +262,7 @@ func TestAccountBodyRejectsOversizedAndInvalid(t *testing.T) {
 func TestNodePublicKeyNotFoundWithoutKey(t *testing.T) {
 	ctx, pool := integrationPool(t)
 	store := inventory.NewPGStore(pool)
-	suffix := fmt.Sprintf("%d", time.Now().UnixNano())
+	suffix := fmt.Sprintf("%s", uuid.NewString())
 
 	site, err := store.CreateSite(ctx, "无公钥站点-"+suffix, "")
 	if err != nil {

@@ -24,7 +24,7 @@ import (
 func TestRecordingEndpointAuthorization(t *testing.T) {
 	ctx, pool := integrationPool(t)
 	store := inventory.NewPGStore(pool)
-	suffix := fmt.Sprintf("%d", time.Now().UnixNano())
+	suffix := fmt.Sprintf("%s", uuid.NewString())
 
 	site, err := store.CreateSite(ctx, "录像站点-"+suffix, "")
 	if err != nil {
@@ -119,7 +119,7 @@ func TestRecordingEndpointAuthorization(t *testing.T) {
 func TestScopedAuditViewListsOnlyScopedHosts(t *testing.T) {
 	ctx, pool := integrationPool(t)
 	store := inventory.NewPGStore(pool)
-	suffix := fmt.Sprintf("%d", time.Now().UnixNano())
+	suffix := fmt.Sprintf("%s", uuid.NewString())
 
 	site, err := store.CreateSite(ctx, "范围审计站点-"+suffix, "")
 	if err != nil {
@@ -214,7 +214,7 @@ func TestScopedAuditViewListsOnlyScopedHosts(t *testing.T) {
 func TestScopedAuditViewByTagAndDomain(t *testing.T) {
 	ctx, pool := integrationPool(t)
 	store := inventory.NewPGStore(pool)
-	suffix := fmt.Sprintf("%d", time.Now().UnixNano())
+	suffix := fmt.Sprintf("%s", uuid.NewString())
 
 	site, err := store.CreateSite(ctx, "标签审计站点-"+suffix, "")
 	if err != nil {

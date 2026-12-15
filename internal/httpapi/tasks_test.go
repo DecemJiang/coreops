@@ -44,7 +44,7 @@ func newTaskTestFixture(t *testing.T, hostCount int) *taskTestFixture {
 	t.Helper()
 	ctx, pool := integrationPool(t)
 	inv := inventory.NewPGStore(pool)
-	suffix := fmt.Sprintf("%d", time.Now().UnixNano())
+	suffix := fmt.Sprintf("%s", uuid.NewString())
 	site, err := inv.CreateSite(ctx, "task-site-"+suffix, "")
 	if err != nil {
 		t.Fatal(err)
@@ -255,7 +255,7 @@ func TestCreateTaskExpansionExcludesArchivedHost(t *testing.T) {
 	f.addAccount(t, h1, "root")
 	f.addAccount(t, h2, "root")
 	// 使用唯一标签，避免共享测试库中其他主机的 env=prod 混入展开结果
-	tag := fmt.Sprintf("tasktest=%d", time.Now().UnixNano())
+	tag := fmt.Sprintf("tasktest=%s", uuid.NewString())
 	if _, err := f.pool.Exec(f.ctx,
 		`update hosts set tags = jsonb_build_object(split_part($3, '=', 1), split_part($3, '=', 2)) where id in ($1,$2)`,
 		h1, h2, tag); err != nil {
@@ -431,7 +431,7 @@ func TestTaskOutputForbiddenForUnrelatedUser(t *testing.T) {
 		f.pool.Exec(context.Background(), `delete from tasks where created_by = $1`, creatorID)
 	})
 	// 仅授予对别的主机范围的 audit:view，不应覆盖本任务
-	otherHost := insertTestHost(t, f.pool, f.nodeID, nil, fmt.Sprintf("%d", time.Now().UnixNano()))
+	otherHost := insertTestHost(t, f.pool, f.nodeID, nil, fmt.Sprintf("%s", uuid.NewString()))
 	insertTestGrant(t, f.pool, otherID, []rbac.Action{rbac.ActionAuditView}, "host", []uuid.UUID{otherHost})
 	taskID := f.createTaskDirect(t, creatorID, []task.Target{
 		{TargetID: h1, NodeID: f.nodeID, Status: "succeeded", Stdout: "secret"},

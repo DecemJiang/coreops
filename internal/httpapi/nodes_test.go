@@ -13,6 +13,7 @@ import (
 	"encoding/json"
 	"encoding/pem"
 	"fmt"
+	"github.com/google/uuid"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -43,7 +44,7 @@ func enrollCSR(t *testing.T) string {
 func TestEnrollRejectsReusedAndUnknownTokenUniformly(t *testing.T) {
 	ctx, pool := integrationPool(t)
 	store := inventory.NewPGStore(pool)
-	suffix := fmt.Sprintf("%d", time.Now().UnixNano())
+	suffix := fmt.Sprintf("%s", uuid.NewString())
 
 	site, err := store.CreateSite(ctx, "注册接口站点-"+suffix, "")
 	if err != nil {
@@ -122,7 +123,7 @@ func TestEnrollRejectsOversizedBody(t *testing.T) {
 func TestCreateNodeDuplicateNameReturnsConflict(t *testing.T) {
 	ctx, pool := integrationPool(t)
 	store := inventory.NewPGStore(pool)
-	suffix := fmt.Sprintf("%d", time.Now().UnixNano())
+	suffix := fmt.Sprintf("%s", uuid.NewString())
 	site, err := store.CreateSite(ctx, "重名节点站点-"+suffix, "")
 	if err != nil {
 		t.Fatal(err)
@@ -155,7 +156,7 @@ func TestCreateNodeDuplicateNameReturnsConflict(t *testing.T) {
 func TestCreateNodeRequiresInventoryManage(t *testing.T) {
 	ctx, pool := integrationPool(t)
 	store := inventory.NewPGStore(pool)
-	suffix := fmt.Sprintf("%d", time.Now().UnixNano())
+	suffix := fmt.Sprintf("%s", uuid.NewString())
 	site, err := store.CreateSite(ctx, "无权限建节点站点-"+suffix, "")
 	if err != nil {
 		t.Fatal(err)

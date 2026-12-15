@@ -151,7 +151,7 @@ func TestCreateSiteRequiresInventoryManage(t *testing.T) {
 
 	adminID := insertTestUser(t, pool, true)
 	adminCookie := newTestSession(t, sessions, adminID)
-	siteName := fmt.Sprintf("admin-site-%d", time.Now().UnixNano())
+	siteName := fmt.Sprintf("admin-site-%s", uuid.NewString())
 	t.Cleanup(func() {
 		pool.Exec(context.Background(), `delete from sites where name = $1`, siteName)
 	})
@@ -213,7 +213,7 @@ func TestHostWritesRespectDomainScope(t *testing.T) {
 	_, pool := integrationPool(t)
 	ctx := context.Background()
 	store := inventory.NewPGStore(pool)
-	suffix := fmt.Sprintf("%d", time.Now().UnixNano())
+	suffix := fmt.Sprintf("%s", uuid.NewString())
 
 	site, err := store.CreateSite(ctx, "域测试站点-"+suffix, "")
 	if err != nil {
@@ -280,7 +280,7 @@ func TestHostWritesRespectDomainScope(t *testing.T) {
 func TestDeleteHostArchives(t *testing.T) {
 	ctx, pool := integrationPool(t)
 	store := inventory.NewPGStore(pool)
-	suffix := fmt.Sprintf("%d", time.Now().UnixNano())
+	suffix := fmt.Sprintf("%s", uuid.NewString())
 
 	site, err := store.CreateSite(ctx, "归档测试站点-"+suffix, "")
 	if err != nil {
@@ -379,7 +379,7 @@ func TestDeleteHostArchives(t *testing.T) {
 func TestRestoreHost(t *testing.T) {
 	ctx, pool := integrationPool(t)
 	store := inventory.NewPGStore(pool)
-	suffix := fmt.Sprintf("%d", time.Now().UnixNano())
+	suffix := fmt.Sprintf("%s", uuid.NewString())
 
 	site, err := store.CreateSite(ctx, "恢复测试站点-"+suffix, "")
 	if err != nil {
@@ -459,7 +459,7 @@ func TestRestoreHost(t *testing.T) {
 func TestImportArchivedHostPreservesArchive(t *testing.T) {
 	ctx, pool := integrationPool(t)
 	store := inventory.NewPGStore(pool)
-	suffix := fmt.Sprintf("%d", time.Now().UnixNano())
+	suffix := fmt.Sprintf("%s", uuid.NewString())
 
 	site, err := store.CreateSite(ctx, "导入归档测试站点-"+suffix, "")
 	if err != nil {
@@ -533,7 +533,7 @@ func TestImportArchivedHostPreservesArchive(t *testing.T) {
 func TestImportHostsCSV(t *testing.T) {
 	ctx, pool := integrationPool(t)
 	store := inventory.NewPGStore(pool)
-	suffix := fmt.Sprintf("%d", time.Now().UnixNano())
+	suffix := fmt.Sprintf("%s", uuid.NewString())
 
 	site, err := store.CreateSite(ctx, "导入测试站点-"+suffix, "")
 	if err != nil {
@@ -608,7 +608,7 @@ func TestImportHostsCSV(t *testing.T) {
 func TestImportMapsAssetColumns(t *testing.T) {
 	ctx, pool := integrationPool(t)
 	store := inventory.NewPGStore(pool)
-	suffix := fmt.Sprintf("%d", time.Now().UnixNano())
+	suffix := fmt.Sprintf("%s", uuid.NewString())
 
 	site, err := store.CreateSite(ctx, "导入资产测试站点-"+suffix, "")
 	if err != nil {
@@ -685,7 +685,7 @@ func TestImportMapsAssetColumns(t *testing.T) {
 func TestImportSSHHostKey(t *testing.T) {
 	ctx, pool := integrationPool(t)
 	store := inventory.NewPGStore(pool)
-	suffix := fmt.Sprintf("%d", time.Now().UnixNano())
+	suffix := fmt.Sprintf("%s", uuid.NewString())
 	site, err := store.CreateSite(ctx, "导入指纹测试站点-"+suffix, "")
 	if err != nil {
 		t.Fatal(err)
@@ -768,7 +768,7 @@ func TestImportSSHHostKey(t *testing.T) {
 func TestImportRejectsInvalidNumericAsset(t *testing.T) {
 	ctx, pool := integrationPool(t)
 	store := inventory.NewPGStore(pool)
-	suffix := fmt.Sprintf("%d", time.Now().UnixNano())
+	suffix := fmt.Sprintf("%s", uuid.NewString())
 	site, err := store.CreateSite(ctx, "非法数值测试站点-"+suffix, "")
 	if err != nil {
 		t.Fatal(err)
@@ -805,7 +805,7 @@ func TestImportRejectsInvalidNumericAsset(t *testing.T) {
 func TestListHostsSearchPaginationAndValidation(t *testing.T) {
 	ctx, pool := integrationPool(t)
 	store := inventory.NewPGStore(pool)
-	suffix := fmt.Sprintf("%d", time.Now().UnixNano())
+	suffix := fmt.Sprintf("%s", uuid.NewString())
 
 	site, err := store.CreateSite(ctx, "列表检索测试站点-"+suffix, "")
 	if err != nil {
@@ -892,7 +892,7 @@ func TestListHostsSearchPaginationAndValidation(t *testing.T) {
 func TestImportHostsCSVRejectsTakeover(t *testing.T) {
 	ctx, pool := integrationPool(t)
 	store := inventory.NewPGStore(pool)
-	suffix := fmt.Sprintf("%d", time.Now().UnixNano())
+	suffix := fmt.Sprintf("%s", uuid.NewString())
 
 	site, err := store.CreateSite(ctx, "接管测试站点-"+suffix, "")
 	if err != nil {
@@ -979,7 +979,7 @@ func TestImportHostsCSVRequiresInventoryManage(t *testing.T) {
 func TestImportHostsCSVHeaderOnlyForManager(t *testing.T) {
 	ctx, pool := integrationPool(t)
 	store := inventory.NewPGStore(pool)
-	suffix := fmt.Sprintf("%d", time.Now().UnixNano())
+	suffix := fmt.Sprintf("%s", uuid.NewString())
 
 	domain, err := store.CreateDomain(ctx, "仅表头域-"+suffix, nil)
 	if err != nil {
@@ -1030,7 +1030,7 @@ func doMultipart(h http.Handler, path string, cookie *http.Cookie, field, filena
 func TestPutHostKeySetsClearsAndAudits(t *testing.T) {
 	ctx, pool := integrationPool(t)
 	store := inventory.NewPGStore(pool)
-	suffix := fmt.Sprintf("%d", time.Now().UnixNano())
+	suffix := fmt.Sprintf("%s", uuid.NewString())
 	validFP := "SHA256:" + strings.Repeat("A", 43)
 	site, err := store.CreateSite(ctx, "指纹测试站点-"+suffix, "")
 	if err != nil {
@@ -1166,7 +1166,7 @@ func insertTestUser(t *testing.T, pool *pgxpool.Pool, admin bool) uuid.UUID {
 	err := pool.QueryRow(context.Background(),
 		`insert into users (username, display_name, source, is_platform_admin)
 		 values ($1, $2, 'local', $3) returning id`,
-		fmt.Sprintf("inv-test-%d", time.Now().UnixNano()), "库存测试", admin,
+		fmt.Sprintf("inv-test-%s", uuid.NewString()), "库存测试", admin,
 	).Scan(&id)
 	if err != nil {
 		t.Fatal(err)

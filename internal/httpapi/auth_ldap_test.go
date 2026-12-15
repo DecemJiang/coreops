@@ -7,6 +7,7 @@ package httpapi
 import (
 	"context"
 	"fmt"
+	"github.com/google/uuid"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -45,7 +46,7 @@ func TestLDAPLoginCreatesSessionAndReusesUser(t *testing.T) {
 	}
 	defer pool.Close()
 
-	username := fmt.Sprintf("ldap-login-%d", time.Now().UnixNano())
+	username := fmt.Sprintf("ldap-login-%s", uuid.NewString())
 	t.Cleanup(func() {
 		pool.Exec(context.Background(), `delete from users where username = $1`, username)
 	})

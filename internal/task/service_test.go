@@ -703,7 +703,7 @@ func TestRetryReauthorizesAndRejectsInvalid(t *testing.T) {
 func TestCreateExpandsAllTargetsBeyondDefaultLimit(t *testing.T) {
 	e := newRollbackTestEnv(t)
 	const total = 120
-	tag := fmt.Sprintf("expand=%d", time.Now().UnixNano())
+	tag := fmt.Sprintf("expand=%s", uuid.NewString())
 	for i := 0; i < total; i++ {
 		host, err := e.inv.CreateHost(e.ctx, inventory.Host{
 			NodeID:  e.nodeID,

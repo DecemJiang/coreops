@@ -34,7 +34,7 @@ func TestUploadSinkAssemblesAndStores(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	suffix := fmt.Sprintf("%d", time.Now().UnixNano())
+	suffix := fmt.Sprintf("%s", uuid.NewString())
 	var (
 		userID, siteID, nodeID, hostID, sessionID uuid.UUID
 	)
@@ -150,7 +150,7 @@ func TestUploadIsIdempotentPerSession(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	suffix := fmt.Sprintf("%d", time.Now().UnixNano())
+	suffix := fmt.Sprintf("%s", uuid.NewString())
 	var (
 		userID, siteID, nodeID, hostID, sessionID uuid.UUID
 	)

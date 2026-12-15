@@ -45,7 +45,7 @@ func newTaskTestEnv(t *testing.T) *taskTestEnv {
 		t.Fatal(err)
 	}
 
-	suffix := fmt.Sprintf("%d", time.Now().UnixNano())
+	suffix := fmt.Sprintf("%s", uuid.NewString())
 	var userID, siteID, nodeID uuid.UUID
 	if err := pool.QueryRow(ctx,
 		`insert into users (username, display_name, source) values ($1, '任务测试', 'local') returning id`,

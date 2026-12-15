@@ -9,6 +9,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"github.com/google/uuid"
 	"net/http"
 	"os"
 	"testing"
@@ -25,7 +26,7 @@ import (
 func TestSensitiveActionAbortsWhenAuditFails(t *testing.T) {
 	ctx, pool := integrationPool(t)
 	store := inventory.NewPGStore(pool)
-	suffix := fmt.Sprintf("%d", time.Now().UnixNano())
+	suffix := fmt.Sprintf("%s", uuid.NewString())
 
 	site, err := store.CreateSite(ctx, "审计失败站点-"+suffix, "")
 	if err != nil {
@@ -74,7 +75,7 @@ func TestSensitiveActionAbortsWhenAuditFails(t *testing.T) {
 func TestCreateHostAppendsAudit(t *testing.T) {
 	ctx, pool := integrationPool(t)
 	store := inventory.NewPGStore(pool)
-	suffix := fmt.Sprintf("%d", time.Now().UnixNano())
+	suffix := fmt.Sprintf("%s", uuid.NewString())
 
 	site, err := store.CreateSite(ctx, "正向审计站点-"+suffix, "")
 	if err != nil {
@@ -122,7 +123,7 @@ func TestCreateHostAppendsAudit(t *testing.T) {
 func TestSuccessfulWritesAppendAudit(t *testing.T) {
 	ctx, pool := integrationPool(t)
 	store := inventory.NewPGStore(pool)
-	suffix := fmt.Sprintf("%d", time.Now().UnixNano())
+	suffix := fmt.Sprintf("%s", uuid.NewString())
 
 	site, err := store.CreateSite(ctx, "表驱动审计站点-"+suffix, "")
 	if err != nil {
@@ -206,7 +207,7 @@ func TestSuccessfulWritesAppendAudit(t *testing.T) {
 func TestMalformedWritesLeaveNoAudit(t *testing.T) {
 	ctx, pool := integrationPool(t)
 	store := inventory.NewPGStore(pool)
-	suffix := fmt.Sprintf("%d", time.Now().UnixNano())
+	suffix := fmt.Sprintf("%s", uuid.NewString())
 
 	site, err := store.CreateSite(ctx, "非法请求站点-"+suffix, "")
 	if err != nil {

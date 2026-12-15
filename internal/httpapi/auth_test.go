@@ -8,6 +8,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"fmt"
+	"github.com/google/uuid"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -47,7 +48,7 @@ func TestLoginHandlerSetsCookie(t *testing.T) {
 	defer pool.Close()
 
 	// 插入一个本地用户，密码哈希使用 cost 12
-	username := fmt.Sprintf("login-test-%d", time.Now().UnixNano())
+	username := fmt.Sprintf("login-test-%s", uuid.NewString())
 	hash, err := bcrypt.GenerateFromPassword([]byte("secret-password"), 12)
 	if err != nil {
 		t.Fatal(err)
@@ -258,7 +259,7 @@ func TestLoginWorksAtThrottleCap(t *testing.T) {
 	}
 	defer pool.Close()
 
-	username := fmt.Sprintf("login-cap-test-%d", time.Now().UnixNano())
+	username := fmt.Sprintf("login-cap-test-%s", uuid.NewString())
 	hash, err := bcrypt.GenerateFromPassword([]byte("secret-password"), 12)
 	if err != nil {
 		t.Fatal(err)

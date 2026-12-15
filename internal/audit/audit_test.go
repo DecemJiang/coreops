@@ -12,7 +12,6 @@ import (
 	"strings"
 	"sync"
 	"testing"
-	"time"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -67,7 +66,7 @@ func TestChainDetectsTamper(t *testing.T) {
 	svc := New(pool)
 	ctx := context.Background()
 
-	marker := fmt.Sprintf("tamper-%d", time.Now().UnixNano())
+	marker := fmt.Sprintf("tamper-%s", uuid.NewString())
 	for i := 0; i < 3; i++ {
 		if err := svc.Log(ctx, Entry{
 			Action:     "test.tamper",

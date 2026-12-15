@@ -298,7 +298,7 @@ func TestAssetUpdateRecordsHistoryAndAudit(t *testing.T) {
 	ctx, pool := integrationPool(t)
 	invStore := inventory.NewPGStore(pool)
 	cmdbStore := cmdb.NewStore(pool)
-	suffix := fmt.Sprintf("%d", time.Now().UnixNano())
+	suffix := fmt.Sprintf("%s", uuid.NewString())
 
 	site, err := invStore.CreateSite(ctx, "cmdb-http-site-"+suffix, "")
 	if err != nil {

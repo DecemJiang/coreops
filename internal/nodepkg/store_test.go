@@ -15,7 +15,6 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
-	"time"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -49,7 +48,7 @@ func insertPackageTestUser(t *testing.T, pool *pgxpool.Pool) uuid.UUID {
 	err := pool.QueryRow(context.Background(),
 		`insert into users (username, display_name, source)
 		 values ($1, $2, 'local') returning id`,
-		fmt.Sprintf("pkg-test-%d", time.Now().UnixNano()), "升级包测试",
+		fmt.Sprintf("pkg-test-%s", uuid.NewString()), "升级包测试",
 	).Scan(&id)
 	if err != nil {
 		t.Fatal(err)

@@ -298,7 +298,7 @@ type createNodeResponse struct {
 // createNode 创建节点并返回一次性注册令牌
 func (c *apiClient) createNode(t *testing.T, siteID uuid.UUID) (uuid.UUID, string) {
 	t.Helper()
-	name := fmt.Sprintf("e2e-%d", time.Now().UnixNano())
+	name := fmt.Sprintf("e2e-%s", uuid.NewString())
 	body := c.do(t, http.MethodPost, "/api/nodes", map[string]any{
 		"site_id": siteID, "name": name,
 	}, http.StatusCreated)

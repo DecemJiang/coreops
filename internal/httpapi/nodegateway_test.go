@@ -184,7 +184,7 @@ func TestConnectRejectsDisabledNode(t *testing.T) {
 		t.Fatal(err)
 	}
 	store := inventory.NewPGStore(pool)
-	suffix := fmt.Sprintf("%d", time.Now().UnixNano())
+	suffix := fmt.Sprintf("%s", uuid.NewString())
 	site, err := store.CreateSite(ctx, "禁用节点站点-"+suffix, "")
 	if err != nil {
 		t.Fatal(err)
@@ -239,7 +239,7 @@ func setupGatewayNode(t *testing.T, ctx context.Context, pool *pgxpool.Pool, nam
 		t.Fatal(err)
 	}
 	store := inventory.NewPGStore(pool)
-	suffix := fmt.Sprintf("%d", time.Now().UnixNano())
+	suffix := fmt.Sprintf("%s", uuid.NewString())
 	site, err := store.CreateSite(ctx, namePrefix+"站点-"+suffix, "")
 	if err != nil {
 		t.Fatal(err)

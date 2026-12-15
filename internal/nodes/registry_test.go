@@ -19,7 +19,6 @@ import (
 	"os"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -78,7 +77,7 @@ func TestRegistrationTokenIsSingleUse(t *testing.T) {
 	ctx, pool := integrationPool(t)
 	ca := newTestCA(t)
 	reg := NewRegistry(pool, ca, audit.New(pool))
-	suffix := fmt.Sprintf("%d", time.Now().UnixNano())
+	suffix := fmt.Sprintf("%s", uuid.NewString())
 	siteID := insertSite(t, pool, "令牌站点-"+suffix)
 
 	nodeID, token, err := reg.CreateNodeWithToken(ctx, siteID, "令牌节点-"+suffix)
@@ -107,7 +106,7 @@ func TestEnrollStoresEncryptionPublicKey(t *testing.T) {
 	ctx, pool := integrationPool(t)
 	ca := newTestCA(t)
 	reg := NewRegistry(pool, ca, audit.New(pool))
-	suffix := fmt.Sprintf("%d", time.Now().UnixNano())
+	suffix := fmt.Sprintf("%s", uuid.NewString())
 	siteID := insertSite(t, pool, "公钥站点-"+suffix)
 
 	nodeID, token, err := reg.CreateNodeWithToken(ctx, siteID, "公钥节点-"+suffix)
@@ -157,7 +156,7 @@ func TestEnrollWritesAuditEntry(t *testing.T) {
 	ctx, pool := integrationPool(t)
 	ca := newTestCA(t)
 	reg := NewRegistry(pool, ca, audit.New(pool))
-	suffix := fmt.Sprintf("%d", time.Now().UnixNano())
+	suffix := fmt.Sprintf("%s", uuid.NewString())
 	siteID := insertSite(t, pool, "审计节点站点-"+suffix)
 	nodeName := "审计节点-" + suffix
 
@@ -314,7 +313,7 @@ func TestSetCertFingerprintRejectsMismatch(t *testing.T) {
 func TestEnrollAbortsWhenAuditFails(t *testing.T) {
 	ctx, pool := integrationPool(t)
 	ca := newTestCA(t)
-	suffix := fmt.Sprintf("%d", time.Now().UnixNano())
+	suffix := fmt.Sprintf("%s", uuid.NewString())
 	siteID := insertSite(t, pool, "审计失败站点-"+suffix)
 
 	broken := NewRegistry(pool, ca, nil)

@@ -11,7 +11,6 @@ import (
 	"fmt"
 	"os"
 	"testing"
-	"time"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
@@ -46,7 +45,7 @@ func newCMDBTestEnv(t *testing.T) *cmdbTestEnv {
 		t.Fatal(err)
 	}
 
-	suffix := fmt.Sprintf("%d", time.Now().UnixNano())
+	suffix := fmt.Sprintf("%s", uuid.NewString())
 	var userID, siteID, nodeID, hostID uuid.UUID
 	if err := pool.QueryRow(ctx,
 		`insert into users (username, display_name, source) values ($1, 'CMDB 测试', 'local') returning id`,
@@ -375,7 +374,7 @@ func TestHistoryOrderAndLimit(t *testing.T) {
 // TestFieldsCRUD 验证自定义字段定义的校验、排序、重复与删除后数据保留
 func TestFieldsCRUD(t *testing.T) {
 	env := newCMDBTestEnv(t)
-	suffix := fmt.Sprintf("%d", time.Now().UnixNano())
+	suffix := fmt.Sprintf("%s", uuid.NewString())
 	keyA := "z_key_" + suffix
 	keyB := "a_key_" + suffix
 	createdKeys := []string{keyA, keyB}
