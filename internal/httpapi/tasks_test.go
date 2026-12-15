@@ -873,6 +873,124 @@ func TestTaskListFiltersBeforePagination(t *testing.T) {
 	}
 }
 
+// TestTaskListGlobalAllowWithScopedDeny 集成：全局 audit:view allow 与主机范围 deny 共存时，
+// 被 deny 主机的任务不出现在列表，其他主机任务与创建者自己的任务仍可见
+func TestTaskListGlobalAllowWithScopedDeny(t *testing.T) {
+	f := newTaskTestFixture(t, 2)
+	h1, h2 := f.hosts[0], f.hosts[1]
+	creatorID := insertTestUser(t, f.pool, false)
+	auditorID := insertTestUser(t, f.pool, false)
+	insertTestGrant(t, f.pool, auditorID, []rbac.Action{rbac.ActionAuditView}, "global", nil)
+	if _, err := f.pool.Exec(f.ctx, `
+		insert into grants (subject_id, actions, scope_type, scope_ids, scope_tags, effect)
+		values ($1, $2, 'host', $3, '{}'::jsonb, 'deny')`,
+		auditorID, []string{string(rbac.ActionAuditView)}, []uuid.UUID{h1}); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		f.pool.Exec(context.Background(), `delete from tasks where created_by in ($1, $2)`, creatorID, auditorID)
+	})
+	deniedTask := f.createTaskDirect(t, creatorID, []task.Target{
+		{TargetID: h1, NodeID: f.nodeID, Status: "succeeded"},
+	})
+	allowedTask := f.createTaskDirect(t, creatorID, []task.Target{
+		{TargetID: h2, NodeID: f.nodeID, Status: "succeeded"},
+	})
+	ownTask := f.createTaskDirect(t, auditorID, []task.Target{
+		{TargetID: h1, NodeID: f.nodeID, Status: "succeeded"},
+	})
+
+	sessions := auth.NewSessions(f.pool, time.Hour)
+	mux := http.NewServeMux()
+	NewTasks(task.NewService(task.NewStore(f.pool), f.inv, &tunnel.Hub{}, nil, audit.New(f.pool))).Register(mux, sessions)
+	rec := doJSON(mux, http.MethodGet, "/api/tasks?limit=200", newTestSession(t, sessions, auditorID), "")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("列表状态码 = %d，响应 %s", rec.Code, rec.Body.String())
+	}
+	var listed []struct {
+		ID uuid.UUID `json:"id"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &listed); err != nil {
+		t.Fatal(err)
+	}
+	seen := map[uuid.UUID]bool{}
+	for _, item := range listed {
+		seen[item.ID] = true
+	}
+	if seen[deniedTask] {
+		t.Fatalf("被主机 deny 的任务 %s 不应出现在列表", deniedTask)
+	}
+	if !seen[allowedTask] {
+		t.Fatalf("其他主机任务 %s 应可见", allowedTask)
+	}
+	if !seen[ownTask] {
+		t.Fatalf("创建者自己的任务 %s 应可见", ownTask)
+	}
+	// 详情同样无权，列表与详情权限保持一致
+	rec = doJSON(mux, http.MethodGet, "/api/tasks/"+deniedTask.String(), newTestSession(t, sessions, auditorID), "")
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("被 deny 任务详情状态码 = %d，期望 403", rec.Code)
+	}
+}
+
+// TestTaskListScopedAuditorPagination 集成：范围审计员在大量不可见任务存在时仍按可见集合正确分页
+func TestTaskListScopedAuditorPagination(t *testing.T) {
+	f := newTaskTestFixture(t, 2)
+	h1, h2 := f.hosts[0], f.hosts[1]
+	creatorID := insertTestUser(t, f.pool, false)
+	auditorID := insertTestUser(t, f.pool, false)
+	insertTestGrant(t, f.pool, auditorID, []rbac.Action{rbac.ActionAuditView}, "host", []uuid.UUID{h2})
+	t.Cleanup(func() {
+		f.pool.Exec(context.Background(), `delete from tasks where created_by = $1`, creatorID)
+	})
+	base := time.Now().UTC().Add(-time.Hour).Truncate(time.Microsecond)
+	setTime := func(id uuid.UUID, offset time.Duration) {
+		if _, err := f.pool.Exec(f.ctx, `update tasks set created_at = $2 where id = $1`, id, base.Add(offset)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	a1 := f.createTaskDirect(t, creatorID, []task.Target{{TargetID: h2, NodeID: f.nodeID, Status: "succeeded"}})
+	setTime(a1, 1*time.Second)
+	a2 := f.createTaskDirect(t, creatorID, []task.Target{{TargetID: h2, NodeID: f.nodeID, Status: "succeeded"}})
+	setTime(a2, 2*time.Second)
+	a3 := f.createTaskDirect(t, creatorID, []task.Target{{TargetID: h2, NodeID: f.nodeID, Status: "succeeded"}})
+	setTime(a3, 3*time.Second)
+	for i := 0; i < 5; i++ {
+		denied := f.createTaskDirect(t, creatorID, []task.Target{{TargetID: h1, NodeID: f.nodeID, Status: "succeeded"}})
+		setTime(denied, time.Duration(i+10)*time.Second)
+	}
+
+	sessions := auth.NewSessions(f.pool, time.Hour)
+	cookie := newTestSession(t, sessions, auditorID)
+	mux := http.NewServeMux()
+	NewTasks(task.NewService(task.NewStore(f.pool), f.inv, &tunnel.Hub{}, nil, audit.New(f.pool))).Register(mux, sessions)
+	fetch := func(offset int) []uuid.UUID {
+		rec := doJSON(mux, http.MethodGet, fmt.Sprintf("/api/tasks?limit=2&offset=%d", offset), cookie, "")
+		if rec.Code != http.StatusOK {
+			t.Fatalf("offset=%d 状态码 = %d，响应 %s", offset, rec.Code, rec.Body.String())
+		}
+		var listed []struct {
+			ID uuid.UUID `json:"id"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &listed); err != nil {
+			t.Fatal(err)
+		}
+		ids := make([]uuid.UUID, 0, len(listed))
+		for _, item := range listed {
+			ids = append(ids, item.ID)
+		}
+		return ids
+	}
+	page1 := fetch(0)
+	if len(page1) != 2 || page1[0] != a3 || page1[1] != a2 {
+		t.Fatalf("范围审计员第一页 = %v，期望 [%s %s]", page1, a3, a2)
+	}
+	page2 := fetch(2)
+	if len(page2) != 1 || page2[0] != a1 {
+		t.Fatalf("范围审计员第二页 = %v，期望 [%s]", page2, a1)
+	}
+}
+
 // TestCreateNodeUpgradeTask 集成：平台管理员提交节点升级任务，落库内容/策略/目标并写 task.create；非管理员 403
 func TestCreateNodeUpgradeTask(t *testing.T) {
 	f := newTaskTestFixture(t, 0)

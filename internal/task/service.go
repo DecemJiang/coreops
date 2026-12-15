@@ -588,6 +588,22 @@ func (s *Service) CanView(ctx context.Context, user auth.User, t Task, targets [
 	return false, nil
 }
 
+// hasAuditViewDeny 判断授权集合中是否存在带 audit:view 的 deny；存在时不能走全局快捷放行，
+// 需逐台用 auditAllowed 做 deny 优先判定
+func hasAuditViewDeny(grants []rbac.Grant) bool {
+	for _, g := range grants {
+		if g.Effect != "deny" {
+			continue
+		}
+		for _, action := range g.Actions {
+			if action == rbac.ActionAuditView {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // auditAllowed 判断授权集合中的 audit:view 是否覆盖指定主机
 func auditAllowed(grants []rbac.Grant, userID uuid.UUID, host inventory.Host) bool {
 	req := rbac.Request{
@@ -634,10 +650,12 @@ func (s *Service) ListVisible(ctx context.Context, user auth.User, limit, offset
 	if err != nil {
 		return nil, fmt.Errorf("查询用户授权: %w", err)
 	}
+	// 全局放行必须同时不存在任何 audit:view deny：不含资源信息的空请求匹配不到 scoped deny，
+	// 若只看它会把被主机/域/标签 deny 的任务也当成全局可见
 	filter.Global = rbac.Decide(grants, rbac.Request{
 		UserID: user.ID,
 		Action: rbac.ActionAuditView,
-	}).Allowed
+	}).Allowed && !hasAuditViewDeny(grants)
 	if !filter.Global && rbac.HasGrantAction(grants, rbac.ActionAuditView) {
 		// 范围授权：逐台复用 rbac.Decide 得到可见主机集合，归档主机也参与以便查看历史任务
 		hosts, err := s.inv.ListHosts(ctx, inventory.HostFilter{IncludeArchived: true, Limit: -1})
