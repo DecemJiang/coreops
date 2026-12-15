@@ -45,6 +45,7 @@ func (h *Tasks) Register(mux *http.ServeMux, sessions *auth.Sessions) {
 	mux.Handle("GET /api/tasks", require(h.list))
 	mux.Handle("GET /api/tasks/{id}", require(h.get))
 	mux.Handle("GET /api/tasks/{id}/targets/{hostID}/output", require(h.output))
+	mux.Handle("POST /api/tasks/{id}/rollback", require(h.rollback))
 }
 
 // taskView 任务创建响应体
@@ -219,6 +220,30 @@ func (h *Tasks) output(w http.ResponseWriter, r *http.Request) {
 		Stderr:    target.Stderr,
 		Truncated: target.OutputTruncated,
 	})
+}
+
+// rollback 处理 POST /api/tasks/{id}/rollback，返回新建的回滚任务
+func (h *Tasks) rollback(w http.ResponseWriter, r *http.Request) {
+	user, ok := UserFrom(r.Context())
+	if !ok {
+		http.Error(w, "unauthorized", http.StatusUnauthorized)
+		return
+	}
+	id, ok := pathUUID(w, r)
+	if !ok {
+		return
+	}
+	created, err := h.svc.Rollback(r.Context(), user, id)
+	if err != nil {
+		writeTaskErr(w, err)
+		return
+	}
+	targets, err := h.svc.Targets(r.Context(), created.ID)
+	if err != nil {
+		writeTaskErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusCreated, toTaskView(created, targets))
 }
 
 // queryInt 解析整数查询参数，缺省返回 def；越界（min/max 为 0 时不检查）或非法返回 400

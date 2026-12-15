@@ -247,11 +247,17 @@ func TestExecUnknownKindFails(t *testing.T) {
 	}
 	agent := &Agent{encPriv: key}
 
-	res := runCommand(t, agent, &key.PublicKey, encodeCommandDispatch(t, &key.PublicKey, "req-rollback", "rollback", host, port, password, wantFP, "", "", 10))
+	res := runCommand(t, agent, &key.PublicKey, encodeCommandDispatch(t, &key.PublicKey, "req-unknown", "unknown", host, port, password, wantFP, "", "", 10))
 	if res.Status != "failed" {
 		t.Fatalf("status = %q，期望 failed", res.Status)
 	}
 	if res.Error == "" {
 		t.Fatal("不支持的类型应返回错误说明")
+	}
+
+	// 回滚任务缺少备份清单应直接失败
+	res = runCommand(t, agent, &key.PublicKey, encodeCommandDispatch(t, &key.PublicKey, "req-empty-rollback", "rollback", host, port, password, wantFP, "", "", 10))
+	if res.Status != "failed" || res.Error == "" {
+		t.Fatalf("空清单回滚 status = %q error=%q，期望 failed", res.Status, res.Error)
 	}
 }

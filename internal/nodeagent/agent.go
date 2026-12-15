@@ -58,6 +58,8 @@ type Config struct {
 	DataDir string
 	// NodeName 日志中标识本节点的名称
 	NodeName string
+	// BackupRetentionDays 文件分发备份保留天数，默认 7
+	BackupRetentionDays int
 }
 
 // Agent 控制节点运行时
@@ -106,6 +108,9 @@ func Run(ctx context.Context, cfg Config) error {
 	}
 	// 启动时清理过期的孤儿录像，避免隧道断开后文件无限增长
 	cleanupRecordings(cfg.DataDir, time.Now())
+	// 启动时清理过期备份，失败只记日志不阻塞启动；之后每日随 run ctx 清理
+	cleanupExpiredBackups(cfg.DataDir, cfg.BackupRetentionDays, time.Now())
+	go backupCleanupLoop(ctx, cfg.DataDir, cfg.BackupRetentionDays)
 	files := resolveIdentity(cfg)
 	enc, err := EnsureIdentity(cfg)
 	if err != nil {

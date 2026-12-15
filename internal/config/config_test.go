@@ -24,12 +24,13 @@ func TestLoadDefaults(t *testing.T) {
 	t.Setenv("COREOPS_LISTEN", "")
 	t.Setenv("COREOPS_DATA_DIR", "")
 	t.Setenv("COREOPS_SESSION_TTL", "")
+	t.Setenv("COREOPS_BACKUP_RETENTION_DAYS", "")
 
 	cfg, err := Load()
 	if err != nil {
 		t.Fatalf("Load: %v", err)
 	}
-	if cfg.Listen != ":8080" || cfg.DataDir != "./data" || cfg.SessionTTL != 8*time.Hour {
+	if cfg.Listen != ":8080" || cfg.DataDir != "./data" || cfg.SessionTTL != 8*time.Hour || cfg.BackupRetentionDays != 7 {
 		t.Fatalf("unexpected defaults: %+v", cfg)
 	}
 }

@@ -5,10 +5,20 @@
 package task
 
 import (
+	"context"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/google/uuid"
+
+	"github.com/coreops/coreops/internal/audit"
+	"github.com/coreops/coreops/internal/auth"
+	"github.com/coreops/coreops/internal/inventory"
+	"github.com/coreops/coreops/internal/rbac"
 	"github.com/coreops/coreops/internal/tunnel"
 )
 
@@ -146,5 +156,232 @@ func TestCommandSummary(t *testing.T) {
 	req.ScriptB64 = "ZWNobyBoaQ=="
 	if got := commandSummary(req); got != "script" {
 		t.Fatalf("脚本摘要 = %q, 期望 script", got)
+	}
+}
+
+// rollbackTestEnv 回滚服务集成测试环境
+type rollbackTestEnv struct {
+	*taskTestEnv
+	inv *inventory.PGStore
+	svc *Service
+}
+
+// newRollbackTestEnv 复用任务测试库并注册主机/授权清理
+func newRollbackTestEnv(t *testing.T) *rollbackTestEnv {
+	t.Helper()
+	base := newTaskTestEnv(t)
+	inv := inventory.NewPGStore(base.pool)
+	t.Cleanup(func() {
+		ctx := context.Background()
+		base.pool.Exec(ctx, `delete from hosts where node_id = $1`, base.nodeID)
+		base.pool.Exec(ctx, `delete from grants where subject_id = $1`, base.userID)
+	})
+	return &rollbackTestEnv{
+		taskTestEnv: base,
+		inv:         inv,
+		svc:         NewService(base.store, inv, nil, audit.New(base.pool)),
+	}
+}
+
+// addHost 创建测试主机与 root 账户，可选授予 deploy:run
+func (e *rollbackTestEnv) addHost(t *testing.T, grantDeploy bool) inventory.Host {
+	t.Helper()
+	id := uuid.New()
+	host, err := e.inv.CreateHost(e.ctx, inventory.Host{
+		NodeID:  e.nodeID,
+		Name:    "rb-host-" + id.String()[:8],
+		Address: fmt.Sprintf("10.%d.%d.%d", id[0]%250+1, id[1]%250+1, id[2]%250+1),
+		Port:    22,
+		OS:      "linux",
+	})
+	if err != nil {
+		t.Fatalf("创建主机: %v", err)
+	}
+	if err := e.inv.UpsertHostAccount(e.ctx, inventory.HostAccount{
+		HostID: host.ID, Alias: "root", Username: "root", AuthType: "password",
+		CredentialCiphertext: []byte{0x01},
+	}); err != nil {
+		t.Fatalf("写入主机账户: %v", err)
+	}
+	if grantDeploy {
+		if _, err := e.inv.CreateGrant(e.ctx, rbac.Grant{
+			SubjectID: e.userID,
+			Actions:   []rbac.Action{rbac.ActionDeployRun},
+			ScopeType: "host",
+			ScopeIDs:  []uuid.UUID{host.ID},
+			Effect:    "allow",
+		}); err != nil {
+			t.Fatalf("写入授权: %v", err)
+		}
+	}
+	return host
+}
+
+// createOriginalTask 直接写入一条已结束的原任务及目标
+func (e *rollbackTestEnv) createOriginalTask(t *testing.T, kind string, targets []Target) Task {
+	t.Helper()
+	now := time.Now().UTC()
+	orig := Task{
+		ID:        uuid.New(),
+		Kind:      kind,
+		CreatedBy: e.userID,
+		Status:    "succeeded",
+		Content:   []byte(`{"files":[],"backup":true}`),
+		Strategy:  Strategy{BatchSize: 10, Concurrency: 5, OnFailure: "continue", TimeoutSeconds: 300},
+		CreatedAt: now.Truncate(time.Microsecond),
+	}
+	for i := range targets {
+		targets[i].TaskID = orig.ID
+		if targets[i].TargetType == "" {
+			targets[i].TargetType = "host"
+		}
+		if targets[i].Status == "" {
+			targets[i].Status = "succeeded"
+		}
+		if targets[i].FinishedAt == nil {
+			finished := now
+			targets[i].FinishedAt = &finished
+		}
+	}
+	if err := e.store.Create(e.ctx, orig, targets); err != nil {
+		t.Fatalf("创建原任务: %v", err)
+	}
+	return orig
+}
+
+// TestRollbackCreatesChildTaskWithBackupManifests 验证回滚生成子任务并只保留有备份的目标及其清单
+func TestRollbackCreatesChildTaskWithBackupManifests(t *testing.T) {
+	e := newRollbackTestEnv(t)
+	h1 := e.addHost(t, true)
+	h2 := e.addHost(t, true)
+	manifest := []byte(`[{"dest":"/etc/a","backup":"orig/h1/0-a","sha256":"abc"}]`)
+	orig := e.createOriginalTask(t, "deploy", []Target{
+		{TargetID: h1.ID, NodeID: e.nodeID, AccountAlias: "root", Backup: manifest},
+		{TargetID: h2.ID, NodeID: e.nodeID, AccountAlias: "root"},
+	})
+
+	created, err := e.svc.Rollback(e.ctx, auth.User{ID: e.userID}, orig.ID)
+	if err != nil {
+		t.Fatalf("Rollback 失败: %v", err)
+	}
+	if created.ID == orig.ID || created.Kind != "rollback" || created.CreatedBy != e.userID || created.Status != "pending" {
+		t.Fatalf("新任务基础字段不符: %+v", created)
+	}
+	if created.ParentID == nil || *created.ParentID != orig.ID {
+		t.Fatalf("ParentID = %v，期望 %s", created.ParentID, orig.ID)
+	}
+	var content map[string]string
+	if err := json.Unmarshal(created.Content, &content); err != nil {
+		t.Fatalf("解析新任务 content: %v", err)
+	}
+	if content["task_id"] != orig.ID.String() {
+		t.Fatalf("content.task_id = %q，期望 %s", content["task_id"], orig.ID)
+	}
+	if created.Strategy != orig.Strategy {
+		t.Fatalf("策略未沿用原任务: %+v", created.Strategy)
+	}
+
+	targets, err := e.store.Targets(e.ctx, created.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(targets) != 1 || targets[0].TargetID != h1.ID || targets[0].Status != "pending" ||
+		targets[0].AccountAlias != "root" || targets[0].NodeID != e.nodeID {
+		t.Fatalf("回滚目标不符: %+v", targets)
+	}
+	assertJSONEqual(t, targets[0].Backup, manifest)
+
+	// 审计一条 task.rollback，记录原任务与目标数
+	var detailRaw []byte
+	if err := e.pool.QueryRow(e.ctx,
+		`select detail from audit_logs where action = 'task.rollback' and target_id = $1`,
+		orig.ID.String(),
+	).Scan(&detailRaw); err != nil {
+		t.Fatalf("查询 task.rollback 审计: %v", err)
+	}
+	var detail map[string]any
+	if err := json.Unmarshal(detailRaw, &detail); err != nil {
+		t.Fatal(err)
+	}
+	if detail["original_task_id"] != orig.ID.String() || detail["targets"] != float64(1) {
+		t.Fatalf("审计 detail 不符: %v", detail)
+	}
+}
+
+// TestRollbackMarksUnauthorizedTargets 验证回滚按当前授权逐台判定，无权限目标落 unauthorized
+func TestRollbackMarksUnauthorizedTargets(t *testing.T) {
+	e := newRollbackTestEnv(t)
+	allowedHost := e.addHost(t, true)
+	deniedHost := e.addHost(t, false)
+	manifest := []byte(`[{"dest":"/etc/a","backup":"orig/h/0-a","sha256":"abc"}]`)
+	orig := e.createOriginalTask(t, "deploy", []Target{
+		{TargetID: allowedHost.ID, NodeID: e.nodeID, AccountAlias: "root", Backup: manifest},
+		{TargetID: deniedHost.ID, NodeID: e.nodeID, AccountAlias: "root", Backup: manifest},
+	})
+
+	created, err := e.svc.Rollback(e.ctx, auth.User{ID: e.userID}, orig.ID)
+	if err != nil {
+		t.Fatalf("Rollback 失败: %v", err)
+	}
+	targets, err := e.store.Targets(e.ctx, created.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	byHost := map[uuid.UUID]Target{}
+	for _, target := range targets {
+		byHost[target.TargetID] = target
+	}
+	if byHost[allowedHost.ID].Status != "pending" {
+		t.Fatalf("有权限目标状态 = %q，期望 pending", byHost[allowedHost.ID].Status)
+	}
+	if got := byHost[deniedHost.ID]; got.Status != "unauthorized" || got.ErrorMessage != "unauthorized" {
+		t.Fatalf("无权限目标 = %+v，期望 unauthorized", got)
+	}
+}
+
+// TestRollbackRejectsInvalidAndExpired 验证非 deploy、无备份与备份过期均返回 ErrInvalid 且不落新任务
+func TestRollbackRejectsInvalidAndExpired(t *testing.T) {
+	e := newRollbackTestEnv(t)
+	h1 := e.addHost(t, true)
+	manifest := []byte(`[{"dest":"/etc/a","backup":"orig/h/0-a","sha256":"abc"}]`)
+
+	commandTask := e.createOriginalTask(t, "command", []Target{
+		{TargetID: h1.ID, NodeID: e.nodeID, AccountAlias: "root"},
+	})
+	noBackup := e.createOriginalTask(t, "deploy", []Target{
+		{TargetID: h1.ID, NodeID: e.nodeID, AccountAlias: "root"},
+	})
+	old := time.Now().UTC().Add(-8 * 24 * time.Hour)
+	expired := e.createOriginalTask(t, "deploy", []Target{
+		{TargetID: h1.ID, NodeID: e.nodeID, AccountAlias: "root", Backup: manifest, FinishedAt: &old},
+	})
+
+	cases := []struct {
+		name   string
+		taskID uuid.UUID
+		want   string
+	}{
+		{"非 deploy 任务", commandTask.ID, "仅文件分发任务支持回滚"},
+		{"无备份", noBackup.ID, "没有可回滚的备份"},
+		{"备份过期", expired.ID, "备份已过期"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := e.svc.Rollback(e.ctx, auth.User{ID: e.userID}, tc.taskID)
+			if !errors.Is(err, ErrInvalid) || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("err = %v，期望 ErrInvalid 含 %q", err, tc.want)
+			}
+			var count int
+			if err := e.pool.QueryRow(e.ctx, `select count(*) from tasks where parent_task_id = $1`, tc.taskID).Scan(&count); err != nil {
+				t.Fatal(err)
+			}
+			if count != 0 {
+				t.Fatalf("校验失败仍生成 %d 个子任务", count)
+			}
+		})
+	}
+
+	if _, err := e.svc.Rollback(e.ctx, auth.User{ID: e.userID}, uuid.New()); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("不存在的任务 err = %v，期望 ErrNotFound", err)
 	}
 }

@@ -97,13 +97,17 @@ type taskCreateResp struct {
 	} `json:"targets"`
 }
 
-// TestTasksEndpointRequiresAuth 校验未登录提交任务返回 401（无需数据库）
+// TestTasksEndpointRequiresAuth 校验未登录提交任务或回滚返回 401（无需数据库）
 func TestTasksEndpointRequiresAuth(t *testing.T) {
 	mux := http.NewServeMux()
 	NewTasks(task.NewService(nil, nil, nil, nil)).Register(mux, nil)
 	rec := doJSON(mux, http.MethodPost, "/api/tasks", nil, `{}`)
 	if rec.Code != http.StatusUnauthorized {
 		t.Fatalf("状态码 = %d, 期望 401", rec.Code)
+	}
+	rec = doJSON(mux, http.MethodPost, "/api/tasks/"+uuid.NewString()+"/rollback", nil, ``)
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("回滚状态码 = %d, 期望 401", rec.Code)
 	}
 }
 
@@ -490,6 +494,110 @@ func TestTaskVisibleToGlobalAuditorAndNodeTask(t *testing.T) {
 	}
 	if rec := doJSON(mux, http.MethodGet, path, newTestSession(t, sessions, adminID), ""); rec.Code != http.StatusOK {
 		t.Fatalf("平台管理员访问节点任务状态码 = %d，期望 200", rec.Code)
+	}
+}
+
+// TestRollbackTaskEndpoint 集成：回滚返回 201 新任务；非 deploy/无备份/过期返回 400，不存在返回 404
+func TestRollbackTaskEndpoint(t *testing.T) {
+	f := newTaskTestFixture(t, 2)
+	h1, h2 := f.hosts[0], f.hosts[1]
+	f.addAccount(t, h1, "root")
+	f.addAccount(t, h2, "root")
+
+	adminID := insertTestUser(t, f.pool, true)
+	t.Cleanup(func() {
+		f.pool.Exec(context.Background(), `update tasks set parent_task_id = null where created_by = $1`, adminID)
+		f.pool.Exec(context.Background(), `delete from tasks where created_by = $1`, adminID)
+	})
+	sessions := auth.NewSessions(f.pool, time.Hour)
+	cookie := newTestSession(t, sessions, adminID)
+	mux := http.NewServeMux()
+	NewTasks(task.NewService(task.NewStore(f.pool), f.inv, &tunnel.Hub{}, audit.New(f.pool))).Register(mux, sessions)
+	store := task.NewStore(f.pool)
+
+	now := time.Now().UTC()
+	manifest := []byte(`[{"dest":"/etc/a","backup":"orig/h1/0-a","sha256":"abc"}]`)
+	orig := task.Task{
+		ID: uuid.New(), Kind: "deploy", CreatedBy: adminID, Status: "succeeded",
+		Content:  []byte(`{"files":[],"backup":true}`),
+		Strategy: task.Strategy{BatchSize: 10, Concurrency: 5, OnFailure: "continue", TimeoutSeconds: 300},
+	}
+	if err := store.Create(f.ctx, orig, []task.Target{
+		{TaskID: orig.ID, TargetID: h1, NodeID: f.nodeID, TargetType: "host", AccountAlias: "root", Status: "succeeded", Backup: manifest, FinishedAt: &now},
+		{TaskID: orig.ID, TargetID: h2, NodeID: f.nodeID, TargetType: "host", AccountAlias: "root", Status: "succeeded", FinishedAt: &now},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	rec := doJSON(mux, http.MethodPost, "/api/tasks/"+orig.ID.String()+"/rollback", cookie, "")
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("回滚状态码 = %d，期望 201，响应 %s", rec.Code, rec.Body.String())
+	}
+	var resp struct {
+		ID       uuid.UUID  `json:"id"`
+		Kind     string     `json:"kind"`
+		ParentID *uuid.UUID `json:"parent_task_id"`
+		Status   string     `json:"status"`
+		Targets  []struct {
+			TargetID uuid.UUID `json:"target_id"`
+			Status   string    `json:"status"`
+		} `json:"targets"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("解析回滚响应: %v (%s)", err, rec.Body.String())
+	}
+	if resp.ID == uuid.Nil || resp.Kind != "rollback" || resp.Status != "pending" ||
+		resp.ParentID == nil || *resp.ParentID != orig.ID ||
+		len(resp.Targets) != 1 || resp.Targets[0].TargetID != h1 || resp.Targets[0].Status != "pending" {
+		t.Fatalf("回滚响应不符: %+v", resp)
+	}
+
+	// 非 deploy 原任务返回 400
+	commandID := f.createTaskDirect(t, adminID, []task.Target{
+		{TargetID: h1, NodeID: f.nodeID, Status: "succeeded"},
+	})
+	rec = doJSON(mux, http.MethodPost, "/api/tasks/"+commandID.String()+"/rollback", cookie, "")
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("非 deploy 回滚状态码 = %d，期望 400，响应 %s", rec.Code, rec.Body.String())
+	}
+
+	// 无备份清单返回 400
+	noBackup := task.Task{
+		ID: uuid.New(), Kind: "deploy", CreatedBy: adminID, Status: "succeeded",
+		Content:  []byte(`{"files":[],"backup":true}`),
+		Strategy: orig.Strategy,
+	}
+	if err := store.Create(f.ctx, noBackup, []task.Target{
+		{TaskID: noBackup.ID, TargetID: h1, NodeID: f.nodeID, TargetType: "host", AccountAlias: "root", Status: "succeeded", FinishedAt: &now},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	rec = doJSON(mux, http.MethodPost, "/api/tasks/"+noBackup.ID.String()+"/rollback", cookie, "")
+	if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "没有可回滚的备份") {
+		t.Fatalf("无备份回滚状态码 = %d，期望 400，响应 %s", rec.Code, rec.Body.String())
+	}
+
+	// 备份过期返回 400
+	old := now.Add(-8 * 24 * time.Hour)
+	expired := task.Task{
+		ID: uuid.New(), Kind: "deploy", CreatedBy: adminID, Status: "succeeded",
+		Content:  []byte(`{"files":[],"backup":true}`),
+		Strategy: orig.Strategy,
+	}
+	if err := store.Create(f.ctx, expired, []task.Target{
+		{TaskID: expired.ID, TargetID: h1, NodeID: f.nodeID, TargetType: "host", AccountAlias: "root", Status: "succeeded", Backup: manifest, FinishedAt: &old},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	rec = doJSON(mux, http.MethodPost, "/api/tasks/"+expired.ID.String()+"/rollback", cookie, "")
+	if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "备份已过期") {
+		t.Fatalf("过期回滚状态码 = %d，期望 400，响应 %s", rec.Code, rec.Body.String())
+	}
+
+	// 不存在返回 404
+	rec = doJSON(mux, http.MethodPost, "/api/tasks/"+uuid.NewString()+"/rollback", cookie, "")
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("不存在任务回滚状态码 = %d，期望 404", rec.Code)
 	}
 }
 

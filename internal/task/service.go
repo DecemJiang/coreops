@@ -30,13 +30,14 @@ var ErrForbidden = errors.New("无权查看任务")
 
 // 任务创建相关限制
 const (
-	maxFileBytes          = 200 << 20
-	maxCommandBytes       = 64 << 10
-	defaultTimeoutSeconds = 300
-	defaultBatchSize      = 10
-	defaultConcurrency    = 10
-	maxConcurrency        = 50
-	auditSummaryRunes     = 120
+	maxFileBytes               = 200 << 20
+	maxCommandBytes            = 64 << 10
+	defaultTimeoutSeconds      = 300
+	defaultBatchSize           = 10
+	defaultConcurrency         = 10
+	maxConcurrency             = 50
+	auditSummaryRunes          = 120
+	defaultBackupRetentionDays = 7
 )
 
 // PeerSource 节点隧道连接查询，保留给调度执行阶段使用
@@ -70,6 +71,16 @@ type Service struct {
 	inv     inventory.Store
 	peers   PeerSource
 	auditor *audit.Service
+	// BackupRetentionDays 节点备份保留天数，中心据此拒绝过期回滚；零值按 7 天
+	BackupRetentionDays int
+}
+
+// backupRetentionDays 返回生效的备份保留天数
+func (s *Service) backupRetentionDays() int {
+	if s.BackupRetentionDays <= 0 {
+		return defaultBackupRetentionDays
+	}
+	return s.BackupRetentionDays
 }
 
 // NewService 构造任务创建服务；auditor 用于 fail-closed 写入 task.create
@@ -164,6 +175,125 @@ func (s *Service) Create(ctx context.Context, user auth.User, req CreateRequest)
 		return Task{}, fmt.Errorf("创建任务: %w", err)
 	}
 	return t, nil
+}
+
+// Rollback 基于原 deploy 任务生成回滚子任务：复制有备份目标的清单并按当前授权逐台判定
+func (s *Service) Rollback(ctx context.Context, user auth.User, taskID uuid.UUID) (Task, error) {
+	orig, err := s.store.Get(ctx, taskID)
+	if err != nil {
+		return Task{}, err
+	}
+	if orig.Kind != "deploy" {
+		return Task{}, fmt.Errorf("%w: 仅文件分发任务支持回滚", ErrInvalid)
+	}
+	origTargets, err := s.store.Targets(ctx, taskID)
+	if err != nil {
+		return Task{}, fmt.Errorf("查询原任务目标: %w", err)
+	}
+
+	// 仅保留备份清单非空的目标
+	backupTargets := make([]Target, 0, len(origTargets))
+	for _, target := range origTargets {
+		if len(target.Backup) == 0 {
+			continue
+		}
+		var entries []tunnel.BackupEntry
+		if err := json.Unmarshal(target.Backup, &entries); err != nil {
+			return Task{}, fmt.Errorf("解析目标备份清单: %w", err)
+		}
+		if len(entries) > 0 {
+			backupTargets = append(backupTargets, target)
+		}
+	}
+	if len(backupTargets) == 0 {
+		return Task{}, fmt.Errorf("%w: 没有可回滚的备份", ErrInvalid)
+	}
+
+	now := time.Now().UTC()
+	retention := time.Duration(s.backupRetentionDays()) * 24 * time.Hour
+	for _, target := range backupTargets {
+		ref := target.FinishedAt
+		if ref == nil {
+			ref = orig.FinishedAt
+		}
+		if ref == nil {
+			ref = &orig.CreatedAt
+		}
+		if now.Sub(*ref) > retention {
+			return Task{}, fmt.Errorf("%w: 备份已过期", ErrInvalid)
+		}
+	}
+
+	var grants []rbac.Grant
+	if !user.IsPlatformAdmin {
+		grants, err = s.inv.ListGrantsForUser(ctx, user.ID)
+		if err != nil {
+			return Task{}, fmt.Errorf("查询用户授权: %w", err)
+		}
+	}
+
+	newTaskID := uuid.New()
+	targets := make([]Target, 0, len(backupTargets))
+	authorized := 0
+	for _, origTarget := range backupTargets {
+		host, err := s.inv.GetHost(ctx, origTarget.TargetID)
+		if err != nil {
+			return Task{}, fmt.Errorf("查询目标主机: %w", err)
+		}
+		target := Target{
+			TaskID:       newTaskID,
+			TargetID:     host.ID,
+			NodeID:       origTarget.NodeID,
+			TargetType:   "host",
+			AccountAlias: origTarget.AccountAlias,
+			Status:       "pending",
+			Backup:       append([]byte(nil), origTarget.Backup...),
+		}
+		if !user.IsPlatformAdmin && !allowed(grants, user.ID, rbac.ActionDeployRun, host, target.AccountAlias) {
+			target.Status = "unauthorized"
+			target.ErrorMessage = "unauthorized"
+		} else {
+			authorized++
+		}
+		targets = append(targets, target)
+	}
+
+	content, err := json.Marshal(map[string]string{"task_id": orig.ID.String()})
+	if err != nil {
+		return Task{}, fmt.Errorf("编码回滚任务内容: %w", err)
+	}
+	parentID := orig.ID
+	created := Task{
+		ID:        newTaskID,
+		Kind:      "rollback",
+		CreatedBy: user.ID,
+		ParentID:  &parentID,
+		Status:    "pending",
+		Content:   content,
+		Strategy:  orig.Strategy,
+		CreatedAt: now,
+	}
+
+	// 审计先于落库并 fail-closed：审计失败直接返回，不创建回滚任务
+	actorID := user.ID
+	if err := s.auditor.Log(ctx, audit.Entry{
+		ActorID:    &actorID,
+		Action:     "task.rollback",
+		TargetType: "task",
+		TargetID:   orig.ID.String(),
+		Detail: map[string]any{
+			"original_task_id": orig.ID.String(),
+			"targets":          len(targets),
+			"authorized":       authorized,
+		},
+	}); err != nil {
+		return Task{}, fmt.Errorf("写入任务回滚审计: %w", err)
+	}
+
+	if err := s.store.Create(ctx, created, targets); err != nil {
+		return Task{}, fmt.Errorf("创建回滚任务: %w", err)
+	}
+	return created, nil
 }
 
 // Targets 查询任务目标列表

@@ -9,6 +9,7 @@ import (
 	"log"
 	"os"
 	"os/signal"
+	"strconv"
 	"syscall"
 
 	"github.com/coreops/coreops/internal/nodeagent"
@@ -16,12 +17,17 @@ import (
 
 // main 加载节点配置，注册/重连中心直到收到退出信号
 func main() {
+	retentionDays, err := strconv.Atoi(getenv("COREOPS_BACKUP_RETENTION_DAYS", "7"))
+	if err != nil || retentionDays < 1 {
+		log.Fatal("COREOPS_BACKUP_RETENTION_DAYS 必须为正整数")
+	}
 	cfg := nodeagent.Config{
-		ServerURL: os.Getenv("COREOPS_NODE_SERVER_URL"),
-		Token:     os.Getenv("COREOPS_NODE_TOKEN"),
-		CAFile:    os.Getenv("COREOPS_NODE_CA_FILE"),
-		DataDir:   getenv("COREOPS_DATA_DIR", "./data"),
-		NodeName:  getenv("COREOPS_NODE_NAME", hostname()),
+		ServerURL:           os.Getenv("COREOPS_NODE_SERVER_URL"),
+		Token:               os.Getenv("COREOPS_NODE_TOKEN"),
+		CAFile:              os.Getenv("COREOPS_NODE_CA_FILE"),
+		DataDir:             getenv("COREOPS_DATA_DIR", "./data"),
+		NodeName:            getenv("COREOPS_NODE_NAME", hostname()),
+		BackupRetentionDays: retentionDays,
 	}
 	if cfg.ServerURL == "" {
 		log.Fatal("COREOPS_NODE_SERVER_URL 不能为空")

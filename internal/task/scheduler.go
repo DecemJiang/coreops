@@ -272,6 +272,8 @@ func (s *Scheduler) dispatch(ctx context.Context, t Task, target Target) Target 
 		NodeID:       target.NodeID,
 		TargetType:   target.TargetType,
 		AccountAlias: target.AccountAlias,
+		// 回滚任务的目标备份清单在节点不回传新清单时保持不变
+		Backup: target.Backup,
 	}
 	fail := func(msg string) Target {
 		result.Status = "failed"
@@ -378,6 +380,11 @@ func buildDispatchPayload(t Task, target Target, host inventory.Host, account in
 		Files:         content.Files,
 		Backup:        content.Backup,
 		TimeoutSec:    strategyTimeoutSeconds(t.Strategy),
+	}
+	if kind == "rollback" && len(target.Backup) > 0 {
+		if err := json.Unmarshal(target.Backup, &dispatch.Backups); err != nil {
+			return nil, fmt.Errorf("解析回滚备份清单: %w", err)
+		}
 	}
 	raw, err := json.Marshal(dispatch)
 	if err != nil {

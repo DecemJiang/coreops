@@ -7,6 +7,7 @@ package config
 import (
 	"fmt"
 	"os"
+	"strconv"
 	"time"
 )
 
@@ -38,6 +39,8 @@ type Config struct {
 	CookieSecure string
 	// WebDir 前端构建产物目录；index.html 不存在时跳过静态服务
 	WebDir string
+	// BackupRetentionDays 文件分发备份保留天数，默认 7
+	BackupRetentionDays int
 }
 
 // Load 从环境变量加载配置，必填项缺失或格式非法时返回错误
@@ -80,6 +83,12 @@ func Load() (Config, error) {
 		return Config{}, fmt.Errorf("解析 COREOPS_SESSION_TTL: %w", err)
 	}
 	cfg.SessionTTL = ttl
+
+	retentionDays, err := strconv.Atoi(getenv("COREOPS_BACKUP_RETENTION_DAYS", "7"))
+	if err != nil || retentionDays < 1 {
+		return Config{}, fmt.Errorf("COREOPS_BACKUP_RETENTION_DAYS 必须为正整数")
+	}
+	cfg.BackupRetentionDays = retentionDays
 
 	return cfg, nil
 }

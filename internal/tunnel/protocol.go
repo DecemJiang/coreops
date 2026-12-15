@@ -157,7 +157,9 @@ type CommandDispatch struct {
 	ScriptB64     string     `json:"script_b64,omitempty"`
 	Files         []FileSpec `json:"files,omitempty"`
 	Backup        bool       `json:"backup"`
-	TimeoutSec    int        `json:"timeout_sec"`
+	// Backups 回滚任务的逐文件备份清单，仅 kind=rollback 使用
+	Backups    []BackupEntry `json:"backups,omitempty"`
+	TimeoutSec int           `json:"timeout_sec"`
 }
 
 // CommandResult command_result 载荷；输出 base64 编码，backup 为本次文件分发的备份清单

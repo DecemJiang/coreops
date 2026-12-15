@@ -129,6 +129,11 @@ func (a *Agent) executeCommand(req *tunnel.CommandDispatch, start time.Time) (re
 			res.Error = "文件列表不能为空"
 			return
 		}
+	case "rollback":
+		if len(req.Backups) == 0 {
+			res.Error = "备份清单不能为空"
+			return
+		}
 	default:
 		res.Error = fmt.Sprintf("不支持的任务类型: %s", req.Kind)
 		return
@@ -182,6 +187,22 @@ func (a *Agent) executeCommand(req *tunnel.CommandDispatch, start time.Time) (re
 				res.Error = "命令执行超时"
 			} else {
 				res.Error = "文件分发失败"
+			}
+			return
+		}
+		res.Status = "succeeded"
+		return
+	}
+	if req.Kind == "rollback" {
+		stop := context.AfterFunc(ctx, func() { _ = client.Close() })
+		err := a.rollbackFiles(client, req.Backups)
+		stop()
+		if err != nil {
+			log.Printf("节点命令 %s/%s 回滚失败: %v", req.TaskID, req.HostID, err)
+			if ctx.Err() != nil {
+				res.Error = "命令执行超时"
+			} else {
+				res.Error = "回滚失败"
 			}
 			return
 		}

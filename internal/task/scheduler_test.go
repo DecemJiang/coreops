@@ -383,6 +383,65 @@ func TestSchedulerExecutesTargetAndPinsHostKey(t *testing.T) {
 	}
 }
 
+// TestSchedulerRollbackDispatchCarriesBackups 校验回滚任务按目标备份清单下发 rollback 载荷且不携带文件/命令
+func TestSchedulerRollbackDispatchCarriesBackups(t *testing.T) {
+	e := newSchedulerTestEnv(t)
+	hub := tunnel.NewHub()
+	hostID := uuid.New()
+	e.createHost(t, hostID, "10.0.0.6")
+
+	manifest := []byte(`[{"dest":"/etc/a","backup":"orig/host/0-a","sha256":"abc"}]`)
+	rollbackTask := Task{
+		ID:        uuid.New(),
+		Kind:      "rollback",
+		CreatedBy: e.userID,
+		Status:    "pending",
+		Content:   []byte(fmt.Sprintf(`{"task_id":%q}`, uuid.NewString())),
+		Strategy:  Strategy{BatchSize: 10, Concurrency: 2, OnFailure: "continue", TimeoutSeconds: 5},
+		CreatedAt: time.Now().UTC().Truncate(time.Microsecond),
+	}
+	target := Target{
+		TaskID: rollbackTask.ID, TargetID: hostID, NodeID: e.nodeID,
+		TargetType: "host", AccountAlias: "root", Status: "pending", Backup: manifest,
+	}
+	if err := e.store.Create(e.ctx, rollbackTask, []Target{target}); err != nil {
+		t.Fatal(err)
+	}
+
+	var gotDispatch tunnel.CommandDispatch
+	attachFakeNode(t, hub, e.nodeID, func(env tunnel.Envelope) *tunnel.Envelope {
+		if err := json.Unmarshal(env.Payload, &gotDispatch); err != nil {
+			t.Errorf("解析 dispatch: %v", err)
+			return nil
+		}
+		payload, _ := json.Marshal(tunnel.CommandResult{
+			TaskID: gotDispatch.TaskID, HostID: gotDispatch.HostID, Status: "succeeded",
+		})
+		return &tunnel.Envelope{Type: tunnel.TypeCommandResult, ID: env.ID, Payload: payload}
+	})
+	startScheduler(t, e, hub)
+
+	got := e.waitTaskTerminal(t, rollbackTask.ID)
+	if got.Status != "succeeded" {
+		t.Fatalf("任务状态 = %q，期望 succeeded", got.Status)
+	}
+	if gotDispatch.Kind != "rollback" || len(gotDispatch.Backups) != 1 ||
+		gotDispatch.Backups[0].Dest != "/etc/a" || gotDispatch.Backups[0].Backup != "orig/host/0-a" {
+		t.Fatalf("rollback dispatch 载荷不符: %+v", gotDispatch)
+	}
+	if len(gotDispatch.Files) != 0 || gotDispatch.Command != "" || gotDispatch.ScriptB64 != "" {
+		t.Fatalf("rollback dispatch 不应携带文件/命令: %+v", gotDispatch)
+	}
+	targets, err := e.store.Targets(e.ctx, rollbackTask.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(targets) != 1 || targets[0].Status != "succeeded" {
+		t.Fatalf("回滚目标结果不符: %+v", targets)
+	}
+	assertJSONEqual(t, targets[0].Backup, manifest)
+}
+
 // TestSchedulerMarksInterruptedOnStart 校验 Run 启动时把 running 任务与目标置 interrupted
 func TestSchedulerMarksInterruptedOnStart(t *testing.T) {
 	e := newSchedulerTestEnv(t)
