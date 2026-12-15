@@ -503,3 +503,102 @@ func TestHTTPClientMalformedNumbers(t *testing.T) {
 		})
 	}
 }
+
+// TestHTTPClientParseErrorsSanitized 校验各类数字解析错误同样脱敏 Token 并截断到 500 字符
+func TestHTTPClientParseErrorsSanitized(t *testing.T) {
+	const token = "parse-secret-token-456"
+	bad := token + " " + strings.Repeat("X", 600)
+
+	cases := []struct {
+		name     string
+		method   string
+		response any
+		call     func(c *HTTPClient, endpoint string) error
+	}{
+		{
+			name:   "host status 含 Token 且超长",
+			method: "host.get",
+			response: []map[string]any{{
+				"hostid": token, "host": "h", "name": "h", "status": bad,
+			}},
+			call: func(c *HTTPClient, endpoint string) error {
+				_, err := c.Hosts(context.Background(), endpoint, token)
+				return err
+			},
+		},
+		{
+			name:   "problem severity 含 Token 且超长",
+			method: "problem.get",
+			response: []map[string]string{{
+				"eventid": "1", "objectid": "2", "name": "x", "severity": bad,
+				"clock": "1700000000", "r_eventid": "0", "r_clock": "0", "acknowledged": "0",
+			}},
+			call: func(c *HTTPClient, endpoint string) error {
+				_, err := c.Problems(context.Background(), endpoint, token)
+				return err
+			},
+		},
+		{
+			name:   "problem clock 含 Token 且超长",
+			method: "problem.get",
+			response: []map[string]string{{
+				"eventid": "1", "objectid": "2", "name": "x", "severity": "3",
+				"clock": bad, "r_eventid": "0", "r_clock": "0", "acknowledged": "0",
+			}},
+			call: func(c *HTTPClient, endpoint string) error {
+				_, err := c.Problems(context.Background(), endpoint, token)
+				return err
+			},
+		},
+		{
+			name:   "problem r_clock 含 Token 且超长",
+			method: "problem.get",
+			response: []map[string]string{{
+				"eventid": "1", "objectid": "2", "name": "x", "severity": "3",
+				"clock": "1700000000", "r_eventid": "0", "r_clock": bad, "acknowledged": "0",
+			}},
+			call: func(c *HTTPClient, endpoint string) error {
+				_, err := c.Problems(context.Background(), endpoint, token)
+				return err
+			},
+		},
+		{
+			name:   "item lastclock 含 Token 且超长",
+			method: "item.get",
+			response: []map[string]string{{
+				"itemid": "1", "hostid": "h1", "key_": "k", "lastvalue": "1",
+				"lastclock": bad, "units": "", "name": "n",
+			}},
+			call: func(c *HTTPClient, endpoint string) error {
+				_, err := c.Items(context.Background(), endpoint, token, []string{"h1"}, []string{"k"})
+				return err
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				req := decodeRPCRequest(t, r)
+				if req.Method != tc.method {
+					t.Errorf("期望方法 %s，实际 %s", tc.method, req.Method)
+				}
+				writeRPCResult(w, tc.response)
+			}))
+			defer server.Close()
+
+			client := NewHTTPClient()
+			err := tc.call(client, server.URL)
+			if err == nil {
+				t.Fatal("期望数字解析错误")
+			}
+			msg := err.Error()
+			if strings.Contains(msg, token) {
+				t.Fatalf("解析错误不应包含 Token: %q", msg)
+			}
+			if len([]rune(msg)) > 500 {
+				t.Fatalf("解析错误长度应 <= 500，实际 %d", len([]rune(msg)))
+			}
+		})
+	}
+}

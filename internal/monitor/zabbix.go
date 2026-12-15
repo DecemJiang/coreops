@@ -217,7 +217,7 @@ func (c *HTTPClient) Hosts(ctx context.Context, endpoint, token string) ([]Zabbi
 	for _, r := range raw {
 		status, err := strconv.Atoi(r.Status)
 		if err != nil {
-			return nil, fmt.Errorf("zabbix %s: host %s invalid status: %w", methodHostGet, r.HostID, err)
+			return nil, wrapSanitized(methodHostGet, token, fmt.Errorf("host %s invalid status: %w", r.HostID, err))
 		}
 		name := r.Name
 		if name == "" {
@@ -278,17 +278,17 @@ func (c *HTTPClient) Problems(ctx context.Context, endpoint, token string) ([]Re
 	for _, r := range raw {
 		severity, err := strconv.Atoi(r.Severity)
 		if err != nil {
-			return nil, fmt.Errorf("zabbix %s: event %s invalid severity: %w", methodProblemGet, r.EventID, err)
+			return nil, wrapSanitized(methodProblemGet, token, fmt.Errorf("event %s invalid severity: %w", r.EventID, err))
 		}
 		clockSec, err := strconv.ParseInt(r.Clock, 10, 64)
 		if err != nil {
-			return nil, fmt.Errorf("zabbix %s: event %s invalid clock: %w", methodProblemGet, r.EventID, err)
+			return nil, wrapSanitized(methodProblemGet, token, fmt.Errorf("event %s invalid clock: %w", r.EventID, err))
 		}
 		var rClock int64
 		if r.RClock != "" {
 			rClock, err = strconv.ParseInt(r.RClock, 10, 64)
 			if err != nil {
-				return nil, fmt.Errorf("zabbix %s: event %s invalid r_clock: %w", methodProblemGet, r.EventID, err)
+				return nil, wrapSanitized(methodProblemGet, token, fmt.Errorf("event %s invalid r_clock: %w", r.EventID, err))
 			}
 		}
 
@@ -386,7 +386,7 @@ func (c *HTTPClient) Items(ctx context.Context, endpoint, token string, hostIDs,
 			if r.LastClock != "" && r.LastClock != "0" {
 				sec, err := strconv.ParseInt(r.LastClock, 10, 64)
 				if err != nil {
-					return nil, fmt.Errorf("zabbix %s: item %s invalid lastclock: %w", methodItemGet, r.HostID, err)
+					return nil, wrapSanitized(methodItemGet, token, fmt.Errorf("item %s invalid lastclock: %w", r.HostID, err))
 				}
 				t := time.Unix(sec, 0).UTC()
 				clock = &t
