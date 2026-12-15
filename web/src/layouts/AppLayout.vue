@@ -9,6 +9,7 @@ import { api } from "../api/client"
 interface MeResponse {
   username: string
   display_name: string
+  is_platform_admin?: boolean
 }
 
 const router = useRouter()
@@ -40,6 +41,7 @@ async function logout() {
         <router-link to="/tasks">批量任务</router-link>
         <router-link to="/monitor">监控告警</router-link>
         <router-link to="/monitor/sources">监控源</router-link>
+        <router-link v-if="me?.is_platform_admin" to="/admin">系统管理</router-link>
       </nav>
       <div class="user">
         <span v-if="me">{{ me.display_name || me.username }}</span>
