@@ -83,8 +83,11 @@ func (stubInventoryStore) UpsertHost(_ context.Context, h inventory.Host) (inven
 	return h, nil
 }
 
-// DeleteHost 返回成功
-func (stubInventoryStore) DeleteHost(context.Context, uuid.UUID) error { return nil }
+// ArchiveHost 返回成功
+func (stubInventoryStore) ArchiveHost(context.Context, uuid.UUID) error { return nil }
+
+// RestoreHost 返回成功
+func (stubInventoryStore) RestoreHost(context.Context, uuid.UUID) error { return nil }
 
 // UpsertHostAccount 返回成功
 func (stubInventoryStore) UpsertHostAccount(context.Context, inventory.HostAccount) error { return nil }
@@ -265,28 +268,23 @@ func TestHostWritesRespectDomainScope(t *testing.T) {
 	}
 }
 
-// TestDeleteHostWithSessionHistoryReturnsConflict 集成：有终端会话历史的主机删除返回 409，无历史仍可删除
-func TestDeleteHostWithSessionHistoryReturnsConflict(t *testing.T) {
+// TestDeleteHostArchives 集成：DELETE 改为归档，即使有会话历史也返回 204；
+// 默认列表排除已归档主机，include_archived=1 可见，已归档主机不可新增账户
+func TestDeleteHostArchives(t *testing.T) {
 	ctx, pool := integrationPool(t)
 	store := inventory.NewPGStore(pool)
 	suffix := fmt.Sprintf("%d", time.Now().UnixNano())
 
-	site, err := store.CreateSite(ctx, "删除主机测试站点-"+suffix, "")
+	site, err := store.CreateSite(ctx, "归档测试站点-"+suffix, "")
 	if err != nil {
 		t.Fatal(err)
 	}
-	node, err := store.CreateNode(ctx, site.ID, "删除主机测试节点-"+suffix)
+	node, err := store.CreateNode(ctx, site.ID, "归档测试节点-"+suffix)
 	if err != nil {
 		t.Fatal(err)
 	}
-	withSessions, err := store.CreateHost(ctx, inventory.Host{
-		NodeID: node.ID, Name: "with-session-" + suffix, Address: "10.20.0.1", Port: 22, OS: "linux",
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	plain, err := store.CreateHost(ctx, inventory.Host{
-		NodeID: node.ID, Name: "no-session-" + suffix, Address: "10.20.0.2", Port: 22, OS: "linux",
+	host, err := store.CreateHost(ctx, inventory.Host{
+		NodeID: node.ID, Name: "archive-" + suffix, Address: "10.20.0.1", Port: 22, OS: "linux",
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -294,15 +292,16 @@ func TestDeleteHostWithSessionHistoryReturnsConflict(t *testing.T) {
 	sessionUser := insertTestUser(t, pool, false)
 	t.Cleanup(func() {
 		b := context.Background()
-		pool.Exec(b, `delete from terminal_sessions where host_id = $1`, withSessions.ID)
+		pool.Exec(b, `delete from terminal_sessions where host_id = $1`, host.ID)
 		pool.Exec(b, `delete from hosts where node_id = $1`, node.ID)
 		pool.Exec(b, `delete from nodes where id = $1`, node.ID)
 		pool.Exec(b, `delete from sites where id = $1`, site.ID)
 	})
+	// 有终端会话历史的主机也必须可归档，不再依赖外键返回 409
 	if _, err := pool.Exec(ctx,
 		`insert into terminal_sessions (user_id, host_id, node_id, account_alias, cols, rows)
 		 values ($1, $2, $3, 'app', 80, 24)`,
-		sessionUser, withSessions.ID, node.ID,
+		sessionUser, host.ID, node.ID,
 	); err != nil {
 		t.Fatal(err)
 	}
@@ -312,13 +311,214 @@ func TestDeleteHostWithSessionHistoryReturnsConflict(t *testing.T) {
 	NewInventory(store, audit.New(pool)).Register(mux, sessions)
 	cookie := newTestSession(t, sessions, insertTestUser(t, pool, true))
 
-	rec := doJSON(mux, http.MethodDelete, "/api/hosts/"+withSessions.ID.String(), cookie, "")
-	if rec.Code != http.StatusConflict {
-		t.Fatalf("有会话历史删除状态码 = %d, 期望 409，响应 %s", rec.Code, rec.Body.String())
-	}
-	rec = doJSON(mux, http.MethodDelete, "/api/hosts/"+plain.ID.String(), cookie, "")
+	rec := doJSON(mux, http.MethodDelete, "/api/hosts/"+host.ID.String(), cookie, "")
 	if rec.Code != http.StatusNoContent {
-		t.Fatalf("无会话历史删除状态码 = %d, 期望 204，响应 %s", rec.Code, rec.Body.String())
+		t.Fatalf("归档状态码 = %d, 期望 204，响应 %s", rec.Code, rec.Body.String())
+	}
+
+	var archived bool
+	if err := pool.QueryRow(ctx,
+		`select archived_at is not null from hosts where id = $1`, host.ID,
+	).Scan(&archived); err != nil {
+		t.Fatal(err)
+	}
+	if !archived {
+		t.Fatal("DELETE 后 archived_at 未置位")
+	}
+
+	// 默认列表不含归档主机
+	rec = doJSON(mux, http.MethodGet, "/api/hosts?node_id="+node.ID.String(), cookie, "")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("默认列表状态码 = %d, 期望 200，响应 %s", rec.Code, rec.Body.String())
+	}
+	var hosts []inventory.Host
+	if err := json.Unmarshal(rec.Body.Bytes(), &hosts); err != nil {
+		t.Fatal(err)
+	}
+	for _, h := range hosts {
+		if h.ID == host.ID {
+			t.Fatal("默认列表不应包含已归档主机")
+		}
+	}
+
+	// include_archived=1 包含归档主机
+	rec = doJSON(mux, http.MethodGet, "/api/hosts?node_id="+node.ID.String()+"&include_archived=1", cookie, "")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("含归档列表状态码 = %d, 期望 200，响应 %s", rec.Code, rec.Body.String())
+	}
+	hosts = nil
+	if err := json.Unmarshal(rec.Body.Bytes(), &hosts); err != nil {
+		t.Fatal(err)
+	}
+	found := false
+	for _, h := range hosts {
+		if h.ID == host.ID {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatal("include_archived=1 应包含已归档主机")
+	}
+
+	// 已归档主机加账户返回 409
+	accountBody := `{"username":"root","auth_type":"password","ciphertext_b64":"Y2lwaGVy"}`
+	rec = doJSON(mux, http.MethodPut, "/api/hosts/"+host.ID.String()+"/accounts/app", cookie, accountBody)
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("归档主机加账户状态码 = %d, 期望 409，响应 %s", rec.Code, rec.Body.String())
+	}
+}
+
+// TestRestoreHost 集成：归档后恢复返回 204，列表重新出现且 archived_at 清空，写 host.restore 审计
+func TestRestoreHost(t *testing.T) {
+	ctx, pool := integrationPool(t)
+	store := inventory.NewPGStore(pool)
+	suffix := fmt.Sprintf("%d", time.Now().UnixNano())
+
+	site, err := store.CreateSite(ctx, "恢复测试站点-"+suffix, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	node, err := store.CreateNode(ctx, site.ID, "恢复测试节点-"+suffix)
+	if err != nil {
+		t.Fatal(err)
+	}
+	host, err := store.CreateHost(ctx, inventory.Host{
+		NodeID: node.ID, Name: "restore-" + suffix, Address: "10.20.1.1", Port: 22, OS: "linux",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		b := context.Background()
+		pool.Exec(b, `delete from hosts where node_id = $1`, node.ID)
+		pool.Exec(b, `delete from nodes where id = $1`, node.ID)
+		pool.Exec(b, `delete from sites where id = $1`, site.ID)
+	})
+
+	sessions := auth.NewSessions(pool, time.Hour)
+	mux := http.NewServeMux()
+	NewInventory(store, audit.New(pool)).Register(mux, sessions)
+	cookie := newTestSession(t, sessions, insertTestUser(t, pool, true))
+
+	rec := doJSON(mux, http.MethodDelete, "/api/hosts/"+host.ID.String(), cookie, "")
+	if rec.Code != http.StatusNoContent {
+		t.Fatalf("归档状态码 = %d, 期望 204，响应 %s", rec.Code, rec.Body.String())
+	}
+	rec = doJSON(mux, http.MethodPost, "/api/hosts/"+host.ID.String()+"/restore", cookie, "")
+	if rec.Code != http.StatusNoContent {
+		t.Fatalf("恢复状态码 = %d, 期望 204，响应 %s", rec.Code, rec.Body.String())
+	}
+
+	var archivedAt *time.Time
+	if err := pool.QueryRow(ctx,
+		`select archived_at from hosts where id = $1`, host.ID,
+	).Scan(&archivedAt); err != nil {
+		t.Fatal(err)
+	}
+	if archivedAt != nil {
+		t.Fatalf("恢复后 archived_at = %v, 期望 NULL", archivedAt)
+	}
+
+	rec = doJSON(mux, http.MethodGet, "/api/hosts?node_id="+node.ID.String(), cookie, "")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("列表状态码 = %d, 期望 200，响应 %s", rec.Code, rec.Body.String())
+	}
+	var hosts []inventory.Host
+	if err := json.Unmarshal(rec.Body.Bytes(), &hosts); err != nil {
+		t.Fatal(err)
+	}
+	found := false
+	for _, h := range hosts {
+		if h.ID == host.ID {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatal("恢复后主机应重新出现在默认列表")
+	}
+
+	var audits int
+	if err := pool.QueryRow(ctx,
+		`select count(*) from audit_logs where action = 'host.restore' and target_id = $1`, host.ID.String(),
+	).Scan(&audits); err != nil {
+		t.Fatal(err)
+	}
+	if audits == 0 {
+		t.Fatal("恢复未写 host.restore 审计")
+	}
+}
+
+// TestImportArchivedHostPreservesArchive 集成：导入命中已归档主机只更新基础字段，不自动恢复
+func TestImportArchivedHostPreservesArchive(t *testing.T) {
+	ctx, pool := integrationPool(t)
+	store := inventory.NewPGStore(pool)
+	suffix := fmt.Sprintf("%d", time.Now().UnixNano())
+
+	site, err := store.CreateSite(ctx, "导入归档测试站点-"+suffix, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	node, err := store.CreateNode(ctx, site.ID, "导入归档测试节点-"+suffix)
+	if err != nil {
+		t.Fatal(err)
+	}
+	host, err := store.CreateHost(ctx, inventory.Host{
+		NodeID: node.ID, Name: "old-" + suffix, Address: "10.20.2.1", Port: 22, OS: "linux",
+		Tags: map[string]string{"tier": "a"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		b := context.Background()
+		pool.Exec(b, `delete from hosts where node_id = $1`, node.ID)
+		pool.Exec(b, `delete from nodes where id = $1`, node.ID)
+		pool.Exec(b, `delete from sites where id = $1`, site.ID)
+	})
+
+	sessions := auth.NewSessions(pool, time.Hour)
+	mux := http.NewServeMux()
+	NewInventory(store, audit.New(pool)).Register(mux, sessions)
+	cookie := newTestSession(t, sessions, insertTestUser(t, pool, true))
+
+	rec := doJSON(mux, http.MethodDelete, "/api/hosts/"+host.ID.String(), cookie, "")
+	if rec.Code != http.StatusNoContent {
+		t.Fatalf("归档状态码 = %d, 期望 204，响应 %s", rec.Code, rec.Body.String())
+	}
+
+	csv := "name,address,port,os,node,domain,tags\n" +
+		fmt.Sprintf("new-%s,10.20.2.1,22,freebsd,导入归档测试节点-%s,,tier=b\n", suffix, suffix)
+	rec = doMultipart(mux, "/api/hosts/import", cookie, "file", "hosts.csv", csv)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("导入状态码 = %d, 期望 200，响应 %s", rec.Code, rec.Body.String())
+	}
+	var result struct {
+		Created int                     `json:"created"`
+		Errors  []inventory.ImportError `json:"errors"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &result); err != nil {
+		t.Fatal(err)
+	}
+	if result.Created != 1 || len(result.Errors) != 0 {
+		t.Fatalf("导入结果 = %+v，响应 %s", result, rec.Body.String())
+	}
+
+	var (
+		archived bool
+		name     string
+		osName   string
+		tier     string
+	)
+	if err := pool.QueryRow(ctx,
+		`select archived_at is not null, name, os, tags->>'tier' from hosts where id = $1`, host.ID,
+	).Scan(&archived, &name, &osName, &tier); err != nil {
+		t.Fatal(err)
+	}
+	if !archived {
+		t.Fatal("导入不应清除 archived_at")
+	}
+	if name != "new-"+suffix || osName != "freebsd" || tier != "b" {
+		t.Fatalf("基础字段未更新: name=%s os=%s tier=%s", name, osName, tier)
 	}
 }
 

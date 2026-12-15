@@ -23,8 +23,8 @@ var (
 	ErrNotFound = errors.New("资源不存在")
 	// ErrConflict 唯一约束冲突
 	ErrConflict = errors.New("资源已存在")
-	// ErrHostHasSessions 主机仍被终端会话引用，删除被外键拒绝
-	ErrHostHasSessions = fmt.Errorf("%w: 主机存在会话历史，无法删除", ErrConflict)
+	// ErrHostArchived 主机已归档，禁止终端、SFTP 与账户写入
+	ErrHostArchived = fmt.Errorf("%w: 主机已归档", ErrConflict)
 )
 
 // Site 站点
@@ -53,9 +53,10 @@ type Host struct {
 	Port      int               `json:"port"`
 	OS        string            `json:"os"`
 	DomainID  *uuid.UUID        `json:"domain_id,omitempty"`
-	Tags      map[string]string `json:"tags"`
-	CreatedAt time.Time         `json:"created_at"`
-	UpdatedAt time.Time         `json:"updated_at"`
+	Tags       map[string]string `json:"tags"`
+	ArchivedAt *time.Time        `json:"archived_at,omitempty"`
+	CreatedAt  time.Time         `json:"created_at"`
+	UpdatedAt  time.Time         `json:"updated_at"`
 }
 
 // HostAccount 主机账户元信息；凭据只存密文且不对外输出
@@ -77,10 +78,11 @@ type Domain struct {
 
 // HostFilter 主机筛选条件；Tag 为 k=v，Query 对名称与地址做大小写不敏感匹配
 type HostFilter struct {
-	NodeID   uuid.UUID
-	DomainID uuid.UUID
-	Tag      string
-	Query    string
+	NodeID          uuid.UUID
+	DomainID        uuid.UUID
+	Tag             string
+	Query           string
+	IncludeArchived bool
 }
 
 // Store inventory 持久化接口
@@ -107,8 +109,10 @@ type Store interface {
 	UpdateHost(ctx context.Context, h Host) (Host, error)
 	// UpsertHost 按 (node_id, address, port) 幂等写入主机
 	UpsertHost(ctx context.Context, h Host) (Host, error)
-	// DeleteHost 删除主机
-	DeleteHost(ctx context.Context, id uuid.UUID) error
+	// ArchiveHost 归档主机（软删除）
+	ArchiveHost(ctx context.Context, id uuid.UUID) error
+	// RestoreHost 恢复已归档主机
+	RestoreHost(ctx context.Context, id uuid.UUID) error
 	// UpsertHostAccount 写入或覆盖主机账户
 	UpsertHostAccount(ctx context.Context, a HostAccount) error
 	// ListHostAccounts 列出主机账户；不返回凭据密文以外的敏感字段

@@ -157,6 +157,10 @@ func (s *Service) prepare(w http.ResponseWriter, r *http.Request) (auth.User, in
 	if !s.authorize(w, r, user, host, alias) {
 		return auth.User{}, inventory.Host{}, inventory.HostAccount{}, "", nil, false
 	}
+	if host.ArchivedAt != nil {
+		http.Error(w, "主机已归档", http.StatusConflict)
+		return auth.User{}, inventory.Host{}, inventory.HostAccount{}, "", nil, false
+	}
 	account, err := s.hosts.GetHostAccount(r.Context(), host.ID, alias)
 	if err != nil {
 		writeStoreErr(w, err)

@@ -83,6 +83,15 @@ func (h *Inventory) storeHostAccount(w http.ResponseWriter, r *http.Request, hos
 		writeInventoryErr(w, err)
 		return
 	}
+	host, err := h.store.GetHost(r.Context(), hostID)
+	if err != nil {
+		writeInventoryErr(w, err)
+		return
+	}
+	if host.ArchivedAt != nil {
+		writeInventoryErr(w, inventory.ErrHostArchived)
+		return
+	}
 	if !writeAudit(w, r, h.auditor, audit.Entry{
 		ActorID:    auditActor(r),
 		Action:     "host_account.create",

@@ -113,7 +113,7 @@ func (s *PGStore) CreateNode(ctx context.Context, siteID uuid.UUID, name string)
 }
 
 // hostColumns 主机查询的公共列，顺序与 scanHost 一致
-const hostColumns = `id, node_id, name, address, port, os, domain_id, tags, created_at, updated_at`
+const hostColumns = `id, node_id, name, address, port, os, domain_id, tags, archived_at, created_at, updated_at`
 
 // ListHosts 按节点、业务域、标签与模糊查询筛选主机
 func (s *PGStore) ListHosts(ctx context.Context, f HostFilter) ([]Host, error) {
@@ -136,6 +136,9 @@ func (s *PGStore) ListHosts(ctx context.Context, f HostFilter) ([]Host, error) {
 		args = append(args, "%"+f.Query+"%")
 		where = append(where, fmt.Sprintf("(name ilike $%d or address ilike $%d)", len(args), len(args)))
 	}
+	// 默认排除已归档主机，include_archived 时返回全部
+	args = append(args, f.IncludeArchived)
+	where = append(where, fmt.Sprintf("($%d::bool or archived_at is null)", len(args)))
 
 	query := `select ` + hostColumns + ` from hosts`
 	if len(where) > 0 {
@@ -251,16 +254,23 @@ func (s *PGStore) UpsertHost(ctx context.Context, h Host) (Host, error) {
 	return host, nil
 }
 
-// DeleteHost 删除主机，不存在时返回 ErrNotFound
-// 仍被终端会话引用时 PG 返回 23503，映射为 ErrHostHasSessions 供 HTTP 层返回 409
-func (s *PGStore) DeleteHost(ctx context.Context, id uuid.UUID) error {
-	tag, err := s.pool.Exec(ctx, `delete from hosts where id = $1`, id)
+// ArchiveHost 归档主机（写 archived_at），不存在时返回 ErrNotFound
+func (s *PGStore) ArchiveHost(ctx context.Context, id uuid.UUID) error {
+	tag, err := s.pool.Exec(ctx, `update hosts set archived_at = now(), updated_at = now() where id = $1`, id)
 	if err != nil {
-		var pgErr *pgconn.PgError
-		if errors.As(err, &pgErr) && pgErr.Code == "23503" {
-			return ErrHostHasSessions
-		}
-		return fmt.Errorf("删除主机: %w", err)
+		return fmt.Errorf("归档主机: %w", err)
+	}
+	if tag.RowsAffected() == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+// RestoreHost 恢复已归档主机（清空 archived_at），不存在时返回 ErrNotFound
+func (s *PGStore) RestoreHost(ctx context.Context, id uuid.UUID) error {
+	tag, err := s.pool.Exec(ctx, `update hosts set archived_at = null, updated_at = now() where id = $1`, id)
+	if err != nil {
+		return fmt.Errorf("恢复主机: %w", err)
 	}
 	if tag.RowsAffected() == 0 {
 		return ErrNotFound
@@ -431,7 +441,7 @@ func scanHost(row rowScanner) (Host, error) {
 		tags []byte
 	)
 	if err := row.Scan(&h.ID, &h.NodeID, &h.Name, &h.Address, &h.Port, &h.OS,
-		&h.DomainID, &tags, &h.CreatedAt, &h.UpdatedAt); err != nil {
+		&h.DomainID, &tags, &h.ArchivedAt, &h.CreatedAt, &h.UpdatedAt); err != nil {
 		return Host{}, err
 	}
 	if err := decodeTags(tags, &h.Tags); err != nil {

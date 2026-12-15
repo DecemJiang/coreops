@@ -43,6 +43,7 @@ func (h *Inventory) Register(mux *http.ServeMux, sessions *auth.Sessions) {
 	mux.Handle("GET /api/hosts/{id}", require(h.getHost))
 	mux.Handle("PUT /api/hosts/{id}", require(h.updateHost))
 	mux.Handle("DELETE /api/hosts/{id}", require(h.deleteHost))
+	mux.Handle("POST /api/hosts/{id}/restore", require(h.restoreHost))
 	mux.Handle("GET /api/hosts/{id}/accounts", require(h.listHostAccounts))
 	mux.Handle("POST /api/hosts/{id}/accounts", require(h.upsertHostAccount))
 	mux.Handle("PUT /api/hosts/{id}/accounts/{alias}", require(h.putHostAccount))
@@ -157,10 +158,11 @@ func (h *Inventory) listHosts(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	filter := inventory.HostFilter{
-		NodeID:   nodeID,
-		DomainID: domainID,
-		Tag:      r.URL.Query().Get("tag"),
-		Query:    r.URL.Query().Get("q"),
+		NodeID:          nodeID,
+		DomainID:        domainID,
+		Tag:             r.URL.Query().Get("tag"),
+		Query:           r.URL.Query().Get("q"),
+		IncludeArchived: r.URL.Query().Get("include_archived") == "1",
 	}
 	hosts, err := h.svc.ListHosts(r.Context(), filter)
 	if err != nil {
@@ -402,7 +404,7 @@ func (h *Inventory) updateHost(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, updated)
 }
 
-// deleteHost 处理 DELETE /api/hosts/{id}
+// deleteHost 处理 DELETE /api/hosts/{id}，改为归档（写 archived_at）并保留会话历史
 func (h *Inventory) deleteHost(w http.ResponseWriter, r *http.Request) {
 	id, ok := pathUUID(w, r)
 	if !ok {
@@ -421,16 +423,41 @@ func (h *Inventory) deleteHost(w http.ResponseWriter, r *http.Request) {
 		Action:     "host.delete",
 		TargetType: "host",
 		TargetID:   id.String(),
+		Detail:     map[string]any{"name": existing.Name, "address": existing.Address, "archived": true},
+	}) {
+		return
+	}
+	if err := h.store.ArchiveHost(r.Context(), id); err != nil {
+		writeInventoryErr(w, err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+// restoreHost 处理 POST /api/hosts/{id}/restore，清空 archived_at 并写审计
+func (h *Inventory) restoreHost(w http.ResponseWriter, r *http.Request) {
+	id, ok := pathUUID(w, r)
+	if !ok {
+		return
+	}
+	existing, err := h.store.GetHost(r.Context(), id)
+	if err != nil {
+		writeInventoryErr(w, err)
+		return
+	}
+	if !h.requireHostManager(w, r, rbac.ActionInventoryManage, existing) {
+		return
+	}
+	if !writeAudit(w, r, h.auditor, audit.Entry{
+		ActorID:    auditActor(r),
+		Action:     "host.restore",
+		TargetType: "host",
+		TargetID:   id.String(),
 		Detail:     map[string]any{"name": existing.Name, "address": existing.Address},
 	}) {
 		return
 	}
-	if err := h.store.DeleteHost(r.Context(), id); err != nil {
-		// 会话历史外键阻止删除时给出明确提示，而不是 500
-		if errors.Is(err, inventory.ErrHostHasSessions) {
-			http.Error(w, "主机存在会话历史，无法删除", http.StatusConflict)
-			return
-		}
+	if err := h.store.RestoreHost(r.Context(), id); err != nil {
 		writeInventoryErr(w, err)
 		return
 	}
@@ -720,6 +747,8 @@ func writeInventoryErr(w http.ResponseWriter, err error) {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 	case errors.Is(err, inventory.ErrNotFound):
 		http.Error(w, "not found", http.StatusNotFound)
+	case errors.Is(err, inventory.ErrHostArchived):
+		http.Error(w, "主机已归档", http.StatusConflict)
 	case errors.Is(err, inventory.ErrConflict):
 		http.Error(w, err.Error(), http.StatusConflict)
 	default:

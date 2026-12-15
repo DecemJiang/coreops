@@ -336,6 +336,27 @@ func TestTerminalRejectsWithoutGrantBeforeUpgrade(t *testing.T) {
 	}
 }
 
+// TestTerminalRejectsArchivedHost 校验已归档主机在升级前返回 409「主机已归档」且节点收不到 terminal_open
+func TestTerminalRejectsArchivedHost(t *testing.T) {
+	env := newTestEnv(t, true)
+	now := time.Now()
+	env.hosts.host.ArchivedAt = &now
+
+	rec := env.doGet("/api/hosts/" + env.hostID.String() + "/terminal?account=ops")
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("状态码 = %d, 期望 409，响应 %s", rec.Code, rec.Body.String())
+	}
+	if got := strings.TrimSpace(rec.Body.String()); got != "主机已归档" {
+		t.Fatalf("响应体 = %q, 期望 主机已归档", got)
+	}
+	if n := env.peer.countType(tunnel.TypeTerminalOpen); n != 0 {
+		t.Fatalf("节点收到 %d 条 terminal_open, 期望 0", n)
+	}
+	if n := env.sessions.startedCount(); n != 0 {
+		t.Fatalf("创建了 %d 条终端会话, 期望 0", n)
+	}
+}
+
 // TestTerminalRequiresAccountParam 校验缺少 account 查询参数返回 400
 func TestTerminalRequiresAccountParam(t *testing.T) {
 	env := newTestEnv(t, true)

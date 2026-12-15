@@ -182,6 +182,10 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if !g.authorize(w, r, user, host, alias) {
 		return
 	}
+	if host.ArchivedAt != nil {
+		http.Error(w, "主机已归档", http.StatusConflict)
+		return
+	}
 	account, err := g.hosts.GetHostAccount(r.Context(), host.ID, alias)
 	if err != nil {
 		writeStoreErr(w, err)

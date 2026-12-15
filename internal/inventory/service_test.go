@@ -84,8 +84,11 @@ func (s *stubStore) UpsertHost(_ context.Context, h Host) (Host, error) {
 	return h, nil
 }
 
-// DeleteHost 删除主机
-func (s *stubStore) DeleteHost(context.Context, uuid.UUID) error { return nil }
+// ArchiveHost 归档主机
+func (s *stubStore) ArchiveHost(context.Context, uuid.UUID) error { return nil }
+
+// RestoreHost 恢复主机
+func (s *stubStore) RestoreHost(context.Context, uuid.UUID) error { return nil }
 
 // UpsertHostAccount 记录账户
 func (s *stubStore) UpsertHostAccount(context.Context, HostAccount) error { return nil }

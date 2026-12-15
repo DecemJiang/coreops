@@ -11,7 +11,9 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"sync"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
 
@@ -149,5 +151,36 @@ func TestDownloadStopsAtActualSizeLimit(t *testing.T) {
 	}
 	if peer.closeCount() == 0 {
 		t.Fatal("超出上限后未发送 sftp_close")
+	}
+}
+
+// TestSFTPRejectsArchivedHost 验证已归档主机的 SFTP 操作返回 409「主机已归档」且不联系节点
+func TestSFTPRejectsArchivedHost(t *testing.T) {
+	peer := &streamPeer{}
+	now := time.Now()
+	host := inventory.Host{ID: uuid.New(), NodeID: uuid.New(), Address: "127.0.0.1", Port: 22, ArchivedAt: &now}
+	svc := NewService(
+		stubHosts{host: host, account: inventory.HostAccount{HostID: host.ID, Alias: "app", Username: "tester"}},
+		stubPeers{peer: peer},
+		stubAuditor{},
+		func(context.Context) (auth.User, bool) {
+			return auth.User{ID: uuid.New(), IsPlatformAdmin: true}, true
+		},
+	)
+
+	req := httptest.NewRequest(http.MethodGet,
+		"/api/hosts/"+host.ID.String()+"/sftp/download?account=app&path=/data/a.bin", nil)
+	req.SetPathValue("id", host.ID.String())
+	rec := httptest.NewRecorder()
+	svc.Download(rec, req)
+
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("状态码 = %d, 期望 409，响应 %s", rec.Code, rec.Body.String())
+	}
+	if got := strings.TrimSpace(rec.Body.String()); got != "主机已归档" {
+		t.Fatalf("响应体 = %q, 期望 主机已归档", got)
+	}
+	if peer.closeCount() != 0 {
+		t.Fatalf("归档主机不应建立 SFTP 会话，收到 %d 条 sftp_close", peer.closeCount())
 	}
 }
