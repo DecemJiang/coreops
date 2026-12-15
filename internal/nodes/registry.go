@@ -32,6 +32,9 @@ var ErrInvalidCSR = errors.New("CSR 无效")
 // ErrNodeNotFound 节点不存在
 var ErrNodeNotFound = errors.New("节点不存在")
 
+// ErrFingerprintMismatch 节点已固定其他证书指纹，首次连接写回被拒绝
+var ErrFingerprintMismatch = errors.New("证书指纹不一致")
+
 // tokenTTL 注册令牌有效期
 const tokenTTL = 24 * time.Hour
 
@@ -73,14 +76,46 @@ func (r *Registry) CertFingerprint(ctx context.Context, nodeID uuid.UUID) (strin
 	return fp, nil
 }
 
-// SetCertFingerprint 写回节点证书指纹（历史节点首次连接时迁移）；节点不存在时返回 ErrNodeNotFound
+// SetCertFingerprint 条件写回节点证书指纹（仅当为空时固定），并在同事务内写审计；
+// 已固定其他指纹时返回 ErrFingerprintMismatch，节点不存在返回 ErrNodeNotFound，审计失败则回滚
 func (r *Registry) SetCertFingerprint(ctx context.Context, nodeID uuid.UUID, fp string) error {
-	tag, err := r.pool.Exec(ctx, `update nodes set cert_fingerprint = $2 where id = $1`, nodeID, fp)
+	tx, err := r.pool.Begin(ctx)
+	if err != nil {
+		return fmt.Errorf("开启指纹固定事务: %w", err)
+	}
+	defer tx.Rollback(ctx) // 已提交时回滚为空操作
+
+	tag, err := tx.Exec(ctx,
+		`update nodes set cert_fingerprint = $2 where id = $1 and cert_fingerprint = ''`, nodeID, fp)
 	if err != nil {
 		return fmt.Errorf("更新节点证书指纹: %w", err)
 	}
 	if tag.RowsAffected() == 0 {
-		return ErrNodeNotFound
+		var existing string
+		err := tx.QueryRow(ctx, `select cert_fingerprint from nodes where id = $1`, nodeID).Scan(&existing)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return ErrNodeNotFound
+		}
+		if err != nil {
+			return fmt.Errorf("查询节点证书指纹: %w", err)
+		}
+		// 并发下已被固定为同一指纹视为幂等成功，否则拒绝
+		if existing != fp {
+			return ErrFingerprintMismatch
+		}
+		return nil
+	}
+	// 固定指纹与审计必须在同一事务内完成，审计失败则整体回滚
+	if err := r.auditor.LogTx(ctx, tx, audit.Entry{
+		Action:     "node.fingerprint_pin",
+		TargetType: "node",
+		TargetID:   nodeID.String(),
+		Detail:     map[string]any{"node_id": nodeID.String(), "fingerprint": fp},
+	}); err != nil {
+		return fmt.Errorf("写入指纹固定审计: %w", err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return fmt.Errorf("提交指纹固定事务: %w", err)
 	}
 	return nil
 }

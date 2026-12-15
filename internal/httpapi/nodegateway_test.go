@@ -339,3 +339,44 @@ func TestNodeConnectRecordsFingerprintWhenEmpty(t *testing.T) {
 		t.Fatalf("cert_fingerprint = %q, 期望 %q", got, want)
 	}
 }
+
+// TestNodeConnectRejectsWhenAuditFails 校验写回指纹时审计失败则返回 500 且不升级、不落库
+func TestNodeConnectRejectsWhenAuditFails(t *testing.T) {
+	ctx, pool := integrationPool(t)
+	_, node, ca := setupGatewayNode(t, ctx, pool, "指纹审计失败节点")
+	if _, err := pool.Exec(ctx,
+		`update nodes set cert_fingerprint = '' where id = $1`, node.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	clientCert := clientCertFor(t, ca, node.ID.String())
+	hub := tunnel.NewHub()
+	mux := http.NewServeMux()
+	// auditor 为 nil 模拟审计服务不可用，状态变更必须 fail closed
+	NewNodeGateway(hub, nodes.NewRegistry(pool, ca, nil)).Register(mux)
+
+	srv := httptest.NewUnstartedServer(mux)
+	srv.TLS = &tls.Config{ClientCAs: ca.CertPool(), ClientAuth: tls.VerifyClientCertIfGiven}
+	srv.StartTLS()
+	defer srv.Close()
+
+	conn, resp, err := dialGateway(t, srv, clientCert)
+	if err == nil {
+		conn.Close()
+		t.Fatal("审计不可用时不应升级成功")
+	}
+	if resp == nil || resp.StatusCode != http.StatusInternalServerError {
+		t.Fatalf("状态码 = %v, 期望 500", resp)
+	}
+	if _, ok := hub.Peer(node.ID); ok {
+		t.Fatal("审计失败节点不应挂载到 Hub")
+	}
+	var got string
+	if err := pool.QueryRow(ctx,
+		`select cert_fingerprint from nodes where id = $1`, node.ID).Scan(&got); err != nil {
+		t.Fatal(err)
+	}
+	if got != "" {
+		t.Fatalf("审计失败后 cert_fingerprint = %q, 期望为空", got)
+	}
+}

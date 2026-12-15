@@ -91,7 +91,14 @@ func (g *NodeGateway) Connect(w http.ResponseWriter, r *http.Request) {
 	current := certFingerprint(r.TLS.PeerCertificates[0])
 	if fp == "" {
 		if err := g.status.SetCertFingerprint(r.Context(), nodeID, current); err != nil {
-			http.Error(w, "internal server error", http.StatusInternalServerError)
+			switch {
+			case errors.Is(err, nodes.ErrFingerprintMismatch):
+				http.Error(w, "certificate revoked", http.StatusForbidden)
+			case errors.Is(err, nodes.ErrNodeNotFound):
+				http.Error(w, "forbidden", http.StatusForbidden)
+			default:
+				http.Error(w, "internal server error", http.StatusInternalServerError)
+			}
 			return
 		}
 	} else if fp != current {
