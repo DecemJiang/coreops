@@ -19,6 +19,7 @@ import (
 
 	"github.com/coreops/coreops/internal/audit"
 	"github.com/coreops/coreops/internal/auth"
+	"github.com/coreops/coreops/internal/cmdb"
 	"github.com/coreops/coreops/internal/config"
 	"github.com/coreops/coreops/internal/httpapi"
 	"github.com/coreops/coreops/internal/inventory"
@@ -102,6 +103,8 @@ func New(cfg config.Config, deps Deps) (*http.Server, error) {
 		// inventory 路由全部要求登录，写操作的权限判定在 handler 内经 rbac 完成
 		invStore := inventory.NewPGStore(deps.Pool)
 		httpapi.NewInventory(invStore, auditor).Register(mux, sessions)
+		// CMDB 资产接口：资产读写按主机范围判定，字段定义维护仅全局 cmdb:manage
+		httpapi.NewCMDB(cmdb.NewStore(deps.Pool), invStore, auditor).Register(mux, sessions)
 		// 节点创建与注册换证：创建走 inventory:manage，注册以一次性令牌为凭据
 		registry := nodes.NewRegistry(deps.Pool, nodeCA, auditor)
 		httpapi.NewNodes(registry, nodeCA, invStore, auditor).Register(mux, sessions)

@@ -374,8 +374,23 @@ func (h *Inventory) updateHost(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	// 先按原始键检测资产等保留字段，再解码为主机结构体
+	var raw map[string]json.RawMessage
+	if !decodeJSON(w, r, &raw) {
+		return
+	}
+	if err := inventory.ValidateHostUpdateKeys(raw); err != nil {
+		writeInventoryErr(w, err)
+		return
+	}
+	body, err := json.Marshal(raw)
+	if err != nil {
+		http.Error(w, "invalid request body", http.StatusBadRequest)
+		return
+	}
 	var host inventory.Host
-	if !decodeJSON(w, r, &host) {
+	if err := json.Unmarshal(body, &host); err != nil {
+		http.Error(w, "invalid request body", http.StatusBadRequest)
 		return
 	}
 	host.ID = id

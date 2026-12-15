@@ -6,6 +6,7 @@ package inventory
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"strings"
 
@@ -175,6 +176,23 @@ func (s *Service) ValidateGrant(g rbac.Grant) error {
 // ValidateHost 校验主机入参，供 HTTP 入口在写审计前复用，避免为非法请求留下审计记录
 func ValidateHost(h Host) error {
 	return validateHost(h)
+}
+
+// hostReservedFields 不得经 PUT /api/hosts/{id} 写入的列；资产字段统一走 CMDB 接口，归档与主机密钥各有专用入口
+var hostReservedFields = map[string]bool{
+	"idc": true, "rack": true, "purpose": true, "owner": true, "env": true,
+	"cpu_cores": true, "mem_mb": true, "disk_gb": true, "asset_no": true,
+	"ssh_host_key": true, "archived_at": true,
+}
+
+// ValidateHostUpdateKeys 拒绝更新主机请求体中出现资产、归档或主机密钥字段，避免双写入口
+func ValidateHostUpdateKeys(raw map[string]json.RawMessage) error {
+	for k := range raw {
+		if hostReservedFields[k] {
+			return fmt.Errorf("%w: 字段 %s 需通过对应专用接口维护", ErrInvalid, k)
+		}
+	}
+	return nil
 }
 
 // ValidateHostAccount 校验主机账户入参，供 HTTP 入口在写审计前复用
