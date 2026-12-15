@@ -1,14 +1,27 @@
 <!-- 文件名: TasksPage.vue 描述: 批量任务列表页，展示状态、类型、创建人与时间并跳转新建 作者: 江超欢 创建日期: 2026-12-15 -->
 <script setup lang="ts">
+import { ElMessage } from "element-plus"
 import { onMounted, ref } from "vue"
 import { useRouter } from "vue-router"
 
+import { ApiError, api } from "../api/client"
+import { createNodeUpgrade, listNodePackages, listNodes, type NodeInfo, type NodePackage } from "../api/nodes"
 import { listTasks, type Task } from "../api/tasks"
 
 const router = useRouter()
 const rows = ref<Task[]>([])
 const loading = ref(false)
 const errorText = ref("")
+
+// 平台管理员才显示节点升级入口，最终权限仍由后端判定
+const isAdmin = ref(false)
+const upgradeOpen = ref(false)
+const packages = ref<NodePackage[]>([])
+const nodes = ref<NodeInfo[]>([])
+const upgradePackageId = ref("")
+const upgradeNodeIds = ref<string[]>([])
+const upgradeSubmitting = ref(false)
+const upgradeError = ref("")
 
 // formatTime 把 RFC3339 时间渲染为本地时间
 function formatTime(value: string): string {
@@ -54,7 +67,60 @@ function create() {
   void router.push("/tasks/new")
 }
 
-onMounted(load)
+// loadMe 查询当前用户是否平台管理员，用于决定是否展示节点升级入口
+async function loadMe() {
+  try {
+    const me = await api.get<{ is_platform_admin?: boolean }>("/api/me")
+    isAdmin.value = me?.is_platform_admin === true
+  } catch {
+    // 加载失败时不展示管理员入口
+  }
+}
+
+// openUpgrade 打开节点升级表单并加载升级包与节点列表
+async function openUpgrade() {
+  upgradeOpen.value = true
+  upgradeError.value = ""
+  try {
+    const [pkgList, nodeList] = await Promise.all([listNodePackages(), listNodes()])
+    packages.value = pkgList
+    nodes.value = nodeList
+  } catch {
+    upgradeError.value = "加载升级包或节点列表失败"
+  }
+}
+
+// submitUpgrade 提交节点升级任务，成功后跳到任务详情
+async function submitUpgrade() {
+  upgradeError.value = ""
+  if (!upgradePackageId.value) {
+    upgradeError.value = "请选择升级包"
+    return
+  }
+  if (upgradeNodeIds.value.length === 0) {
+    upgradeError.value = "请至少选择一个节点"
+    return
+  }
+  upgradeSubmitting.value = true
+  try {
+    const created = await createNodeUpgrade(upgradePackageId.value, upgradeNodeIds.value)
+    ElMessage.success("升级任务已创建")
+    await router.push(`/tasks/${created.id}`)
+  } catch (err) {
+    if (err instanceof ApiError && err.status === 403) {
+      upgradeError.value = "仅平台管理员可创建节点升级任务"
+    } else {
+      upgradeError.value = "创建节点升级任务失败"
+    }
+  } finally {
+    upgradeSubmitting.value = false
+  }
+}
+
+onMounted(() => {
+  void load()
+  void loadMe()
+})
 </script>
 
 <template>
@@ -64,9 +130,51 @@ onMounted(load)
         <span class="title">批量任务</span>
         <div class="actions">
           <el-button @click="load">刷新</el-button>
+          <el-button v-if="isAdmin" class="upgrade-open" @click="openUpgrade">节点升级</el-button>
           <el-button type="primary" @click="create">新建任务</el-button>
         </div>
       </div>
+
+      <el-card v-if="upgradeOpen" class="upgrade-panel" shadow="never">
+        <div class="upgrade-title">节点升级</div>
+        <el-alert
+          v-if="upgradeError"
+          :title="upgradeError"
+          type="error"
+          show-icon
+          :closable="false"
+          class="upgrade-alert"
+        />
+        <el-form label-width="90px">
+          <el-form-item label="升级包">
+            <el-select v-model="upgradePackageId" placeholder="选择升级包" class="full">
+              <el-option
+                v-for="pkg in packages"
+                :key="pkg.id"
+                :label="`${pkg.version} (${pkg.arch || 'any'})`"
+                :value="pkg.id"
+              />
+            </el-select>
+          </el-form-item>
+          <el-form-item label="目标节点">
+            <el-select v-model="upgradeNodeIds" multiple placeholder="选择节点" class="full">
+              <el-option
+                v-for="node in nodes"
+                :key="node.id"
+                :label="`${node.name} (${node.version || '未知版本'})`"
+                :value="node.id"
+                :disabled="node.status === 'disabled'"
+              />
+            </el-select>
+          </el-form-item>
+          <el-form-item>
+            <el-button type="primary" class="upgrade-submit" :loading="upgradeSubmitting" @click="submitUpgrade">
+              提交升级
+            </el-button>
+            <el-button @click="upgradeOpen = false">取消</el-button>
+          </el-form-item>
+        </el-form>
+      </el-card>
 
       <el-alert v-if="errorText" :title="errorText" type="error" show-icon :closable="false" />
 
@@ -113,5 +221,18 @@ onMounted(load)
 .actions {
   display: flex;
   gap: 8px;
+}
+.upgrade-panel {
+  margin-bottom: 16px;
+}
+.upgrade-title {
+  font-weight: 600;
+  margin-bottom: 12px;
+}
+.upgrade-alert {
+  margin-bottom: 12px;
+}
+.full {
+  width: 100%;
 }
 </style>

@@ -90,6 +90,54 @@ describe("TasksPage", () => {
     expect(wrapper.text()).toContain("succeeded")
     expect(wrapper.text()).toContain("u-111111")
   })
+
+  it("submits node_upgrade payload with package_id and node_ids", async () => {
+    vi.mocked(api.get).mockImplementation((path: string) => {
+      if (path === "/api/me") return Promise.resolve({ is_platform_admin: true })
+      if (path.startsWith("/api/tasks")) return Promise.resolve(tasks)
+      if (path === "/api/node-packages")
+        return Promise.resolve([
+          {
+            id: "p-1",
+            version: "2.0.0",
+            arch: "linux-amd64",
+            sha256: "abc",
+            size_bytes: 10,
+            uploaded_by: "u-1",
+            created_at: "2026-12-15T10:00:00Z",
+          },
+        ])
+      if (path === "/api/nodes")
+        return Promise.resolve([
+          { id: "n-1", name: "node-a", status: "online", version: "1.0.0" },
+          { id: "n-2", name: "node-b", status: "disabled", version: "1.0.0" },
+        ])
+      return Promise.reject(new Error(`unexpected ${path}`))
+    })
+    vi.mocked(api.post).mockResolvedValue({ ...tasks[0], id: "t-up" })
+
+    const wrapper = mount(TasksPage, { global: { plugins: [ElementPlus] } })
+    await flushPromises()
+
+    await wrapper.find(".upgrade-open").trigger("click")
+    await flushPromises()
+
+    const selects = wrapper.findAllComponents({ name: "ElSelect" })
+    expect(selects.length).toBe(2)
+    await selects[0].vm.$emit("update:modelValue", "p-1")
+    await selects[1].vm.$emit("update:modelValue", ["n-1"])
+    await flushPromises()
+
+    await wrapper.find(".upgrade-submit").trigger("click")
+    await flushPromises()
+
+    expect(api.post).toHaveBeenCalledWith("/api/tasks", {
+      kind: "node_upgrade",
+      package_id: "p-1",
+      node_ids: ["n-1"],
+    })
+    expect(pushMock).toHaveBeenCalledWith("/tasks/t-up")
+  })
 })
 
 describe("TaskNewPage", () => {
