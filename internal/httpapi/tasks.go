@@ -46,6 +46,7 @@ func (h *Tasks) Register(mux *http.ServeMux, sessions *auth.Sessions) {
 	mux.Handle("GET /api/tasks/{id}", require(h.get))
 	mux.Handle("GET /api/tasks/{id}/targets/{hostID}/output", require(h.output))
 	mux.Handle("POST /api/tasks/{id}/rollback", require(h.rollback))
+	mux.Handle("POST /api/tasks/{id}/retry", require(h.retry))
 }
 
 // taskView 任务创建响应体
@@ -234,6 +235,30 @@ func (h *Tasks) rollback(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	created, err := h.svc.Rollback(r.Context(), user, id)
+	if err != nil {
+		writeTaskErr(w, err)
+		return
+	}
+	targets, err := h.svc.Targets(r.Context(), created.ID)
+	if err != nil {
+		writeTaskErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusCreated, toTaskView(created, targets))
+}
+
+// retry 处理 POST /api/tasks/{id}/retry，返回新建的重试任务
+func (h *Tasks) retry(w http.ResponseWriter, r *http.Request) {
+	user, ok := UserFrom(r.Context())
+	if !ok {
+		http.Error(w, "unauthorized", http.StatusUnauthorized)
+		return
+	}
+	id, ok := pathUUID(w, r)
+	if !ok {
+		return
+	}
+	created, err := h.svc.Retry(r.Context(), user, id)
 	if err != nil {
 		writeTaskErr(w, err)
 		return

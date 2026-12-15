@@ -109,6 +109,10 @@ func TestTasksEndpointRequiresAuth(t *testing.T) {
 	if rec.Code != http.StatusUnauthorized {
 		t.Fatalf("回滚状态码 = %d, 期望 401", rec.Code)
 	}
+	rec = doJSON(mux, http.MethodPost, "/api/tasks/"+uuid.NewString()+"/retry", nil, ``)
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("重试状态码 = %d, 期望 401", rec.Code)
+	}
 }
 
 // TestCreateTaskRejectsUnauthorizedHosts 集成：目标 [H1,H2] 中仅 H1 有授权
@@ -638,5 +642,108 @@ func TestCreateTaskAuditFailureAbortsCreate(t *testing.T) {
 	}
 	if taskCount != 0 {
 		t.Fatalf("审计失败仍落任务 %d 条", taskCount)
+	}
+}
+
+// TestRetryTaskEndpoint 集成：重试返回 201 新任务；无可重试目标/非 command|deploy 返回 400，无关用户 403，不存在 404
+func TestRetryTaskEndpoint(t *testing.T) {
+	f := newTaskTestFixture(t, 2)
+	h1, h2 := f.hosts[0], f.hosts[1]
+	f.addAccount(t, h1, "root")
+	f.addAccount(t, h2, "root")
+
+	adminID := insertTestUser(t, f.pool, true)
+	t.Cleanup(func() {
+		f.pool.Exec(context.Background(), `update tasks set parent_task_id = null where created_by = $1`, adminID)
+		f.pool.Exec(context.Background(), `delete from tasks where created_by = $1`, adminID)
+	})
+	sessions := auth.NewSessions(f.pool, time.Hour)
+	cookie := newTestSession(t, sessions, adminID)
+	mux := http.NewServeMux()
+	NewTasks(task.NewService(task.NewStore(f.pool), f.inv, &tunnel.Hub{}, audit.New(f.pool))).Register(mux, sessions)
+	store := task.NewStore(f.pool)
+
+	now := time.Now().UTC()
+	exit := 1
+	createdTask := func(kind string, targets []task.Target) task.Task {
+		t.Helper()
+		tk := task.Task{
+			ID: uuid.New(), Kind: kind, CreatedBy: adminID, Status: "failed",
+			Content:  []byte(`{"command":"echo hi"}`),
+			Strategy: task.Strategy{BatchSize: 10, Concurrency: 5, OnFailure: "continue", TimeoutSeconds: 300},
+		}
+		for i := range targets {
+			targets[i].TaskID = tk.ID
+			if targets[i].TargetType == "" {
+				targets[i].TargetType = "host"
+			}
+			if targets[i].AccountAlias == "" {
+				targets[i].AccountAlias = "root"
+			}
+			targets[i].FinishedAt = &now
+		}
+		if err := store.Create(f.ctx, tk, targets); err != nil {
+			t.Fatal(err)
+		}
+		return tk
+	}
+	orig := createdTask("command", []task.Target{
+		{TargetID: h1, NodeID: f.nodeID, Status: "succeeded"},
+		{TargetID: h2, NodeID: f.nodeID, Status: "failed", ExitCode: &exit, Stdout: "err-out", ErrorMessage: "exit 1"},
+	})
+
+	rec := doJSON(mux, http.MethodPost, "/api/tasks/"+orig.ID.String()+"/retry", cookie, "")
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("重试状态码 = %d，期望 201，响应 %s", rec.Code, rec.Body.String())
+	}
+	var resp taskCreateResp
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("解析重试响应: %v (%s)", err, rec.Body.String())
+	}
+	if resp.ID == uuid.Nil || resp.ID == orig.ID || resp.Kind != "command" || resp.Status != "pending" {
+		t.Fatalf("重试响应不符: %+v", resp)
+	}
+	if len(resp.Targets) != 1 || resp.Targets[0].TargetID != h2 || resp.Targets[0].Status != "pending" ||
+		resp.Targets[0].AccountAlias != "root" || resp.Targets[0].ErrorMessage != "" {
+		t.Fatalf("重试响应目标不符: %+v", resp.Targets)
+	}
+	var parentID *uuid.UUID
+	if err := f.pool.QueryRow(f.ctx, `select parent_task_id from tasks where id = $1`, resp.ID).Scan(&parentID); err != nil {
+		t.Fatal(err)
+	}
+	if parentID == nil || *parentID != orig.ID {
+		t.Fatalf("parent_task_id = %v，期望 %s", parentID, orig.ID)
+	}
+
+	// 无可重试目标返回 400
+	successOnly := createdTask("command", []task.Target{
+		{TargetID: h1, NodeID: f.nodeID, Status: "succeeded"},
+	})
+	rec = doJSON(mux, http.MethodPost, "/api/tasks/"+successOnly.ID.String()+"/retry", cookie, "")
+	if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "无可重试目标") {
+		t.Fatalf("无可重试目标状态码 = %d，期望 400，响应 %s", rec.Code, rec.Body.String())
+	}
+
+	// 非 command/deploy 任务返回 400
+	rollbackTask := createdTask("rollback", []task.Target{
+		{TargetID: h1, NodeID: f.nodeID, Status: "failed"},
+	})
+	rec = doJSON(mux, http.MethodPost, "/api/tasks/"+rollbackTask.ID.String()+"/retry", cookie, "")
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("回滚任务重试状态码 = %d，期望 400，响应 %s", rec.Code, rec.Body.String())
+	}
+
+	// 不可见原任务的用户返回 403
+	otherID := insertTestUser(t, f.pool, false)
+	otherCookie := newTestSession(t, sessions, otherID)
+	rec = doJSON(mux, http.MethodPost, "/api/tasks/"+orig.ID.String()+"/retry", otherCookie, "")
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("无关用户重试状态码 = %d，期望 403，响应 %s", rec.Code, rec.Body.String())
+	}
+
+	// 不存在返回 404
+	rec = doJSON(mux, http.MethodPost, "/api/tasks/"+uuid.NewString()+"/retry", cookie, "")
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("不存在任务重试状态码 = %d，期望 404", rec.Code)
 	}
 }

@@ -442,3 +442,176 @@ func TestRollbackRejectsInvalidAndExpired(t *testing.T) {
 		t.Fatalf("不存在的任务 err = %v，期望 ErrNotFound", err)
 	}
 }
+
+// TestRetryOnlyIncludesFailedTargets 验证重试只复制 failed/interrupted 目标并重置状态与输出
+func TestRetryOnlyIncludesFailedTargets(t *testing.T) {
+	e := newRollbackTestEnv(t)
+	h1 := e.addHost(t, true)
+	h2 := e.addHost(t, true)
+	h3 := e.addHost(t, true)
+	exit := 1
+	orig := e.createOriginalTask(t, "command", []Target{
+		{TargetID: h1.ID, NodeID: e.nodeID, AccountAlias: "root", Status: "succeeded"},
+		{TargetID: h2.ID, NodeID: e.nodeID, AccountAlias: "root", Status: "failed",
+			ExitCode: &exit, Stdout: "out", Stderr: "err", OutputTruncated: true,
+			DurationMS: 123, ErrorMessage: "exit 1", Backup: []byte(`[{"dest":"/a"}]`)},
+		{TargetID: h3.ID, NodeID: e.nodeID, AccountAlias: "root", Status: "interrupted"},
+	})
+
+	admin := auth.User{ID: e.userID, IsPlatformAdmin: true}
+	created, err := e.svc.Retry(e.ctx, admin, orig.ID)
+	if err != nil {
+		t.Fatalf("Retry 失败: %v", err)
+	}
+	if created.ID == orig.ID || created.Kind != "command" || created.CreatedBy != e.userID || created.Status != "pending" {
+		t.Fatalf("新任务基础字段不符: %+v", created)
+	}
+	if created.ParentID == nil || *created.ParentID != orig.ID {
+		t.Fatalf("ParentID = %v，期望 %s", created.ParentID, orig.ID)
+	}
+	if created.Strategy != orig.Strategy {
+		t.Fatalf("策略未沿用原任务: %+v", created.Strategy)
+	}
+	assertJSONEqual(t, created.Content, orig.Content)
+
+	targets, err := e.store.Targets(e.ctx, created.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(targets) != 2 {
+		t.Fatalf("重试目标数 = %d，期望 2: %+v", len(targets), targets)
+	}
+	byHost := map[uuid.UUID]Target{}
+	for _, target := range targets {
+		byHost[target.TargetID] = target
+	}
+	for _, hostID := range []uuid.UUID{h2.ID, h3.ID} {
+		got := byHost[hostID]
+		if got.Status != "pending" || got.AccountAlias != "root" || got.NodeID != e.nodeID ||
+			got.TargetType != "host" || got.ExitCode != nil || got.Stdout != "" || got.Stderr != "" ||
+			got.OutputTruncated || got.DurationMS != 0 || got.ErrorMessage != "" ||
+			len(got.Backup) != 0 || got.StartedAt != nil || got.FinishedAt != nil {
+			t.Fatalf("重试目标 %s 未重置: %+v", hostID, got)
+		}
+	}
+	if _, ok := byHost[h1.ID]; ok {
+		t.Fatalf("成功目标不应进入重试任务")
+	}
+
+	// 审计一条 task.retry，记录原任务、目标数与授权数
+	var detailRaw []byte
+	if err := e.pool.QueryRow(e.ctx,
+		`select detail from audit_logs where action = 'task.retry' and target_id = $1`,
+		orig.ID.String(),
+	).Scan(&detailRaw); err != nil {
+		t.Fatalf("查询 task.retry 审计: %v", err)
+	}
+	var detail map[string]any
+	if err := json.Unmarshal(detailRaw, &detail); err != nil {
+		t.Fatal(err)
+	}
+	if detail["original_task_id"] != orig.ID.String() || detail["targets"] != float64(2) ||
+		detail["authorized"] != float64(2) {
+		t.Fatalf("审计 detail 不符: %v", detail)
+	}
+}
+
+// TestRetryReauthorizesAndRejectsInvalid 验证重试按当前授权判定并拒绝非法状态
+func TestRetryReauthorizesAndRejectsInvalid(t *testing.T) {
+	e := newRollbackTestEnv(t)
+	allowedHost := e.addHost(t, true)
+	deniedHost := e.addHost(t, false)
+	if _, err := e.inv.CreateGrant(e.ctx, rbac.Grant{
+		SubjectID: e.userID,
+		Actions:   []rbac.Action{rbac.ActionHostExec},
+		ScopeType: "host",
+		ScopeIDs:  []uuid.UUID{allowedHost.ID},
+		Effect:    "allow",
+	}); err != nil {
+		t.Fatalf("写入授权: %v", err)
+	}
+	orig := e.createOriginalTask(t, "command", []Target{
+		{TargetID: allowedHost.ID, NodeID: e.nodeID, AccountAlias: "root", Status: "failed"},
+		{TargetID: deniedHost.ID, NodeID: e.nodeID, AccountAlias: "root", Status: "interrupted"},
+	})
+	created, err := e.svc.Retry(e.ctx, auth.User{ID: e.userID}, orig.ID)
+	if err != nil {
+		t.Fatalf("Retry 失败: %v", err)
+	}
+	targets, err := e.store.Targets(e.ctx, created.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	byHost := map[uuid.UUID]Target{}
+	for _, target := range targets {
+		byHost[target.TargetID] = target
+	}
+	if byHost[allowedHost.ID].Status != "pending" {
+		t.Fatalf("有权限目标状态 = %q，期望 pending", byHost[allowedHost.ID].Status)
+	}
+	if got := byHost[deniedHost.ID]; got.Status != "unauthorized" || got.ErrorMessage != "unauthorized" {
+		t.Fatalf("无权限目标 = %+v，期望 unauthorized", got)
+	}
+
+	successOnly := e.createOriginalTask(t, "command", []Target{
+		{TargetID: allowedHost.ID, NodeID: e.nodeID, AccountAlias: "root", Status: "succeeded"},
+	})
+	rollbackTask := e.createOriginalTask(t, "rollback", []Target{
+		{TargetID: allowedHost.ID, NodeID: e.nodeID, AccountAlias: "root", Status: "failed"},
+	})
+	upgradeTask := e.createOriginalTask(t, "node_upgrade", []Target{
+		{TargetID: allowedHost.ID, NodeID: e.nodeID, AccountAlias: "root", Status: "failed"},
+	})
+	archivedHost := e.addHost(t, true)
+	if err := e.inv.ArchiveHost(e.ctx, archivedHost.ID); err != nil {
+		t.Fatalf("归档主机: %v", err)
+	}
+	archivedTask := e.createOriginalTask(t, "command", []Target{
+		{TargetID: archivedHost.ID, NodeID: e.nodeID, AccountAlias: "root", Status: "failed"},
+	})
+
+	otherID := uuid.New()
+	if _, err := e.pool.Exec(e.ctx,
+		`insert into users (id, username, display_name, source) values ($1, $2, '重试测试', 'local')`,
+		otherID, "rt-other-"+otherID.String(),
+	); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		e.pool.Exec(context.Background(), `delete from users where id = $1`, otherID)
+	})
+
+	cases := []struct {
+		name   string
+		user   auth.User
+		taskID uuid.UUID
+		want   string
+	}{
+		{"无可重试目标", auth.User{ID: e.userID}, successOnly.ID, "无可重试目标"},
+		{"回滚任务", auth.User{ID: e.userID}, rollbackTask.ID, "仅 command/deploy 任务支持重试"},
+		{"节点升级任务", auth.User{ID: e.userID}, upgradeTask.ID, "仅 command/deploy 任务支持重试"},
+		{"主机已归档", auth.User{ID: e.userID}, archivedTask.ID, "主机已归档"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := e.svc.Retry(e.ctx, tc.user, tc.taskID)
+			if !errors.Is(err, ErrInvalid) || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("err = %v，期望 ErrInvalid 含 %q", err, tc.want)
+			}
+			var count int
+			if err := e.pool.QueryRow(e.ctx, `select count(*) from tasks where parent_task_id = $1`, tc.taskID).Scan(&count); err != nil {
+				t.Fatal(err)
+			}
+			if count != 0 {
+				t.Fatalf("校验失败仍生成 %d 个子任务", count)
+			}
+		})
+	}
+
+	if _, err := e.svc.Retry(e.ctx, auth.User{ID: otherID}, orig.ID); !errors.Is(err, ErrForbidden) {
+		t.Fatalf("无关用户重试 err = %v，期望 ErrForbidden", err)
+	}
+	if _, err := e.svc.Retry(e.ctx, auth.User{ID: e.userID}, uuid.New()); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("不存在的任务 err = %v，期望 ErrNotFound", err)
+	}
+}

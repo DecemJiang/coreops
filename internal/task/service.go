@@ -306,6 +306,105 @@ func (s *Service) Rollback(ctx context.Context, user auth.User, taskID uuid.UUID
 	return created, nil
 }
 
+// Retry 基于原任务生成重试子任务：仅复制 failed/interrupted 目标并按当前授权重新判定
+func (s *Service) Retry(ctx context.Context, user auth.User, taskID uuid.UUID) (Task, error) {
+	orig, err := s.store.Get(ctx, taskID)
+	if err != nil {
+		return Task{}, err
+	}
+	origTargets, err := s.store.Targets(ctx, taskID)
+	if err != nil {
+		return Task{}, fmt.Errorf("查询原任务目标: %w", err)
+	}
+	canView, err := s.CanView(ctx, user, orig, origTargets)
+	if err != nil {
+		return Task{}, fmt.Errorf("校验任务可见性: %w", err)
+	}
+	if !canView {
+		return Task{}, ErrForbidden
+	}
+	// 仅 command/deploy 支持重试；节点升级需专用编排，回滚任务不应再次重试
+	if orig.Kind != "command" && orig.Kind != "deploy" {
+		return Task{}, fmt.Errorf("%w: 仅 command/deploy 任务支持重试", ErrInvalid)
+	}
+	failedTargets, err := s.store.FailedTargets(ctx, taskID)
+	if err != nil {
+		return Task{}, fmt.Errorf("查询失败目标: %w", err)
+	}
+	if len(failedTargets) == 0 {
+		return Task{}, fmt.Errorf("%w: 无可重试目标", ErrInvalid)
+	}
+
+	var grants []rbac.Grant
+	if !user.IsPlatformAdmin {
+		grants, err = s.inv.ListGrantsForUser(ctx, user.ID)
+		if err != nil {
+			return Task{}, fmt.Errorf("查询用户授权: %w", err)
+		}
+	}
+
+	newTaskID := uuid.New()
+	targets := make([]Target, 0, len(failedTargets))
+	authorized := 0
+	for _, origTarget := range failedTargets {
+		host, err := s.inv.GetHost(ctx, origTarget.TargetID)
+		if err != nil {
+			return Task{}, fmt.Errorf("查询目标主机: %w", err)
+		}
+		if host.ArchivedAt != nil {
+			return Task{}, fmt.Errorf("%w: 主机已归档: %s", ErrInvalid, host.ID)
+		}
+		target := Target{
+			TaskID:       newTaskID,
+			TargetID:     host.ID,
+			NodeID:       origTarget.NodeID,
+			TargetType:   "host",
+			AccountAlias: origTarget.AccountAlias,
+			Status:       "pending",
+		}
+		if !user.IsPlatformAdmin && !allowed(grants, user.ID, actionForKind(orig.Kind), host, target.AccountAlias) {
+			target.Status = "unauthorized"
+			target.ErrorMessage = "unauthorized"
+		} else {
+			authorized++
+		}
+		targets = append(targets, target)
+	}
+
+	parentID := orig.ID
+	created := Task{
+		ID:        newTaskID,
+		Kind:      orig.Kind,
+		CreatedBy: user.ID,
+		ParentID:  &parentID,
+		Status:    "pending",
+		Content:   append([]byte(nil), orig.Content...),
+		Strategy:  orig.Strategy,
+		CreatedAt: time.Now().UTC(),
+	}
+
+	// 审计先于落库并 fail-closed：审计失败直接返回，不创建重试任务
+	actorID := user.ID
+	if err := s.auditor.Log(ctx, audit.Entry{
+		ActorID:    &actorID,
+		Action:     "task.retry",
+		TargetType: "task",
+		TargetID:   orig.ID.String(),
+		Detail: map[string]any{
+			"original_task_id": orig.ID.String(),
+			"targets":          len(targets),
+			"authorized":       authorized,
+		},
+	}); err != nil {
+		return Task{}, fmt.Errorf("写入任务重试审计: %w", err)
+	}
+
+	if err := s.store.Create(ctx, created, targets); err != nil {
+		return Task{}, fmt.Errorf("创建重试任务: %w", err)
+	}
+	return created, nil
+}
+
 // Targets 查询任务目标列表
 func (s *Service) Targets(ctx context.Context, taskID uuid.UUID) ([]Target, error) {
 	return s.store.Targets(ctx, taskID)
