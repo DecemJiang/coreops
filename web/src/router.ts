@@ -11,6 +11,7 @@ import HostsPage from "./pages/HostsPage.vue"
 import LoginPage from "./pages/LoginPage.vue"
 import ReplayPage from "./pages/ReplayPage.vue"
 import SessionsPage from "./pages/SessionsPage.vue"
+import TaskDetailPage from "./pages/TaskDetailPage.vue"
 import TaskNewPage from "./pages/TaskNewPage.vue"
 import TasksPage from "./pages/TasksPage.vue"
 import TerminalPage from "./pages/TerminalPage.vue"
@@ -32,6 +33,7 @@ const router = createRouter({
         { path: "sessions/:id/replay", component: ReplayPage },
         { path: "tasks", component: TasksPage },
         { path: "tasks/new", component: TaskNewPage },
+        { path: "tasks/:id", component: TaskDetailPage },
       ],
     },
   ],
