@@ -34,6 +34,11 @@ const (
 	TypeRecordingUpload   = "recording_upload"
 	TypeRecordingAck      = "recording_ack"
 
+	TypeCommandDispatch   = "command_dispatch"
+	TypeCommandResult     = "command_result"
+	TypeNodeUpgrade       = "node_upgrade"
+	TypeNodeUpgradeResult = "node_upgrade_result"
+
 	TypeError = "error"
 )
 
@@ -121,6 +126,73 @@ type SFTPUploadRequest struct {
 type SFTPErrorPayload struct {
 	Code    string `json:"code"`
 	Message string `json:"message"`
+}
+
+// FileSpec 文件分发条目；内容 base64 编码并附目标校验和
+type FileSpec struct {
+	Path    string `json:"path"`
+	DataB64 string `json:"data_b64"`
+	SHA256  string `json:"sha256"`
+}
+
+// BackupEntry 文件分发前的备份清单条目
+type BackupEntry struct {
+	Dest   string `json:"dest"`
+	Backup string `json:"backup"`
+	SHA256 string `json:"sha256"`
+}
+
+// CommandDispatch command_dispatch 载荷；凭据只以密文下发，命令/脚本/文件按 kind 取用
+// shortcut: command output base64 in JSON, switch to binary framing if CPU/bandwidth becomes an issue
+type CommandDispatch struct {
+	TaskID        string     `json:"task_id"`
+	HostID        string     `json:"host_id"`
+	Kind          string     `json:"kind"`
+	Address       string     `json:"address"`
+	Port          int        `json:"port"`
+	Username      string     `json:"username"`
+	CiphertextB64 string     `json:"ciphertext_b64"`
+	HostKeyFP     string     `json:"host_key_fp"`
+	Command       string     `json:"command,omitempty"`
+	ScriptB64     string     `json:"script_b64,omitempty"`
+	Files         []FileSpec `json:"files,omitempty"`
+	Backup        bool       `json:"backup"`
+	TimeoutSec    int        `json:"timeout_sec"`
+}
+
+// CommandResult command_result 载荷；输出 base64 编码，backup 为本次文件分发的备份清单
+type CommandResult struct {
+	TaskID          string        `json:"task_id"`
+	HostID          string        `json:"host_id"`
+	Status          string        `json:"status"`
+	ExitCode        int           `json:"exit_code"`
+	StdoutB64       string        `json:"stdout_b64"`
+	StderrB64       string        `json:"stderr_b64"`
+	Truncated       bool          `json:"truncated"`
+	Error           string        `json:"error"`
+	Backup          []BackupEntry `json:"backup,omitempty"`
+	ObservedHostKey string        `json:"observed_host_key,omitempty"`
+	DurationMS      int64         `json:"duration_ms"`
+}
+
+// UpgradeDispatch node_upgrade 载荷；节点据此下载并校验升级包
+type UpgradeDispatch struct {
+	TaskID       string `json:"task_id"`
+	NodeID       string `json:"node_id"`
+	Version      string `json:"version"`
+	PackageID    string `json:"package_id"`
+	SHA256       string `json:"sha256"`
+	Size         int64  `json:"size"`
+	DownloadPath string `json:"download_path"`
+}
+
+// UpgradeResult node_upgrade_result 载荷
+type UpgradeResult struct {
+	TaskID        string `json:"task_id"`
+	NodeID        string `json:"node_id"`
+	Status        string `json:"status"`
+	VersionBefore string `json:"version_before"`
+	Error         string `json:"error"`
 }
 
 // Envelope 隧道帧；ID 用于请求/响应关联，SessionID 用于把终端帧路由到会话订阅者
