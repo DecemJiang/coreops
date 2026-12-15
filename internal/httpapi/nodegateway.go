@@ -6,6 +6,9 @@ package httpapi
 
 import (
 	"context"
+	"crypto/sha256"
+	"crypto/x509"
+	"encoding/hex"
 	"errors"
 	"log"
 	"net/http"
@@ -17,9 +20,11 @@ import (
 	"github.com/coreops/coreops/internal/tunnel"
 )
 
-// NodeStatusLookup 查询节点状态；节点不存在时返回 nodes.ErrNodeNotFound
+// NodeStatusLookup 查询节点状态与证书指纹；节点不存在时返回 nodes.ErrNodeNotFound
 type NodeStatusLookup interface {
 	NodeStatus(ctx context.Context, id uuid.UUID) (string, error)
+	CertFingerprint(ctx context.Context, id uuid.UUID) (string, error)
+	SetCertFingerprint(ctx context.Context, id uuid.UUID, fp string) error
 }
 
 // NodeGateway 节点隧道入口
@@ -73,6 +78,27 @@ func (g *NodeGateway) Connect(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// 校验客户端证书指纹；为空的历史节点首次连接时写回一次，视为迁移
+	fp, err := g.status.CertFingerprint(r.Context(), nodeID)
+	if errors.Is(err, nodes.ErrNodeNotFound) {
+		http.Error(w, "forbidden", http.StatusForbidden)
+		return
+	}
+	if err != nil {
+		http.Error(w, "internal server error", http.StatusInternalServerError)
+		return
+	}
+	current := certFingerprint(r.TLS.PeerCertificates[0])
+	if fp == "" {
+		if err := g.status.SetCertFingerprint(r.Context(), nodeID, current); err != nil {
+			http.Error(w, "internal server error", http.StatusInternalServerError)
+			return
+		}
+	} else if fp != current {
+		http.Error(w, "certificate revoked", http.StatusForbidden)
+		return
+	}
+
 	conn, err := g.upgrader.Upgrade(w, r, nil)
 	if err != nil {
 		log.Printf("节点 %s WebSocket 升级失败: %v", nodeID, err)
@@ -80,4 +106,10 @@ func (g *NodeGateway) Connect(w http.ResponseWriter, r *http.Request) {
 	}
 	// 读循环由 Peer 启动，handler 阻塞到连接结束，避免连接被提前回收
 	g.hub.Attach(nodeID, conn).Wait()
+}
+
+// certFingerprint 计算证书 DER 的 SHA-256 小写十六进制指纹，与注册时落库格式一致
+func certFingerprint(cert *x509.Certificate) string {
+	sum := sha256.Sum256(cert.Raw)
+	return hex.EncodeToString(sum[:])
 }

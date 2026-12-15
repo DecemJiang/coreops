@@ -60,6 +60,31 @@ func (r *Registry) NodeStatus(ctx context.Context, nodeID uuid.UUID) (string, er
 	return status, nil
 }
 
+// CertFingerprint 查询节点的证书指纹；节点不存在时返回 ErrNodeNotFound
+func (r *Registry) CertFingerprint(ctx context.Context, nodeID uuid.UUID) (string, error) {
+	var fp string
+	err := r.pool.QueryRow(ctx, `select cert_fingerprint from nodes where id = $1`, nodeID).Scan(&fp)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return "", ErrNodeNotFound
+	}
+	if err != nil {
+		return "", fmt.Errorf("查询节点证书指纹: %w", err)
+	}
+	return fp, nil
+}
+
+// SetCertFingerprint 写回节点证书指纹（历史节点首次连接时迁移）；节点不存在时返回 ErrNodeNotFound
+func (r *Registry) SetCertFingerprint(ctx context.Context, nodeID uuid.UUID, fp string) error {
+	tag, err := r.pool.Exec(ctx, `update nodes set cert_fingerprint = $2 where id = $1`, nodeID, fp)
+	if err != nil {
+		return fmt.Errorf("更新节点证书指纹: %w", err)
+	}
+	if tag.RowsAffected() == 0 {
+		return ErrNodeNotFound
+	}
+	return nil
+}
+
 // CreateNodeWithToken 在站点下创建节点并签发一次性注册令牌，返回明文令牌（仅此一次）
 func (r *Registry) CreateNodeWithToken(ctx context.Context, siteID uuid.UUID, name string) (uuid.UUID, string, error) {
 	raw := make([]byte, 32)
