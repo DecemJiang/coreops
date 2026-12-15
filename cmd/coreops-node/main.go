@@ -6,6 +6,9 @@ package main
 
 import (
 	"context"
+	"flag"
+	"fmt"
+	"io"
 	"log"
 	"os"
 	"os/signal"
@@ -17,9 +20,27 @@ import (
 
 // main 加载节点配置，注册/重连中心直到收到退出信号
 func main() {
+	if err := run(os.Args[1:], os.Stdout); err != nil {
+		log.Fatal(err)
+	}
+}
+
+// run 解析命令行参数；--version 直接输出并返回，否则加载配置运行节点
+func run(args []string, stdout io.Writer) error {
+	fs := flag.NewFlagSet("coreops-node", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	showVersion := fs.Bool("version", false, "打印版本号并退出")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if *showVersion {
+		fmt.Fprintf(stdout, "coreops-node %s\n", nodeagent.Version)
+		return nil
+	}
+
 	retentionDays, err := strconv.Atoi(getenv("COREOPS_BACKUP_RETENTION_DAYS", "7"))
 	if err != nil || retentionDays < 1 {
-		log.Fatal("COREOPS_BACKUP_RETENTION_DAYS 必须为正整数")
+		return fmt.Errorf("COREOPS_BACKUP_RETENTION_DAYS 必须为正整数")
 	}
 	cfg := nodeagent.Config{
 		ServerURL:           os.Getenv("COREOPS_NODE_SERVER_URL"),
@@ -30,15 +51,16 @@ func main() {
 		BackupRetentionDays: retentionDays,
 	}
 	if cfg.ServerURL == "" {
-		log.Fatal("COREOPS_NODE_SERVER_URL 不能为空")
+		return fmt.Errorf("COREOPS_NODE_SERVER_URL 不能为空")
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	if err := nodeagent.Run(ctx, cfg); err != nil {
-		log.Fatalf("节点退出: %v", err)
+		return fmt.Errorf("节点退出: %w", err)
 	}
 	log.Printf("节点 %s 已停止", cfg.NodeName)
+	return nil
 }
 
 // getenv 读取环境变量，未设置或为空时返回默认值

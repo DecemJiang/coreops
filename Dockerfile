@@ -13,12 +13,13 @@ RUN npm run build
 
 # Go 构建：中心与控制节点共用同一镜像
 FROM golang:1.27-alpine AS build
+ARG VERSION=dev
 WORKDIR /src
 COPY go.mod go.sum ./
 RUN go mod download
 COPY . ./
 RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/coreops-server ./cmd/coreops-server \
- && CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/coreops-node ./cmd/coreops-node
+ && CGO_ENABLED=0 go build -trimpath -ldflags="-s -w -X github.com/coreops/coreops/internal/nodeagent.Version=${VERSION}" -o /out/coreops-node ./cmd/coreops-node
 
 # 运行镜像：默认启动中心；控制节点用 --entrypoint /usr/local/bin/coreops-node 启动
 FROM alpine:3.20

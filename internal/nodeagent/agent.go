@@ -23,8 +23,8 @@ import (
 	"github.com/coreops/coreops/internal/tunnel"
 )
 
-// Version 节点版本号，注册时上报给中心
-const Version = "dev"
+// Version 节点版本号，注册时上报给中心，可通过 -ldflags -X 注入
+var Version = "dev"
 
 const (
 	// heartbeatInterval 心跳间隔
