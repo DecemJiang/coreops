@@ -278,6 +278,18 @@ func (s *Store) SetTargetResult(ctx context.Context, t Target) error {
 	return nil
 }
 
+// SkipPendingTargets 把任务中剩余的 pending 目标置为 skipped（失败停止或中断收尾）
+func (s *Store) SkipPendingTargets(ctx context.Context, taskID uuid.UUID) error {
+	if _, err := s.pool.Exec(ctx,
+		`update task_targets set status = 'skipped', finished_at = now()
+		 where task_id = $1 and status = 'pending'`,
+		taskID,
+	); err != nil {
+		return fmt.Errorf("标记跳过目标: %w", err)
+	}
+	return nil
+}
+
 // MarkInterrupted 在同一事务中把 running 任务与 running 目标置为 interrupted，返回受影响的任务数
 func (s *Store) MarkInterrupted(ctx context.Context) (int64, error) {
 	tx, err := s.pool.Begin(ctx)

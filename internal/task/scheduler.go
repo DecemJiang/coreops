@@ -1,0 +1,484 @@
+// 文件名: scheduler.go
+// 描述: 批量任务调度器：轮询待执行任务，按节点分组分批并发下发并汇总终态
+// 作者: 江超欢
+// 创建日期: 2026-12-15
+package task
+
+import (
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log"
+	"sort"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/google/uuid"
+
+	"github.com/coreops/coreops/internal/audit"
+	"github.com/coreops/coreops/internal/inventory"
+	"github.com/coreops/coreops/internal/tunnel"
+)
+
+// 调度器默认配置
+const (
+	defaultPollInterval  = 2 * time.Second
+	defaultMaxInflight   = 50
+	defaultDispatchSlack = 10 * time.Second
+)
+
+// SchedulerConfig 调度器配置；零值字段使用默认值
+type SchedulerConfig struct {
+	Poll           time.Duration // 轮询间隔，默认 2s
+	MaxConcurrency int           // 全局在途下发上限，默认 50
+	DispatchSlack  time.Duration // 加在单台超时上的等待余量，默认 10s
+}
+
+// SchedulerInventory 调度器需要的主机、账户查询与指纹写回能力
+type SchedulerInventory interface {
+	// GetHost 按 ID 查询主机
+	GetHost(ctx context.Context, id uuid.UUID) (inventory.Host, error)
+	// GetHostAccount 按别名查询主机账户（含凭据密文）
+	GetHostAccount(ctx context.Context, hostID uuid.UUID, alias string) (inventory.HostAccount, error)
+	// PinHostKey 主机未固定指纹时写入观察值（TOFU）
+	PinHostKey(ctx context.Context, hostID uuid.UUID, fingerprint string) error
+}
+
+// Scheduler 批量任务调度器
+type Scheduler struct {
+	store   *Store
+	inv     SchedulerInventory
+	peers   PeerSource
+	auditor *audit.Service
+	cfg     SchedulerConfig
+
+	// sem 全局并发上限信号量
+	sem chan struct{}
+
+	// mu 保护 active，避免轮询重复拉起同一任务
+	mu     sync.Mutex
+	active map[uuid.UUID]bool
+}
+
+// NewScheduler 构造调度器并填充默认配置
+func NewScheduler(store *Store, inv SchedulerInventory, peers PeerSource, auditor *audit.Service, cfg SchedulerConfig) *Scheduler {
+	if cfg.Poll <= 0 {
+		cfg.Poll = defaultPollInterval
+	}
+	if cfg.MaxConcurrency <= 0 {
+		cfg.MaxConcurrency = defaultMaxInflight
+	}
+	if cfg.DispatchSlack <= 0 {
+		cfg.DispatchSlack = defaultDispatchSlack
+	}
+	return &Scheduler{
+		store:   store,
+		inv:     inv,
+		peers:   peers,
+		auditor: auditor,
+		cfg:     cfg,
+		sem:     make(chan struct{}, cfg.MaxConcurrency),
+		active:  make(map[uuid.UUID]bool),
+	}
+}
+
+// Run 阻塞运行调度循环：启动时恢复中断任务，之后按配置间隔扫描待执行任务，ctx 取消后退出
+func (s *Scheduler) Run(ctx context.Context) {
+	// 启动时把上次进程遗留的 running 任务与目标置 interrupted，不自动续跑
+	if n, err := s.store.MarkInterrupted(ctx); err != nil {
+		log.Printf("调度器启动中断恢复失败: %v", err)
+	} else if n > 0 {
+		log.Printf("调度器启动中断恢复: %d 个运行中任务置为 interrupted", n)
+	}
+	s.scan(ctx)
+
+	ticker := time.NewTicker(s.cfg.Poll)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			s.scan(ctx)
+		}
+	}
+}
+
+// scan 查询待执行任务并为每个新任务启动一个执行协程
+func (s *Scheduler) scan(ctx context.Context) {
+	tasks, err := s.store.PendingTasks(ctx)
+	if err != nil {
+		log.Printf("调度器查询待执行任务失败: %v", err)
+		return
+	}
+	for _, t := range tasks {
+		s.mu.Lock()
+		if s.active[t.ID] {
+			s.mu.Unlock()
+			continue
+		}
+		s.active[t.ID] = true
+		s.mu.Unlock()
+
+		go func(t Task) {
+			defer func() {
+				s.mu.Lock()
+				delete(s.active, t.ID)
+				s.mu.Unlock()
+			}()
+			s.executeTask(ctx, t)
+		}(t)
+	}
+}
+
+// executeTask 抢占任务、按节点分组分批执行、处理失败策略并写终态与审计
+func (s *Scheduler) executeTask(ctx context.Context, t Task) {
+	// 乐观抢占 pending -> running；被其他调度器抢先则跳过
+	if err := s.store.SetStatus(ctx, t.ID, "pending", "running"); err != nil {
+		if !errors.Is(err, ErrStatusConflict) {
+			log.Printf("任务 %s 置为 running 失败: %v", t.ID, err)
+		}
+		return
+	}
+
+	targets, err := s.store.Targets(ctx, t.ID)
+	if err != nil {
+		log.Printf("任务 %s 读取目标失败: %v", t.ID, err)
+		_ = s.store.SetStatus(ctx, t.ID, "running", "failed")
+		s.auditFinish(ctx, t.ID, "failed", map[string]int{})
+		return
+	}
+
+	// 仅调度 pending 目标（unauthorized 等已定态目标不参与下发）
+	byNode := make(map[uuid.UUID][]Target)
+	for _, target := range targets {
+		if target.Status == "pending" {
+			byNode[target.NodeID] = append(byNode[target.NodeID], target)
+		}
+	}
+	nodeIDs := make([]uuid.UUID, 0, len(byNode))
+	for nodeID := range byNode {
+		nodeIDs = append(nodeIDs, nodeID)
+	}
+	sort.Slice(nodeIDs, func(i, j int) bool {
+		return nodeIDs[i].String() < nodeIDs[j].String()
+	})
+
+	batchSize := strategyBatchSize(t.Strategy)
+	stop := false
+	for _, nodeID := range nodeIDs {
+		group := byNode[nodeID]
+		// 组内按目标 ID 排序，保证分批顺序确定
+		sort.Slice(group, func(i, j int) bool {
+			return group[i].TargetID.String() < group[j].TargetID.String()
+		})
+		for start := 0; start < len(group) && !stop; start += batchSize {
+			end := start + batchSize
+			if end > len(group) {
+				end = len(group)
+			}
+			if s.runBatch(ctx, t, group[start:end]) && t.Strategy.OnFailure == "stop" {
+				stop = true
+			}
+		}
+		if stop {
+			break
+		}
+	}
+
+	// 停止策略或上下文中断后余下 pending 一律改 skipped，任务结束时不留下 pending
+	if err := s.store.SkipPendingTargets(ctx, t.ID); err != nil {
+		log.Printf("任务 %s 标记跳过目标失败: %v", t.ID, err)
+	}
+
+	finalTargets, err := s.store.Targets(ctx, t.ID)
+	if err != nil {
+		log.Printf("任务 %s 汇总前读取目标失败: %v", t.ID, err)
+		finalTargets = targets
+	}
+	final := computeFinalStatus(finalTargets)
+	if err := s.store.SetStatus(ctx, t.ID, "running", final); err != nil {
+		log.Printf("任务 %s 置终态 %s 失败: %v", t.ID, final, err)
+	}
+	s.auditFinish(ctx, t.ID, final, countTargetStatuses(finalTargets))
+}
+
+// runBatch 并发执行一批目标，返回该批是否有目标失败
+func (s *Scheduler) runBatch(ctx context.Context, t Task, batch []Target) bool {
+	batchSem := make(chan struct{}, strategyConcurrency(t.Strategy))
+	var (
+		wg     sync.WaitGroup
+		failed atomic.Bool
+	)
+	for _, target := range batch {
+		wg.Add(1)
+		go func(target Target) {
+			defer wg.Done()
+			// 先受任务内并发约束，再受全局并发约束
+			if !acquireSem(ctx, batchSem) {
+				return
+			}
+			defer func() { <-batchSem }()
+			if !acquireSem(ctx, s.sem) {
+				return
+			}
+			defer func() { <-s.sem }()
+
+			if err := s.store.SetTargetRunning(ctx, t.ID, target.TargetID); err != nil {
+				if !errors.Is(err, ErrStatusConflict) {
+					log.Printf("任务 %s 目标 %s 置为 running 失败: %v", t.ID, target.TargetID, err)
+				}
+				return
+			}
+			result := s.dispatch(ctx, t, target)
+			if err := s.store.SetTargetResult(ctx, result); err != nil {
+				log.Printf("任务 %s 目标 %s 写入结果失败: %v", t.ID, target.TargetID, err)
+			}
+			if result.Status != "succeeded" {
+				failed.Store(true)
+			}
+		}(target)
+	}
+	wg.Wait()
+	return failed.Load()
+}
+
+// acquireSem 获取信号量，ctx 取消时返回 false 避免永久阻塞
+func acquireSem(ctx context.Context, sem chan struct{}) bool {
+	select {
+	case sem <- struct{}{}:
+		return true
+	case <-ctx.Done():
+		return false
+	}
+}
+
+// taskContent 任务 content jsonb 的存储结构，与创建服务编码一致
+type taskContent struct {
+	Command   string            `json:"command"`
+	ScriptB64 string            `json:"script_b64"`
+	Files     []tunnel.FileSpec `json:"files"`
+	Backup    bool              `json:"backup"`
+}
+
+// dispatch 向节点下发单台目标并返回待落库的目标结果
+func (s *Scheduler) dispatch(ctx context.Context, t Task, target Target) Target {
+	result := Target{
+		TaskID:       t.ID,
+		TargetID:     target.TargetID,
+		NodeID:       target.NodeID,
+		TargetType:   target.TargetType,
+		AccountAlias: target.AccountAlias,
+	}
+	fail := func(msg string) Target {
+		result.Status = "failed"
+		result.ErrorMessage = msg
+		return result
+	}
+
+	peer, ok := s.peers.Peer(target.NodeID)
+	if !ok || peer == nil {
+		return fail("节点离线")
+	}
+	host, err := s.inv.GetHost(ctx, target.TargetID)
+	if err != nil {
+		return fail("查询主机失败")
+	}
+	account, err := s.inv.GetHostAccount(ctx, host.ID, target.AccountAlias)
+	if err != nil {
+		return fail("查询主机账户失败")
+	}
+	payload, err := buildDispatchPayload(t, target, host, account)
+	if err != nil {
+		return fail("构造命令分发失败")
+	}
+
+	timeout := time.Duration(strategyTimeoutSeconds(t.Strategy))*time.Second + s.cfg.DispatchSlack
+	resp, err := peer.Request(ctx, tunnel.Envelope{
+		Type:    tunnel.TypeCommandDispatch,
+		ID:      uuid.NewString(),
+		Payload: payload,
+	}, timeout)
+	if err != nil {
+		if errors.Is(err, context.DeadlineExceeded) {
+			return fail("等待节点响应超时")
+		}
+		return fail(fmt.Sprintf("调度失败: %v", err))
+	}
+
+	var rr tunnel.CommandResult
+	if err := json.Unmarshal(resp.Payload, &rr); err != nil {
+		return fail("解析节点结果失败")
+	}
+	// TOFU：主机未固定指纹时回写节点观察值；失败只记日志，不影响目标结果
+	if rr.ObservedHostKey != "" && host.SSHHostKey == "" {
+		s.pinHostKey(ctx, host.ID, rr.ObservedHostKey)
+	}
+
+	stdout, err := decodeOutput(rr.StdoutB64)
+	if err != nil {
+		return fail("解码节点输出失败")
+	}
+	stderr, err := decodeOutput(rr.StderrB64)
+	if err != nil {
+		return fail("解码节点输出失败")
+	}
+	result.Stdout = stdout
+	result.Stderr = stderr
+	result.ExitCode = &rr.ExitCode
+	result.OutputTruncated = rr.Truncated
+	result.DurationMS = rr.DurationMS
+	if len(rr.Backup) > 0 {
+		if raw, err := json.Marshal(rr.Backup); err != nil {
+			log.Printf("任务 %s 目标 %s 编码备份清单失败: %v", t.ID, target.TargetID, err)
+		} else {
+			result.Backup = raw
+		}
+	}
+	if rr.Status == "succeeded" {
+		result.Status = "succeeded"
+	} else {
+		result.Status = "failed"
+		result.ErrorMessage = rr.Error
+		if result.ErrorMessage == "" {
+			result.ErrorMessage = "执行失败"
+		}
+	}
+	return result
+}
+
+// buildDispatchPayload 组装 command_dispatch 载荷；凭据只做 base64 编码，不解析明文
+func buildDispatchPayload(t Task, target Target, host inventory.Host, account inventory.HostAccount) ([]byte, error) {
+	var content taskContent
+	if err := json.Unmarshal(t.Content, &content); err != nil {
+		return nil, fmt.Errorf("解析任务内容: %w", err)
+	}
+	kind := t.Kind
+	if kind == "command" {
+		if content.ScriptB64 != "" {
+			kind = "script"
+		} else {
+			kind = "command"
+		}
+	}
+	dispatch := tunnel.CommandDispatch{
+		TaskID:        t.ID.String(),
+		HostID:        target.TargetID.String(),
+		Kind:          kind,
+		Address:       host.Address,
+		Port:          host.Port,
+		Username:      account.Username,
+		CiphertextB64: base64.StdEncoding.EncodeToString(account.CredentialCiphertext),
+		HostKeyFP:     host.SSHHostKey,
+		Command:       content.Command,
+		ScriptB64:     content.ScriptB64,
+		Files:         content.Files,
+		Backup:        content.Backup,
+		TimeoutSec:    strategyTimeoutSeconds(t.Strategy),
+	}
+	raw, err := json.Marshal(dispatch)
+	if err != nil {
+		return nil, fmt.Errorf("编码命令分发载荷: %w", err)
+	}
+	return raw, nil
+}
+
+// decodeOutput 解码节点回传的 base64 输出，空串视为无输出
+func decodeOutput(b64 string) (string, error) {
+	if b64 == "" {
+		return "", nil
+	}
+	raw, err := base64.StdEncoding.DecodeString(b64)
+	if err != nil {
+		return "", err
+	}
+	return string(raw), nil
+}
+
+// pinHostKey 写 host.host_key 审计后条件写回主机指纹；审计失败跳过写入，均只记日志
+func (s *Scheduler) pinHostKey(ctx context.Context, hostID uuid.UUID, fp string) {
+	if err := s.auditor.Log(ctx, audit.Entry{
+		Action:     "host.host_key",
+		TargetType: "host",
+		TargetID:   hostID.String(),
+		Detail:     map[string]any{"fingerprint": fp, "source": "tofu"},
+	}); err != nil {
+		log.Printf("调度器主机 %s 指纹审计失败，跳过回写: %v", hostID, err)
+		return
+	}
+	if err := s.inv.PinHostKey(ctx, hostID, fp); err != nil {
+		log.Printf("调度器回写主机 %s 密钥指纹失败: %v", hostID, err)
+	}
+}
+
+// auditFinish 写任务结束审计（detail 为状态计数）；执行后审计失败不重跑，只记日志
+func (s *Scheduler) auditFinish(ctx context.Context, taskID uuid.UUID, final string, counts map[string]int) {
+	// shortcut: 执行后审计失败不重跑，靠日志兜底，升级为两阶段提交时再说
+	if err := s.auditor.Log(ctx, audit.Entry{
+		Action:     "task.finish",
+		TargetType: "task",
+		TargetID:   taskID.String(),
+		Detail: map[string]any{
+			"status":       final,
+			"succeeded":    counts["succeeded"],
+			"failed":       counts["failed"],
+			"skipped":      counts["skipped"],
+			"unauthorized": counts["unauthorized"],
+		},
+	}); err != nil {
+		log.Printf("任务 %s 结束审计失败: %v", taskID, err)
+	}
+}
+
+// strategyBatchSize 返回生效的分批大小
+func strategyBatchSize(st Strategy) int {
+	if st.BatchSize <= 0 {
+		return defaultBatchSize
+	}
+	return st.BatchSize
+}
+
+// strategyConcurrency 返回生效的任务内并发上限，不超过全局上限
+func strategyConcurrency(st Strategy) int {
+	c := st.Concurrency
+	if c <= 0 {
+		c = defaultConcurrency
+	}
+	if c > maxConcurrency {
+		c = maxConcurrency
+	}
+	return c
+}
+
+// strategyTimeoutSeconds 返回生效的单台超时秒数
+func strategyTimeoutSeconds(st Strategy) int {
+	if st.TimeoutSeconds <= 0 {
+		return defaultTimeoutSeconds
+	}
+	return st.TimeoutSeconds
+}
+
+// computeFinalStatus 按目标终态汇总任务状态：全成功 succeeded，无成功且无跳过 failed，其余 partial
+func computeFinalStatus(targets []Target) string {
+	counts := countTargetStatuses(targets)
+	if counts["succeeded"] == 0 && counts["skipped"] == 0 {
+		return "failed"
+	}
+	if counts["failed"] == 0 && counts["skipped"] == 0 && counts["unauthorized"] == 0 &&
+		counts["pending"] == 0 && counts["running"] == 0 && counts["succeeded"] > 0 {
+		return "succeeded"
+	}
+	return "partial"
+}
+
+// countTargetStatuses 统计各状态目标数量
+func countTargetStatuses(targets []Target) map[string]int {
+	counts := make(map[string]int)
+	for _, target := range targets {
+		counts[target.Status]++
+	}
+	return counts
+}

@@ -5,6 +5,7 @@
 package server
 
 import (
+	"context"
 	"crypto/tls"
 	"fmt"
 	"net/http"
@@ -32,6 +33,8 @@ import (
 // Deps 服务运行依赖；Pool 为空时只注册健康检查
 type Deps struct {
 	Pool *pgxpool.Pool
+	// Ctx 进程生命周期上下文，取消时调度循环退出；为空时使用 Background
+	Ctx context.Context
 }
 
 // New 根据配置与依赖构造 HTTP 服务
@@ -119,8 +122,16 @@ func New(cfg config.Config, deps Deps) (*http.Server, error) {
 		// 会话列表与录像回放：属主或 audit:view 可见
 		httpapi.NewRecordings(deps.Pool, invStore, recStorage).Register(mux, sessions)
 		// 批量任务：创建时展开目标并逐台授权，审计与任务落库 fail-closed
-		taskSvc := task.NewService(task.NewStore(deps.Pool), invStore, hub, auditor)
+		taskStore := task.NewStore(deps.Pool)
+		taskSvc := task.NewService(taskStore, invStore, hub, auditor)
 		httpapi.NewTasks(taskSvc).Register(mux, sessions)
+		// 任务调度器：随进程生命周期运行，启动时恢复中断任务并轮询待执行任务
+		schedCtx := deps.Ctx
+		if schedCtx == nil {
+			schedCtx = context.Background()
+		}
+		scheduler := task.NewScheduler(taskStore, invStore, hub, auditor, task.SchedulerConfig{})
+		go scheduler.Run(schedCtx)
 	}
 
 	return srv, nil
