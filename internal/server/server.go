@@ -23,6 +23,7 @@ import (
 	"github.com/coreops/coreops/internal/config"
 	"github.com/coreops/coreops/internal/httpapi"
 	"github.com/coreops/coreops/internal/inventory"
+	"github.com/coreops/coreops/internal/nodepkg"
 	"github.com/coreops/coreops/internal/nodes"
 	"github.com/coreops/coreops/internal/recording"
 	"github.com/coreops/coreops/internal/sftp"
@@ -115,6 +116,9 @@ func New(cfg config.Config, deps Deps) (*http.Server, error) {
 		recStorage := recording.NewLocalStorage(cfg.DataDir)
 		hub.Recordings = recording.NewUploadSink(deps.Pool, recStorage, filepath.Join(cfg.DataDir, "rec-tmp"))
 		httpapi.NewNodeGateway(hub, registry).Register(mux)
+		// 节点升级包：平台管理员上传/列表，节点凭 mTLS 客户端证书下载
+		pkgStore := nodepkg.NewStore(deps.Pool, cfg.NodePackageDir)
+		httpapi.NewNodePackages(pkgStore, registry, auditor).Register(mux, sessions)
 		// 终端网关：升级前完成授权与节点在线检查，通过后经隧道桥接浏览器与节点
 		terminalGW := terminal.NewGateway(invStore, terminal.NewPGSessions(deps.Pool),
 			terminal.HubPeers(hub), auditor, httpapi.UserFrom)

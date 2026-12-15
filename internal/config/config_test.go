@@ -5,6 +5,7 @@
 package config
 
 import (
+	"path/filepath"
 	"testing"
 	"time"
 )
@@ -25,6 +26,7 @@ func TestLoadDefaults(t *testing.T) {
 	t.Setenv("COREOPS_DATA_DIR", "")
 	t.Setenv("COREOPS_SESSION_TTL", "")
 	t.Setenv("COREOPS_BACKUP_RETENTION_DAYS", "")
+	t.Setenv("COREOPS_NODE_PACKAGE_DIR", "")
 
 	cfg, err := Load()
 	if err != nil {
@@ -32,6 +34,24 @@ func TestLoadDefaults(t *testing.T) {
 	}
 	if cfg.Listen != ":8080" || cfg.DataDir != "./data" || cfg.SessionTTL != 8*time.Hour || cfg.BackupRetentionDays != 7 {
 		t.Fatalf("unexpected defaults: %+v", cfg)
+	}
+	wantPkgDir := filepath.Join("./data", "node-packages")
+	if cfg.NodePackageDir != wantPkgDir {
+		t.Fatalf("NodePackageDir = %q, want %q", cfg.NodePackageDir, wantPkgDir)
+	}
+}
+
+// TestLoadNodePackageDirOverride 校验 COREOPS_NODE_PACKAGE_DIR 覆盖默认升级包目录
+func TestLoadNodePackageDirOverride(t *testing.T) {
+	t.Setenv("COREOPS_DATABASE_URL", "postgres://localhost/coreops")
+	t.Setenv("COREOPS_DATA_DIR", "/var/lib/coreops")
+	t.Setenv("COREOPS_NODE_PACKAGE_DIR", "/srv/packages")
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.NodePackageDir != "/srv/packages" {
+		t.Fatalf("NodePackageDir = %q, 期望 /srv/packages", cfg.NodePackageDir)
 	}
 }
 

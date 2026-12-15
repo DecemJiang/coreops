@@ -7,6 +7,7 @@ package config
 import (
 	"fmt"
 	"os"
+	"path/filepath"
 	"strconv"
 	"time"
 )
@@ -19,6 +20,8 @@ type Config struct {
 	DatabaseURL string
 	// DataDir 本地数据目录（录像等），默认 ./data
 	DataDir string
+	// NodePackageDir 节点升级包目录，默认 <DataDir>/node-packages
+	NodePackageDir string
 	// SessionTTL 会话有效期，默认 8h
 	SessionTTL time.Duration
 	// LDAPURL LDAP 服务地址；为空时不启用 LDAP 认证
@@ -45,10 +48,12 @@ type Config struct {
 
 // Load 从环境变量加载配置，必填项缺失或格式非法时返回错误
 func Load() (Config, error) {
+	dataDir := getenv("COREOPS_DATA_DIR", "./data")
 	cfg := Config{
-		Listen:      getenv("COREOPS_LISTEN", ":8080"),
-		DatabaseURL: os.Getenv("COREOPS_DATABASE_URL"),
-		DataDir:     getenv("COREOPS_DATA_DIR", "./data"),
+		Listen:         getenv("COREOPS_LISTEN", ":8080"),
+		DatabaseURL:    os.Getenv("COREOPS_DATABASE_URL"),
+		DataDir:        dataDir,
+		NodePackageDir: getenv("COREOPS_NODE_PACKAGE_DIR", filepath.Join(dataDir, "node-packages")),
 
 		LDAPURL:          os.Getenv("COREOPS_LDAP_URL"),
 		LDAPBaseDN:       os.Getenv("COREOPS_LDAP_BASE_DN"),
