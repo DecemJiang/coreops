@@ -154,6 +154,8 @@ func New(cfg config.Config, deps Deps) (*http.Server, error) {
 			TaskRetentionDays: cfg.TaskRetentionDays,
 		})
 		go scheduler.Run(schedCtx)
+		// 审计查询/导出/验链：仅平台管理员或全局 audit:view 且无 deny 可用
+		httpapi.NewAudit(auditor, invStore).Register(mux, sessions)
 		// 监控源：路由始终注册（未配密钥时写接口由服务拒绝），轮询与过期清理随进程生命周期运行
 		monStore := monitor.NewStore(deps.Pool)
 		monSvc := monitor.NewService(monStore, invStore, auditor, cfg.SecretKey)
