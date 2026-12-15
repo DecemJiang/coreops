@@ -370,7 +370,7 @@ func TestListProblemsVisibilityScopedAndDeny(t *testing.T) {
 	env.addViewGrant(t, rbac.Grant{
 		Actions: []rbac.Action{rbac.ActionMonitorView}, ScopeType: "host", ScopeIDs: []uuid.UUID{h1}, Effect: "allow",
 	})
-	page, err := svc.ListProblems(env.ctx, user, ProblemFilter{})
+	page, err := svc.ListProblems(env.ctx, user, ProblemFilter{SourceID: &src.ID})
 	if err != nil {
 		t.Fatalf("scoped 查询失败: %v", err)
 	}
@@ -386,7 +386,7 @@ func TestListProblemsVisibilityScopedAndDeny(t *testing.T) {
 	env.addViewGrant(t, rbac.Grant{
 		Actions: []rbac.Action{rbac.ActionMonitorView}, ScopeType: "host", ScopeIDs: []uuid.UUID{h1}, Effect: "deny",
 	})
-	page, err = svc.ListProblems(env.ctx, user, ProblemFilter{})
+	page, err = svc.ListProblems(env.ctx, user, ProblemFilter{SourceID: &src.ID})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -402,7 +402,7 @@ func TestListProblemsVisibilityScopedAndDeny(t *testing.T) {
 	env.addViewGrant(t, rbac.Grant{
 		Actions: []rbac.Action{rbac.ActionMonitorView}, ScopeType: "host", ScopeIDs: []uuid.UUID{h1}, Effect: "deny",
 	})
-	page, err = svc.ListProblems(env.ctx, user, ProblemFilter{})
+	page, err = svc.ListProblems(env.ctx, user, ProblemFilter{SourceID: &src.ID})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -414,7 +414,7 @@ func TestListProblemsVisibilityScopedAndDeny(t *testing.T) {
 	}
 
 	// 平台管理员看到全部，含未映射条目
-	page, err = svc.ListProblems(env.ctx, admin, ProblemFilter{})
+	page, err = svc.ListProblems(env.ctx, admin, ProblemFilter{SourceID: &src.ID})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -459,23 +459,33 @@ func TestListProblemsVisibilityGlobalAllowAndGlobalUser(t *testing.T) {
 		Actions: []rbac.Action{rbac.ActionMonitorView}, ScopeType: "global", Effect: "allow",
 	})
 	for _, u := range []auth.User{viewTestUser(env, false), viewTestUser(env, true)} {
-		page, err := svc.ListProblems(env.ctx, u, ProblemFilter{})
+		page, err := svc.ListProblems(env.ctx, u, ProblemFilter{SourceID: &srcA.ID})
 		if err != nil {
 			t.Fatal(err)
 		}
 		if page.Total != 1 || len(page.Items) != 1 || page.Items[0].EventID != "up-1" {
 			t.Fatalf("全局用户应看到未映射告警: %+v", page)
 		}
-		if len(page.DegradedSources) != 2 {
-			t.Fatalf("degraded_sources 数 = %d，期望 2", len(page.DegradedSources))
-		}
-		if page.DegradedSources[0].ID != srcA.ID || page.DegradedSources[1].ID != srcB.ID {
-			t.Fatalf("degraded_sources 应按名称排序: %+v", page.DegradedSources)
-		}
-		for _, d := range page.DegradedSources {
-			if d.LastSuccessAt == nil || !d.LastSuccessAt.Equal(successAt) || d.Name == "" {
-				t.Fatalf("degraded_sources 字段不符: %+v", d)
+		// degraded_sources 为全局提示，仅断言本测试创建的两个源存在、字段正确且按名称排序
+		idxA, idxB := -1, -1
+		for i, d := range page.DegradedSources {
+			switch d.ID {
+			case srcA.ID:
+				idxA = i
+			case srcB.ID:
+				idxB = i
 			}
+			if d.ID == srcA.ID || d.ID == srcB.ID {
+				if d.LastSuccessAt == nil || !d.LastSuccessAt.Equal(successAt) || d.Name == "" {
+					t.Fatalf("degraded_sources 字段不符: %+v", d)
+				}
+			}
+		}
+		if idxA < 0 || idxB < 0 {
+			t.Fatalf("degraded_sources 缺少本测试源: a=%d b=%d %+v", idxA, idxB, page.DegradedSources)
+		}
+		if idxA > idxB {
+			t.Fatalf("degraded_sources 应按名称排序: %+v", page.DegradedSources)
 		}
 		raw, err := json.Marshal(page)
 		if err != nil {
@@ -509,7 +519,7 @@ func TestListProblemsMultiHostProblemTrimmed(t *testing.T) {
 	env.addViewGrant(t, rbac.Grant{
 		Actions: []rbac.Action{rbac.ActionMonitorView}, ScopeType: "host", ScopeIDs: []uuid.UUID{h1}, Effect: "allow",
 	})
-	page, err := svc.ListProblems(env.ctx, user, ProblemFilter{})
+	page, err := svc.ListProblems(env.ctx, user, ProblemFilter{SourceID: &src.ID})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -523,9 +533,9 @@ func TestListProblemsMultiHostProblemTrimmed(t *testing.T) {
 
 	// 按不可见 H2 / H2 业务域 / 未映射 H3 筛选均不命中
 	for label, f := range map[string]ProblemFilter{
-		"H2":    {HostID: &h2},
-		"H2域名":  {DomainID: &d2},
-		"H3未映射": {HostID: &h3},
+		"H2":    {SourceID: &src.ID, HostID: &h2},
+		"H2域名":  {SourceID: &src.ID, DomainID: &d2},
+		"H3未映射": {SourceID: &src.ID, HostID: &h3},
 	} {
 		p, err := svc.ListProblems(env.ctx, user, f)
 		if err != nil {
@@ -536,7 +546,7 @@ func TestListProblemsMultiHostProblemTrimmed(t *testing.T) {
 		}
 	}
 	// 按可见 H1 筛选命中
-	p, err := svc.ListProblems(env.ctx, user, ProblemFilter{HostID: &h1})
+	p, err := svc.ListProblems(env.ctx, user, ProblemFilter{SourceID: &src.ID, HostID: &h1})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -545,7 +555,7 @@ func TestListProblemsMultiHostProblemTrimmed(t *testing.T) {
 	}
 
 	// 全局用户看到 3 个 hosts，按 zabbix_host_name,zabbix_hostid 稳定排序
-	page, err = svc.ListProblems(env.ctx, admin, ProblemFilter{})
+	page, err = svc.ListProblems(env.ctx, admin, ProblemFilter{SourceID: &src.ID})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -561,13 +571,13 @@ func TestListProblemsMultiHostProblemTrimmed(t *testing.T) {
 		t.Fatalf("全局 hosts 映射字段不符: %+v", gotHosts)
 	}
 	// 全局按 H2 与 H2 业务域筛选命中，按未映射主机 H3 不命中
-	if p, err = svc.ListProblems(env.ctx, admin, ProblemFilter{HostID: &h2}); err != nil || p.Total != 1 {
+	if p, err = svc.ListProblems(env.ctx, admin, ProblemFilter{SourceID: &src.ID, HostID: &h2}); err != nil || p.Total != 1 {
 		t.Fatalf("全局按 H2 筛选应命中: %+v err=%v", p, err)
 	}
-	if p, err = svc.ListProblems(env.ctx, admin, ProblemFilter{DomainID: &d2}); err != nil || p.Total != 1 {
+	if p, err = svc.ListProblems(env.ctx, admin, ProblemFilter{SourceID: &src.ID, DomainID: &d2}); err != nil || p.Total != 1 {
 		t.Fatalf("全局按 H2 域名筛选应命中: %+v err=%v", p, err)
 	}
-	if p, err = svc.ListProblems(env.ctx, admin, ProblemFilter{HostID: &h3}); err != nil || p.Total != 0 {
+	if p, err = svc.ListProblems(env.ctx, admin, ProblemFilter{SourceID: &src.ID, HostID: &h3}); err != nil || p.Total != 0 {
 		t.Fatalf("全局按未映射 H3 筛选不应命中: %+v err=%v", p, err)
 	}
 }

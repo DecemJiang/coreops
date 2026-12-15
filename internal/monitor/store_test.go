@@ -609,7 +609,7 @@ func TestListQueriesEscapeLike(t *testing.T) {
 	}
 	for _, tc := range cases {
 		got, err := env.store.ListProblems(env.ctx, ProblemQuery{
-			Status: "problem", Query: tc.q, Limit: 50, Global: true,
+			Status: "problem", SourceID: &src.ID, Query: tc.q, Limit: 50, Global: true,
 		})
 		if err != nil || got.Total != 1 || got.Items[0].EventID != tc.want {
 			t.Fatalf("告警 q=%q 应按字面匹配 %s: total=%d err=%v", tc.q, tc.want, got.Total, err)

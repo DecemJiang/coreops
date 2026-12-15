@@ -300,8 +300,9 @@ func TestMonitorProblemsEndpoint(t *testing.T) {
 	globalID := insertTestUser(t, f.pool, false)
 	f.addGrant(t, globalID, "global", nil, "allow")
 
+	problemsBase := "/api/monitor/problems?source_id=" + srcID.String()
 	// scoped allow 仅看到 H1 告警且 hosts 仅含 H1
-	rec := doJSON(f.mux, http.MethodGet, "/api/monitor/problems", newTestSession(t, f.sessions, scopedID), "")
+	rec := doJSON(f.mux, http.MethodGet, problemsBase, newTestSession(t, f.sessions, scopedID), "")
 	if rec.Code != http.StatusOK {
 		t.Fatalf("scoped 用户状态码 = %d，期望 200，响应 %s", rec.Code, rec.Body.String())
 	}
@@ -318,7 +319,7 @@ func TestMonitorProblemsEndpoint(t *testing.T) {
 	}
 
 	// allow 与 deny 同时命中时 deny 优先，无可见告警且 items 为空数组
-	rec = doJSON(f.mux, http.MethodGet, "/api/monitor/problems", newTestSession(t, f.sessions, deniedID), "")
+	rec = doJSON(f.mux, http.MethodGet, problemsBase, newTestSession(t, f.sessions, deniedID), "")
 	if rec.Code != http.StatusOK {
 		t.Fatalf("deny 用户状态码 = %d，期望 200", rec.Code)
 	}
@@ -330,7 +331,7 @@ func TestMonitorProblemsEndpoint(t *testing.T) {
 	}
 
 	// 全局 allow 无 deny 可见 3 条，包含未映射告警
-	rec = doJSON(f.mux, http.MethodGet, "/api/monitor/problems", newTestSession(t, f.sessions, globalID), "")
+	rec = doJSON(f.mux, http.MethodGet, problemsBase, newTestSession(t, f.sessions, globalID), "")
 	if rec.Code != http.StatusOK {
 		t.Fatalf("全局用户状态码 = %d，期望 200", rec.Code)
 	}
@@ -382,7 +383,7 @@ func TestMonitorProblemsEndpoint(t *testing.T) {
 
 	// status/severity/q/limit/offset 查询参数传递与分页顺序（新在前，offset=1 取较旧一条）
 	rec = doJSON(f.mux, http.MethodGet,
-		"/api/monitor/problems?status=resolved&severity=4&q=needle&limit=1&offset=1",
+		"/api/monitor/problems?status=resolved&severity=4&q=needle&limit=1&offset=1&source_id="+src2.String(),
 		f.adminCookie, "")
 	if rec.Code != http.StatusOK {
 		t.Fatalf("分页查询状态码 = %d，期望 200，响应 %s", rec.Code, rec.Body.String())
@@ -399,7 +400,7 @@ func TestMonitorProblemsEndpoint(t *testing.T) {
 	}
 
 	// severity=0 需与未传区分，只命中 severity=0 的告警
-	rec = doJSON(f.mux, http.MethodGet, "/api/monitor/problems?severity=0", f.adminCookie, "")
+	rec = doJSON(f.mux, http.MethodGet, "/api/monitor/problems?severity=0&source_id="+src2.String(), f.adminCookie, "")
 	if rec.Code != http.StatusOK {
 		t.Fatalf("severity=0 状态码 = %d，期望 200", rec.Code)
 	}
