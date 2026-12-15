@@ -164,6 +164,27 @@ describe("SitesPage", () => {
     expect(vi.mocked(api.get).mock.calls.slice(callsBeforeClose).some(([path]) => path === "/api/nodes?site_id=s-1")).toBe(true)
   })
 
+  it("refreshes the node site even when no site was selected first", async () => {
+    mockGet()
+    vi.mocked(api.post).mockResolvedValue({ node_id: "n-new", registration_token: "secret-token-456" })
+    const wrapper = mountPage()
+    await flushPromises()
+
+    await wrapper.find(".add-node").trigger("click")
+    await flushPromises()
+    await wrapper.find(".node-name input").setValue("新节点")
+    await wrapper.find(".submit-node").trigger("click")
+    await flushPromises()
+
+    const callsBeforeClose = vi.mocked(api.get).mock.calls.length
+    await wrapper.find(".close-token").trigger("click")
+    await flushPromises()
+    expect(
+      vi.mocked(api.get).mock.calls.slice(callsBeforeClose).some(([path]) => path === "/api/nodes?site_id=s-1"),
+    ).toBe(true)
+    expect(wrapper.text()).toContain("node-a")
+  })
+
   it("hides write actions for non-admin without inventory:manage", async () => {
     mockGet({ admin: false, grants: [{ actions: ["cmdb:read"], effect: "allow" }] })
     const wrapper = mountPage()

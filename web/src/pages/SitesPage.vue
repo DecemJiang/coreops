@@ -129,6 +129,8 @@ async function submitNode() {
   try {
     const created = await createNode(nodeSite.value.id, name)
     nodeDialogVisible.value = false
+    // 记住创建节点的站点，关闭令牌弹窗后按该站点刷新节点列表
+    selectedSite.value = nodeSite.value
     tokenResult.value = created
     tokenDialogVisible.value = true
   } catch (err) {
