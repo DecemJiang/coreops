@@ -17,11 +17,35 @@ export interface WebSocketLike {
   readyState: number
 }
 
+// DangerEvent 危险命令命中事件，字段由服务端 snake_case 转换为 camelCase
+export interface DangerEvent {
+  requestId?: string
+  action: "block" | "confirm"
+  ruleId: string
+  ruleName: string
+  description: string
+}
+
+// TerminalNotice 非致命提示事件，会话保持可用
+export interface TerminalNotice {
+  code: string
+  message: string
+}
+
 // TerminalFrame 中心转发的隧道帧；错误码可能在 payload.code 或帧顶层 code
 interface TerminalFrame {
   type?: string
   code?: string
-  payload?: { data?: string; code?: string }
+  payload?: {
+    data?: string
+    code?: string
+    request_id?: string
+    action?: string
+    rule_id?: string
+    rule_name?: string
+    description?: string
+    message?: string
+  }
 }
 
 // defaultError 服务端未给出错误码时的兜底提示
@@ -41,6 +65,9 @@ export class TerminalSocket {
   private readonly decoder = new TextDecoder()
   private dataHandler: (data: string) => void = () => {}
   private errorHandler: (code: string) => void = () => {}
+  private dangerHandler: (event: DangerEvent) => void = () => {}
+  private dangerExpiredHandler: (requestId: string) => void = () => {}
+  private noticeHandler: (notice: TerminalNotice) => void = () => {}
   private failed = false
 
   // factory 默认用浏览器 WebSocket；同源地址会自动携带会话 Cookie
@@ -59,6 +86,26 @@ export class TerminalSocket {
   // onError 注册错误回调，参数为服务端错误码
   onError(cb: (code: string) => void): void {
     this.errorHandler = cb
+  }
+
+  // onDanger 注册危险命令命中回调
+  onDanger(cb: (event: DangerEvent) => void): void {
+    this.dangerHandler = cb
+  }
+
+  // onDangerExpired 注册确认请求超时回调
+  onDangerExpired(cb: (requestId: string) => void): void {
+    this.dangerExpiredHandler = cb
+  }
+
+  // onNotice 注册非致命提示回调
+  onNotice(cb: (notice: TerminalNotice) => void): void {
+    this.noticeHandler = cb
+  }
+
+  // confirmDanger 向中心发送二次确认结果，网关处理且不转发节点
+  confirmDanger(requestId: string, approve: boolean): void {
+    this.write("terminal_confirm", { request_id: requestId, approve })
   }
 
   // send 把键盘输入编码为 base64 后发出
@@ -89,6 +136,30 @@ export class TerminalSocket {
     if (frame.type === "terminal_data" && frame.payload?.data) {
       // stream: true 保留帧尾不完整的 UTF-8 序列，与下一帧拼接后再输出
       this.dataHandler(this.decoder.decode(decodeBase64(frame.payload.data), { stream: true }))
+      return
+    }
+    if (frame.type === "terminal_danger" && frame.payload) {
+      const payload = frame.payload
+      if (payload.action === "block" || payload.action === "confirm") {
+        this.dangerHandler({
+          requestId: payload.request_id,
+          action: payload.action,
+          ruleId: payload.rule_id ?? "",
+          ruleName: payload.rule_name ?? "",
+          description: payload.description ?? "",
+        })
+      }
+      return
+    }
+    if (frame.type === "terminal_danger_expired" && frame.payload?.request_id) {
+      this.dangerExpiredHandler(frame.payload.request_id)
+      return
+    }
+    if (frame.type === "terminal_notice" && frame.payload) {
+      this.noticeHandler({
+        code: frame.payload.code ?? "",
+        message: frame.payload.message ?? "",
+      })
       return
     }
     if (frame.type === "error") {

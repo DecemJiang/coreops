@@ -121,4 +121,55 @@ describe("TerminalSocket", () => {
     expect(ws.sent).toHaveLength(0)
     expect(onError).toHaveBeenCalledTimes(1)
   })
+
+  it("emits danger event and sends confirm frame", () => {
+    const { ws, socket } = connect()
+    const onDanger = vi.fn()
+    const onError = vi.fn()
+    socket.onDanger(onDanger)
+    socket.onError(onError)
+
+    ws.receive({
+      type: "terminal_danger",
+      payload: { request_id: "r1", action: "confirm", rule_id: "id1", rule_name: "重启", description: "确认重启" },
+    })
+
+    expect(onDanger).toHaveBeenCalledWith({
+      requestId: "r1",
+      action: "confirm",
+      ruleId: "id1",
+      ruleName: "重启",
+      description: "确认重启",
+    })
+    expect(ws.closed).toBe(false)
+    expect(onError).not.toHaveBeenCalled()
+
+    socket.confirmDanger("r1", true)
+
+    expect(JSON.parse(ws.sent[0])).toEqual({ type: "terminal_confirm", payload: { request_id: "r1", approve: true } })
+  })
+
+  it("emits danger_expired and notice without closing", () => {
+    const { ws, socket } = connect()
+    const onExpired = vi.fn()
+    const onNotice = vi.fn()
+    const onError = vi.fn()
+    socket.onDangerExpired(onExpired)
+    socket.onNotice(onNotice)
+    socket.onError(onError)
+
+    ws.receive({ type: "terminal_danger_expired", payload: { request_id: "r1" } })
+    ws.receive({
+      type: "terminal_notice",
+      payload: { code: "danger_rule_unavailable", message: "危险命令规则暂不可用，输入未执行" },
+    })
+
+    expect(onExpired).toHaveBeenCalledWith("r1")
+    expect(onNotice).toHaveBeenCalledWith({
+      code: "danger_rule_unavailable",
+      message: "危险命令规则暂不可用，输入未执行",
+    })
+    expect(ws.closed).toBe(false)
+    expect(onError).not.toHaveBeenCalled()
+  })
 })

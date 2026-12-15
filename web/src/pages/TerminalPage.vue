@@ -3,10 +3,11 @@
 import { FitAddon } from "@xterm/addon-fit"
 import { Terminal } from "@xterm/xterm"
 import "@xterm/xterm/css/xterm.css"
+import { ElMessage } from "element-plus"
 import { computed, onBeforeUnmount, onMounted, ref } from "vue"
 import { useRoute, useRouter } from "vue-router"
 
-import { TerminalSocket } from "../terminal/socket"
+import { TerminalSocket, type DangerEvent } from "../terminal/socket"
 
 const route = useRoute()
 const router = useRouter()
@@ -15,6 +16,8 @@ const account = String(route.query.account ?? "")
 
 const container = ref<HTMLElement | null>(null)
 const errorCode = ref("")
+const dangerVisible = ref(false)
+const danger = ref<DangerEvent | null>(null)
 
 // errorMessages 错误码到用户可读提示的映射；未知错误码原样展示
 const errorMessages: Record<string, string> = {
@@ -48,6 +51,41 @@ function showError(code: string): void {
   }
 }
 
+// handleDanger 处理危险命令事件：block 提示警告，confirm 弹窗并禁用键盘输入
+function handleDanger(event: DangerEvent): void {
+  if (event.action === "block") {
+    ElMessage.warning(`已阻断危险命令：${event.ruleName}`)
+    return
+  }
+  if (!event.requestId) {
+    return
+  }
+  danger.value = event
+  dangerVisible.value = true
+  if (terminal) {
+    terminal.options.disableStdin = true
+  }
+}
+
+// closeDanger 关闭确认弹窗并恢复终端输入，终端已出错时保持禁用
+function closeDanger(): void {
+  dangerVisible.value = false
+  danger.value = null
+  if (terminal && !errorCode.value) {
+    terminal.options.disableStdin = false
+  }
+}
+
+// respondDanger 发送确认结果并关闭弹窗
+function respondDanger(approve: boolean): void {
+  const requestId = danger.value?.requestId
+  if (!requestId) {
+    return
+  }
+  socket?.confirmDanger(requestId, approve)
+  closeDanger()
+}
+
 onMounted(() => {
   const el = container.value
   if (!el) {
@@ -67,6 +105,13 @@ onMounted(() => {
   socket = new TerminalSocket(socketURL(terminal.cols, terminal.rows))
   socket.onData((data) => terminal?.write(data))
   socket.onError(showError)
+  socket.onDanger(handleDanger)
+  socket.onDangerExpired((requestId) => {
+    if (danger.value?.requestId === requestId) {
+      closeDanger()
+    }
+  })
+  socket.onNotice((notice) => ElMessage.error(notice.message))
   terminal.onData((data) => socket?.send(data))
   // 尺寸变化（窗口或容器）都同步给节点，fit 后会触发该回调
   terminal.onResize(({ cols, rows }) => socket?.resize(cols, rows))
@@ -92,6 +137,23 @@ onBeforeUnmount(() => {
     <el-page-header content="终端" @back="router.back()" />
     <el-alert v-if="errorText" :title="errorText" type="error" :closable="false" show-icon class="alert" />
     <div ref="container" class="terminal" />
+    <el-dialog
+      v-model="dangerVisible"
+      title="危险命令确认"
+      width="420px"
+      :show-close="false"
+      :close-on-click-modal="false"
+      :close-on-press-escape="false"
+    >
+      <template v-if="danger">
+        <p class="danger-rule">规则：{{ danger.ruleName }}</p>
+        <p class="danger-desc">{{ danger.description }}</p>
+      </template>
+      <template #footer>
+        <el-button class="danger-cancel" @click="respondDanger(false)">取消</el-button>
+        <el-button type="danger" class="danger-approve" @click="respondDanger(true)">执行</el-button>
+      </template>
+    </el-dialog>
   </div>
 </template>
 
