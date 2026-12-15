@@ -48,6 +48,8 @@ func (h *Admin) Register(mux *http.ServeMux, sessions *auth.Sessions) {
 	mux.Handle("POST /api/roles", require(h.createRole))
 	mux.Handle("PUT /api/roles/{id}", require(h.updateRole))
 	mux.Handle("DELETE /api/roles/{id}", require(h.deleteRole))
+	mux.Handle("GET /api/grants/all", require(h.listGrants))
+	mux.Handle("DELETE /api/grants/{id}", require(h.deleteGrant))
 }
 
 // requireAdmin 校验当前用户为平台管理员，未登录 401，非管理员 403
@@ -454,6 +456,74 @@ func (h *Admin) deleteRole(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := h.svc.DeleteRole(r.Context(), id); err != nil {
+		writeAdminErr(w, err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+// listGrants 处理 GET /api/grants/all，支持按可选 subject_type/subject_id 过滤
+func (h *Admin) listGrants(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	subjectType := q.Get("subject_type")
+	if subjectType != "" && subjectType != "user" && subjectType != "group" {
+		http.Error(w, "invalid subject_type", http.StatusBadRequest)
+		return
+	}
+	var subjectID *uuid.UUID
+	if raw := q.Get("subject_id"); raw != "" {
+		id, err := uuid.Parse(raw)
+		if err != nil {
+			http.Error(w, "invalid subject_id", http.StatusBadRequest)
+			return
+		}
+		subjectID = &id
+	}
+	grants, err := h.svc.ListGrants(r.Context(), subjectType, subjectID)
+	if err != nil {
+		writeAdminErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, grants)
+}
+
+// deleteGrant 处理 DELETE /api/grants/{id}；确认存在后先写审计再删除
+func (h *Admin) deleteGrant(w http.ResponseWriter, r *http.Request) {
+	id, ok := pathUUID(w, r)
+	if !ok {
+		return
+	}
+	// 先取授权：不存在返回 404，不写 grant.delete 审计
+	grant, err := h.svc.GetGrant(r.Context(), id)
+	if err != nil {
+		writeAdminErr(w, err)
+		return
+	}
+	actionNames := make([]string, 0, len(grant.Actions))
+	for _, a := range grant.Actions {
+		actionNames = append(actionNames, string(a))
+	}
+	detail := map[string]any{
+		"subject_type": grant.SubjectType,
+		"subject_id":   grant.SubjectID.String(),
+		"actions":      actionNames,
+		"scope_type":   grant.ScopeType,
+		"scope_ids":    grant.ScopeIDs,
+		"scope_tags":   grant.ScopeTags,
+	}
+	if grant.RoleID != nil {
+		detail["role_id"] = grant.RoleID.String()
+	}
+	if !writeAudit(w, r, h.auditor, audit.Entry{
+		ActorID:    auditActor(r),
+		Action:     "grant.delete",
+		TargetType: "grant",
+		TargetID:   id.String(),
+		Detail:     detail,
+	}) {
+		return
+	}
+	if err := h.svc.DeleteGrant(r.Context(), id); err != nil {
 		writeAdminErr(w, err)
 		return
 	}

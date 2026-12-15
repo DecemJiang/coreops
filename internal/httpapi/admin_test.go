@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
@@ -32,6 +33,7 @@ func newAdminTestMux(pool *pgxpool.Pool, sessions *auth.Sessions) *http.ServeMux
 	local := auth.NewLocal(auth.NewPGUserStore(pool))
 	mux.HandleFunc("POST /api/login", Login(local, sessions, auditor, "auto", NewLoginThrottle()))
 	mux.Handle("GET /api/me", RequireUser(sessions)(http.HandlerFunc(Me)))
+	NewInventory(invStore, auditor).Register(mux, sessions)
 	NewAdmin(admin.NewService(admin.NewPGStore(pool)), invStore,
 		inventory.NewService(invStore), auditor).Register(mux, sessions)
 	return mux
@@ -760,6 +762,227 @@ func TestGroupRoleRoutesRequireAdmin(t *testing.T) {
 			t.Fatalf("普通用户 %s %s 状态码 = %d, 期望 403，响应 %s",
 				req.method, req.path, rec.Code, rec.Body.String())
 		}
+	}
+}
+
+// TestListGrantsAdminRejectsInvalidQueryWithoutDB 无数据库校验：授权列表非法查询参数返回 400
+func TestListGrantsAdminRejectsInvalidQueryWithoutDB(t *testing.T) {
+	h := &Admin{}
+	for _, query := range []string{"subject_type=bad", "subject_id=bad"} {
+		req := httptest.NewRequest(http.MethodGet, "/api/grants/all?"+query, nil)
+		rec := httptest.NewRecorder()
+		h.listGrants(rec, req)
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("查询 %s 状态码 = %d, 期望 400，响应 %s", query, rec.Code, rec.Body.String())
+		}
+	}
+}
+
+// TestAdminCreatesAndDeletesGrants 集成：管理员创建组授权引用角色、按主体筛选查看并撤销，
+// 写 grant.delete 审计，重复删除 404，普通用户访问两接口 403
+func TestAdminCreatesAndDeletesGrants(t *testing.T) {
+	ctx, pool := integrationPool(t)
+	sessions := auth.NewSessions(pool, time.Hour)
+	mux := newAdminTestMux(pool, sessions)
+	adminCookie := newTestSession(t, sessions, insertTestUser(t, pool, true))
+	userCookie := newTestSession(t, sessions, insertTestUser(t, pool, false))
+
+	suffix := uuid.NewString()
+	groupName := "grant-admin-group-" + suffix
+	roleName := "grant-admin-role-" + suffix
+	var groupID, roleID uuid.UUID
+	if err := pool.QueryRow(ctx,
+		`insert into user_groups (name, description) values ($1, '') returning id`, groupName,
+	).Scan(&groupID); err != nil {
+		t.Fatal(err)
+	}
+	if err := pool.QueryRow(ctx,
+		`insert into roles (name, description, actions) values ($1, '', $2) returning id`,
+		roleName, []string{"monitor:view"},
+	).Scan(&roleID); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		ctx := context.Background()
+		pool.Exec(ctx, `delete from grants where subject_type = 'group' and subject_id = $1`, groupID)
+		pool.Exec(ctx, `delete from roles where id = $1`, roleID)
+		pool.Exec(ctx, `delete from user_groups where id = $1`, groupID)
+	})
+
+	// 管理员创建组授权并引用角色
+	body := fmt.Sprintf(
+		`{"subject_type":"group","subject_id":%q,"role_id":%q,"scope_type":"global"}`, groupID, roleID)
+	rec := doJSON(mux, http.MethodPost, "/api/grants", adminCookie, body)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("创建组角色授权状态码 = %d, 期望 201，响应 %s", rec.Code, rec.Body.String())
+	}
+	var created grantView
+	if err := json.Unmarshal(rec.Body.Bytes(), &created); err != nil {
+		t.Fatal(err)
+	}
+	if created.ID == uuid.Nil || created.SubjectType != "group" || created.SubjectID != groupID ||
+		created.RoleID == nil || *created.RoleID != roleID {
+		t.Fatalf("创建组授权响应不符: %+v", created)
+	}
+
+	// 按主体筛选查看，返回角色名与组名
+	rec = doJSON(mux, http.MethodGet,
+		fmt.Sprintf("/api/grants/all?subject_type=group&subject_id=%s", groupID), adminCookie, "")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("查询全部授权状态码 = %d, 期望 200，响应 %s", rec.Code, rec.Body.String())
+	}
+	var grants []admin.AdminGrant
+	if err := json.Unmarshal(rec.Body.Bytes(), &grants); err != nil {
+		t.Fatal(err)
+	}
+	found := false
+	for _, g := range grants {
+		if g.ID != created.ID {
+			continue
+		}
+		found = true
+		if g.SubjectType != "group" || g.SubjectName != groupName ||
+			g.RoleID == nil || *g.RoleID != roleID || g.RoleName != roleName {
+			t.Fatalf("授权列表条目不符: %+v", g)
+		}
+	}
+	if !found || len(grants) != 1 {
+		t.Fatalf("授权列表 = %+v, 期望仅包含 %s", grants, created.ID)
+	}
+
+	// 非法查询参数 400
+	for _, query := range []string{"subject_type=bad", "subject_id=bad"} {
+		rec = doJSON(mux, http.MethodGet, "/api/grants/all?"+query, adminCookie, "")
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("非法查询 %s 状态码 = %d, 期望 400，响应 %s", query, rec.Code, rec.Body.String())
+		}
+	}
+
+	// 普通用户访问两接口 403
+	rec = doJSON(mux, http.MethodGet, "/api/grants/all", userCookie, "")
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("普通用户查询全部授权状态码 = %d, 期望 403，响应 %s", rec.Code, rec.Body.String())
+	}
+	rec = doJSON(mux, http.MethodDelete, "/api/grants/"+created.ID.String(), userCookie, "")
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("普通用户撤销授权状态码 = %d, 期望 403，响应 %s", rec.Code, rec.Body.String())
+	}
+
+	// 撤销授权返回 204 并写 grant.delete 审计
+	before := adminAuditCount(t, pool, "grant.delete", created.ID.String())
+	rec = doJSON(mux, http.MethodDelete, "/api/grants/"+created.ID.String(), adminCookie, "")
+	if rec.Code != http.StatusNoContent {
+		t.Fatalf("撤销授权状态码 = %d, 期望 204，响应 %s", rec.Code, rec.Body.String())
+	}
+	if got := adminAuditCount(t, pool, "grant.delete", created.ID.String()); got != before+1 {
+		t.Fatalf("撤销授权后 grant.delete 审计数 = %d, 期望 %d", got, before+1)
+	}
+	var detail string
+	if err := pool.QueryRow(ctx,
+		`select detail::text from audit_logs where action = 'grant.delete' and target_id = $1 order by id desc limit 1`,
+		created.ID.String(),
+	).Scan(&detail); err != nil {
+		t.Fatal(err)
+	}
+	for _, key := range []string{`"subject_type"`, `"subject_id"`, `"actions"`, `"scope_type"`} {
+		if !strings.Contains(detail, key) {
+			t.Fatalf("grant.delete 审计 detail 缺少 %s: %s", key, detail)
+		}
+	}
+	var count int
+	if err := pool.QueryRow(ctx, `select count(*) from grants where id = $1`, created.ID).Scan(&count); err != nil {
+		t.Fatal(err)
+	}
+	if count != 0 {
+		t.Fatalf("撤销后授权仍存在，剩余 %d 行", count)
+	}
+
+	// 重复删除 404 且不新增审计
+	rec = doJSON(mux, http.MethodDelete, "/api/grants/"+created.ID.String(), adminCookie, "")
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("重复撤销状态码 = %d, 期望 404，响应 %s", rec.Code, rec.Body.String())
+	}
+	if got := adminAuditCount(t, pool, "grant.delete", created.ID.String()); got != before+1 {
+		t.Fatalf("重复删除后 grant.delete 审计数 = %d, 期望保持 %d", got, before+1)
+	}
+}
+
+// TestRoleUpdateTakesEffectImmediately 集成：用户经组授权引用角色获得 monitor:view，
+// 管理员更新角色移除该动作后下一次 GET /api/grants 不再包含
+func TestRoleUpdateTakesEffectImmediately(t *testing.T) {
+	ctx, pool := integrationPool(t)
+	sessions := auth.NewSessions(pool, time.Hour)
+	mux := newAdminTestMux(pool, sessions)
+	adminCookie := newTestSession(t, sessions, insertTestUser(t, pool, true))
+	userID := insertTestUser(t, pool, false)
+	userCookie := newTestSession(t, sessions, userID)
+
+	suffix := uuid.NewString()
+	groupName := "role-effect-group-" + suffix
+	roleName := "role-effect-role-" + suffix
+	var groupID, roleID uuid.UUID
+	if err := pool.QueryRow(ctx,
+		`insert into user_groups (name, description) values ($1, '') returning id`, groupName,
+	).Scan(&groupID); err != nil {
+		t.Fatal(err)
+	}
+	if err := pool.QueryRow(ctx,
+		`insert into roles (name, description, actions) values ($1, '', $2) returning id`,
+		roleName, []string{"monitor:view"},
+	).Scan(&roleID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(ctx,
+		`insert into user_group_members (group_id, user_id) values ($1, $2)`, groupID, userID,
+	); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(ctx,
+		`insert into grants (subject_type, subject_id, actions, scope_type, role_id)
+		 values ('group', $1, '{}', 'global', $2)`, groupID, roleID,
+	); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		ctx := context.Background()
+		pool.Exec(ctx, `delete from grants where subject_type = 'group' and subject_id = $1`, groupID)
+		pool.Exec(ctx, `delete from roles where id = $1`, roleID)
+		pool.Exec(ctx, `delete from user_groups where id = $1`, groupID)
+	})
+
+	hasAction := func(action string) bool {
+		rec := doJSON(mux, http.MethodGet, "/api/grants", userCookie, "")
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET /api/grants 状态码 = %d, 期望 200，响应 %s", rec.Code, rec.Body.String())
+		}
+		var grants []grantView
+		if err := json.Unmarshal(rec.Body.Bytes(), &grants); err != nil {
+			t.Fatal(err)
+		}
+		for _, g := range grants {
+			for _, a := range g.Actions {
+				if string(a) == action {
+					return true
+				}
+			}
+		}
+		return false
+	}
+
+	if !hasAction("monitor:view") {
+		t.Fatal("初始有效授权应包含 monitor:view")
+	}
+
+	rec := doJSON(mux, http.MethodPut, "/api/roles/"+roleID.String(), adminCookie,
+		fmt.Sprintf(`{"name":%q,"description":"","actions":["audit:view"]}`, roleName))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("更新角色状态码 = %d, 期望 200，响应 %s", rec.Code, rec.Body.String())
+	}
+	if hasAction("monitor:view") {
+		t.Fatal("角色移除动作后有效授权仍包含 monitor:view")
+	}
+	if !hasAction("audit:view") {
+		t.Fatal("角色更新后有效授权应包含 audit:view")
 	}
 }
 

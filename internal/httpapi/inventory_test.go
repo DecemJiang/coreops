@@ -218,6 +218,210 @@ func TestCreateGrantValidatesBeforeAuthorization(t *testing.T) {
 	}
 }
 
+// TestCreateGrantValidatesSubjectRoleAndActions 集成：管理员提交未知动作、platform:admin、
+// 空 actions 且无 role、不存在的主体或角色均返回 400 且不写 grant.create 审计
+func TestCreateGrantValidatesSubjectRoleAndActions(t *testing.T) {
+	ctx, pool := integrationPool(t)
+	sessions := auth.NewSessions(pool, time.Hour)
+	mux := newAdminTestMux(pool, sessions)
+	adminID := insertTestUser(t, pool, true)
+	adminCookie := newTestSession(t, sessions, adminID)
+	targetID := insertTestUser(t, pool, false)
+
+	auditCount := func() int {
+		var n int
+		if err := pool.QueryRow(ctx,
+			`select count(*) from audit_logs where actor_id = $1 and action = 'grant.create'`, adminID,
+		).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+	before := auditCount()
+
+	missingSubject := uuid.NewString()
+	missingRole := uuid.NewString()
+	bodies := []string{
+		fmt.Sprintf(`{"subject_id":%q,"actions":["unknown:action"],"scope_type":"global"}`, targetID),
+		fmt.Sprintf(`{"subject_id":%q,"actions":["platform:admin"],"scope_type":"global"}`, targetID),
+		fmt.Sprintf(`{"subject_id":%q,"actions":[],"scope_type":"global"}`, targetID),
+		fmt.Sprintf(`{"subject_id":%q,"actions":["cmdb:read"],"scope_type":"global"}`, missingSubject),
+		fmt.Sprintf(`{"subject_type":"group","subject_id":%q,"actions":["cmdb:read"],"scope_type":"global"}`, missingSubject),
+		fmt.Sprintf(`{"subject_id":%q,"actions":[],"role_id":%q,"scope_type":"global"}`, targetID, missingRole),
+	}
+	for _, body := range bodies {
+		rec := doJSON(mux, http.MethodPost, "/api/grants", adminCookie, body)
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("非法授权 %s 状态码 = %d, 期望 400，响应 %s", body, rec.Code, rec.Body.String())
+		}
+	}
+	if got := auditCount(); got != before {
+		t.Fatalf("非法授权后 grant.create 审计数 = %d, 期望保持 %d", got, before)
+	}
+}
+
+// TestNonAdminCannotCreateGroupOrRoleGrant 集成：持 grant:manage 的普通用户提交组授权或
+// 角色引用返回 403，普通用户授权仍返回 201
+func TestNonAdminCannotCreateGroupOrRoleGrant(t *testing.T) {
+	ctx, pool := integrationPool(t)
+	sessions := auth.NewSessions(pool, time.Hour)
+	mux := newAdminTestMux(pool, sessions)
+	actorID := insertTestUser(t, pool, false)
+	targetID := insertTestUser(t, pool, false)
+	insertTestGrant(t, pool, actorID,
+		[]rbac.Action{rbac.ActionGrantManage, rbac.ActionHostTerminal}, "global", nil)
+	actorCookie := newTestSession(t, sessions, actorID)
+
+	var groupID, roleID uuid.UUID
+	if err := pool.QueryRow(ctx,
+		`insert into user_groups (name, description) values ($1, '') returning id`,
+		"nonadmin-group-"+uuid.NewString(),
+	).Scan(&groupID); err != nil {
+		t.Fatal(err)
+	}
+	if err := pool.QueryRow(ctx,
+		`insert into roles (name, description, actions) values ($1, '', $2) returning id`,
+		"nonadmin-role-"+uuid.NewString(), []string{"monitor:view"},
+	).Scan(&roleID); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		ctx := context.Background()
+		pool.Exec(ctx, `delete from grants where subject_id = $1 and subject_type = 'user'`, targetID)
+		pool.Exec(ctx, `delete from roles where id = $1`, roleID)
+		pool.Exec(ctx, `delete from user_groups where id = $1`, groupID)
+	})
+
+	groupBody := fmt.Sprintf(
+		`{"subject_type":"group","subject_id":%q,"actions":["host:terminal"],"scope_type":"global"}`, groupID)
+	rec := doJSON(mux, http.MethodPost, "/api/grants", actorCookie, groupBody)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("普通用户组授权状态码 = %d, 期望 403，响应 %s", rec.Code, rec.Body.String())
+	}
+
+	roleBody := fmt.Sprintf(
+		`{"subject_id":%q,"role_id":%q,"scope_type":"global"}`, targetID, roleID)
+	rec = doJSON(mux, http.MethodPost, "/api/grants", actorCookie, roleBody)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("普通用户角色引用授权状态码 = %d, 期望 403，响应 %s", rec.Code, rec.Body.String())
+	}
+
+	okBody := fmt.Sprintf(
+		`{"subject_id":%q,"actions":["host:terminal"],"scope_type":"global"}`, targetID)
+	rec = doJSON(mux, http.MethodPost, "/api/grants", actorCookie, okBody)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("普通用户授权状态码 = %d, 期望 201，响应 %s", rec.Code, rec.Body.String())
+	}
+}
+
+// TestGetGrantsReturnsInheritedEffectiveGrants 集成：组授权经 GET /api/grants 返回时
+// subject_type 为 user、subject_id 为当前用户，并包含继承动作
+func TestGetGrantsReturnsInheritedEffectiveGrants(t *testing.T) {
+	ctx, pool := integrationPool(t)
+	sessions := auth.NewSessions(pool, time.Hour)
+	mux := http.NewServeMux()
+	NewInventory(inventory.NewPGStore(pool), audit.New(pool)).Register(mux, sessions)
+
+	userID := insertTestUser(t, pool, false)
+	groupID := uuid.New()
+	if _, err := pool.Exec(ctx,
+		`insert into user_groups (id, name, description) values ($1, $2, '')`,
+		groupID, "inherit-group-"+uuid.NewString(),
+	); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(ctx,
+		`insert into user_group_members (group_id, user_id) values ($1, $2)`, groupID, userID,
+	); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(ctx,
+		`insert into grants (subject_type, subject_id, actions, scope_type)
+		 values ('group', $1, $2, 'global')`,
+		groupID, []string{string(rbac.ActionInventoryManage)},
+	); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		ctx := context.Background()
+		pool.Exec(ctx, `delete from grants where subject_type = 'group' and subject_id = $1`, groupID)
+		pool.Exec(ctx, `delete from user_groups where id = $1`, groupID)
+	})
+
+	rec := doJSON(mux, http.MethodGet, "/api/grants", newTestSession(t, sessions, userID), "")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/grants 状态码 = %d, 期望 200，响应 %s", rec.Code, rec.Body.String())
+	}
+	var grants []grantView
+	if err := json.Unmarshal(rec.Body.Bytes(), &grants); err != nil {
+		t.Fatal(err)
+	}
+	found := false
+	for _, g := range grants {
+		if g.SubjectType != "user" || g.SubjectID != userID {
+			t.Fatalf("有效授权主体 = %s/%s, 期望 user/%s", g.SubjectType, g.SubjectID, userID)
+		}
+		for _, a := range g.Actions {
+			if a == rbac.ActionInventoryManage {
+				found = true
+			}
+		}
+	}
+	if !found {
+		t.Fatalf("GET /api/grants 未包含继承的 inventory:manage: %+v", grants)
+	}
+}
+
+// TestCreateGrantRejectsInvalidWithoutDB 无数据库校验：非法动作/不存在主体返回 400，
+// 非管理员提交组授权或角色引用返回 403，且均在写审计前返回
+func TestCreateGrantRejectsInvalidWithoutDB(t *testing.T) {
+	h := NewInventory(stubInventoryStore{}, nil)
+	adminID := uuid.New()
+	userID := uuid.New()
+	cases := []struct {
+		name     string
+		user     auth.User
+		body     string
+		wantCode int
+	}{
+		{
+			"未知动作",
+			auth.User{ID: adminID, IsPlatformAdmin: true},
+			fmt.Sprintf(`{"subject_id":%q,"actions":["unknown:action"],"scope_type":"global"}`, uuid.New()),
+			http.StatusBadRequest,
+		},
+		{
+			"不存在主体",
+			auth.User{ID: adminID, IsPlatformAdmin: true},
+			fmt.Sprintf(`{"subject_id":%q,"actions":["cmdb:read"],"scope_type":"global"}`, uuid.New()),
+			http.StatusBadRequest,
+		},
+		{
+			"非管理员组授权",
+			auth.User{ID: userID},
+			fmt.Sprintf(`{"subject_type":"group","subject_id":%q,"actions":["cmdb:read"],"scope_type":"global"}`, uuid.New()),
+			http.StatusForbidden,
+		},
+		{
+			"非管理员角色引用",
+			auth.User{ID: userID},
+			fmt.Sprintf(`{"subject_id":%q,"role_id":%q,"scope_type":"global"}`, uuid.New(), uuid.New()),
+			http.StatusForbidden,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodPost, "/api/grants", strings.NewReader(tc.body))
+			req = req.WithContext(withUser(req.Context(), tc.user))
+			rec := httptest.NewRecorder()
+			h.createGrant(rec, req)
+			if rec.Code != tc.wantCode {
+				t.Fatalf("状态码 = %d, 期望 %d，响应 %s", rec.Code, tc.wantCode, rec.Body.String())
+			}
+		})
+	}
+}
+
 // TestHostWritesRespectDomainScope 集成：域级 inventory:manage 只能维护本域主机
 func TestHostWritesRespectDomainScope(t *testing.T) {
 	_, pool := integrationPool(t)

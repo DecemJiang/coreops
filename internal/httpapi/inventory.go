@@ -7,6 +7,7 @@ package httpapi
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"strconv"
 	"strings"
@@ -79,8 +80,10 @@ type accountRequest struct {
 
 // grantRequest 授权请求体
 type grantRequest struct {
+	SubjectType  string            `json:"subject_type"`
 	SubjectID    uuid.UUID         `json:"subject_id"`
 	Actions      []rbac.Action     `json:"actions"`
+	RoleID       *uuid.UUID        `json:"role_id"`
 	ScopeType    string            `json:"scope_type"`
 	ScopeIDs     []uuid.UUID       `json:"scope_ids"`
 	ScopeTags    map[string]string `json:"scope_tags"`
@@ -91,8 +94,10 @@ type grantRequest struct {
 // grantView 授权响应体
 type grantView struct {
 	ID           uuid.UUID         `json:"id"`
+	SubjectType  string            `json:"subject_type"`
 	SubjectID    uuid.UUID         `json:"subject_id"`
 	Actions      []rbac.Action     `json:"actions"`
+	RoleID       *uuid.UUID        `json:"role_id,omitempty"`
 	ScopeType    string            `json:"scope_type"`
 	ScopeIDs     []uuid.UUID       `json:"scope_ids"`
 	ScopeTags    map[string]string `json:"scope_tags"`
@@ -641,13 +646,15 @@ func (h *Inventory) listGrants(w http.ResponseWriter, r *http.Request) {
 	}
 	views := make([]grantView, 0, len(grants))
 	for _, g := range grants {
+		// 有效授权已按当前用户展开，主体统一呈现为当前用户，便于前端权限探测
+		g.SubjectType = "user"
 		views = append(views, toGrantView(g))
 	}
 	writeJSON(w, http.StatusOK, views)
 }
 
 // createGrant 处理 POST /api/grants
-// 非平台管理员只能授出自己拥有的动作与范围，判定复用 rbac.CanDelegate（只取本人授权）
+// 非平台管理员只能授出普通用户授权且不得超出自己拥有的动作与范围，判定复用 rbac.CanDelegate
 func (h *Inventory) createGrant(w http.ResponseWriter, r *http.Request) {
 	user, ok := UserFrom(r.Context())
 	if !ok {
@@ -658,11 +665,41 @@ func (h *Inventory) createGrant(w http.ResponseWriter, r *http.Request) {
 	if !decodeJSON(w, r, &req) {
 		return
 	}
+	// 组授权与角色引用仅平台管理员可创建，非管理员先于校验返回 403
+	if !user.IsPlatformAdmin &&
+		((req.SubjectType != "" && req.SubjectType != "user") || req.RoleID != nil) {
+		http.Error(w, "forbidden", http.StatusForbidden)
+		return
+	}
 	target := grantOf(req)
+	if target.SubjectType == "" {
+		target.SubjectType = "user"
+	}
 	// 先校验入参，保证任何调用者拿到的格式错误都是 400，而不是被授权判定掩盖成 403
 	if err := h.svc.ValidateGrant(target); err != nil {
 		writeInventoryErr(w, err)
 		return
+	}
+	// 主体与角色存在性预检先于审计，不存在返回 400 且不留下 grant.create 记录
+	exists, err := h.store.SubjectExists(r.Context(), target.SubjectType, target.SubjectID)
+	if err != nil {
+		writeInventoryErr(w, err)
+		return
+	}
+	if !exists {
+		writeInventoryErr(w, fmt.Errorf("%w: 授权主体不存在", inventory.ErrInvalid))
+		return
+	}
+	if target.RoleID != nil {
+		roleExists, err := h.store.RoleExists(r.Context(), *target.RoleID)
+		if err != nil {
+			writeInventoryErr(w, err)
+			return
+		}
+		if !roleExists {
+			writeInventoryErr(w, fmt.Errorf("%w: 引用角色不存在", inventory.ErrInvalid))
+			return
+		}
 	}
 
 	if !user.IsPlatformAdmin {
@@ -687,12 +724,22 @@ func (h *Inventory) createGrant(w http.ResponseWriter, r *http.Request) {
 	for _, a := range target.Actions {
 		actionNames = append(actionNames, string(a))
 	}
+	var roleID any
+	if target.RoleID != nil {
+		roleID = target.RoleID.String()
+	}
 	if !writeAudit(w, r, h.auditor, audit.Entry{
 		ActorID:    auditActor(r),
 		Action:     "grant.create",
 		TargetType: "grant",
 		TargetID:   target.ID.String(),
-		Detail:     map[string]any{"subject_id": target.SubjectID.String(), "actions": actionNames, "scope_type": target.ScopeType},
+		Detail: map[string]any{
+			"subject_type": target.SubjectType,
+			"subject_id":   target.SubjectID.String(),
+			"actions":      actionNames,
+			"role_id":      roleID,
+			"scope_type":   target.ScopeType,
+		},
 	}) {
 		return
 	}
@@ -766,8 +813,10 @@ func hostAllowed(grants []rbac.Grant, userID uuid.UUID, domainID *uuid.UUID, tag
 // grantOf 把请求体转换为授权模型
 func grantOf(req grantRequest) rbac.Grant {
 	return rbac.Grant{
+		SubjectType:  req.SubjectType,
 		SubjectID:    req.SubjectID,
 		Actions:      req.Actions,
+		RoleID:       req.RoleID,
 		ScopeType:    req.ScopeType,
 		ScopeIDs:     req.ScopeIDs,
 		ScopeTags:    req.ScopeTags,
@@ -786,10 +835,16 @@ func toGrantView(g rbac.Grant) grantView {
 	if scopeTags == nil {
 		scopeTags = map[string]string{}
 	}
+	subjectType := g.SubjectType
+	if subjectType == "" {
+		subjectType = "user"
+	}
 	return grantView{
 		ID:           g.ID,
+		SubjectType:  subjectType,
 		SubjectID:    g.SubjectID,
 		Actions:      g.Actions,
+		RoleID:       g.RoleID,
 		ScopeType:    g.ScopeType,
 		ScopeIDs:     scopeIDs,
 		ScopeTags:    scopeTags,
