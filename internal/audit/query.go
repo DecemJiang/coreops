@@ -188,10 +188,10 @@ func (s *Service) StartExport(ctx context.Context, actor *uuid.UUID, f QueryFilt
 
 	detail := map[string]any{"format": format, "up_to_id": upToID}
 	if f.From != nil {
-		detail["from"] = f.From.UTC().Format(time.RFC3339)
+		detail["from"] = f.From.UTC().Format(time.RFC3339Nano)
 	}
 	if f.To != nil {
-		detail["to"] = f.To.UTC().Format(time.RFC3339)
+		detail["to"] = f.To.UTC().Format(time.RFC3339Nano)
 	}
 	if f.Actor != "" {
 		detail["actor"] = f.Actor

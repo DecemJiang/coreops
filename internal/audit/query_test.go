@@ -202,7 +202,13 @@ func TestAuditStartExportSnapshotExcludesSelf(t *testing.T) {
 		t.Fatalf("写入导出前记录失败: %v", err)
 	}
 
-	from := time.Now().Add(-time.Second)
+	// 用导出前记录的数据库 ts 推导 From，避免主机与数据库时钟偏差
+	var preTS time.Time
+	if err := pool.QueryRow(ctx,
+		`SELECT ts FROM audit_logs WHERE action = $1 AND target_id = $2`, preAction, marker).Scan(&preTS); err != nil {
+		t.Fatalf("读取导出前记录 ts 失败: %v", err)
+	}
+	from := preTS.Add(-time.Second)
 	actor := uuid.New()
 	upToID, err := svc.StartExport(ctx, &actor, QueryFilter{From: &from}, "jsonl")
 	if err != nil {
@@ -249,8 +255,9 @@ func TestAuditStartExportSnapshotExcludesSelf(t *testing.T) {
 		if v.ID > upToID {
 			t.Fatalf("导出包含 id=%d 超过 upToID=%d", v.ID, upToID)
 		}
-		if v.Action == "audit.export" {
-			t.Fatalf("导出不应包含 audit.export 记录: %+v", v)
+		// 仅断言本次导出的 audit.export 行不出现，允许共享库中其它并发导出日志
+		if v.ID == exportID {
+			t.Fatalf("导出不应包含本次 audit.export 记录 id=%d", exportID)
 		}
 		if v.Action == afterAction {
 			t.Fatalf("导出不应包含导出后新增记录: %+v", v)
@@ -386,6 +393,21 @@ func TestAuditStartExportAuditFailureWritesNothing(t *testing.T) {
 	}
 	if buf.Len() != 0 {
 		t.Fatalf("失败时不应写入任何数据: %q", buf.String())
+	}
+
+	// nil 接收者同样返回统一错误而不 panic
+	var nilSvc *Service
+	if _, err := nilSvc.Query(ctx, QueryFilter{}); err == nil || !strings.Contains(err.Error(), "审计服务不可用") {
+		t.Fatalf("nil 接收者 Query 错误不符: %v", err)
+	}
+	if _, err := nilSvc.StartExport(ctx, nil, QueryFilter{}, "jsonl"); err == nil || !strings.Contains(err.Error(), "审计服务不可用") {
+		t.Fatalf("nil 接收者 StartExport 错误不符: %v", err)
+	}
+	if err := nilSvc.WriteExport(ctx, QueryFilter{}, "jsonl", 0, &buf); err == nil || !strings.Contains(err.Error(), "审计服务不可用") {
+		t.Fatalf("nil 接收者 WriteExport 错误不符: %v", err)
+	}
+	if buf.Len() != 0 {
+		t.Fatalf("nil 接收者失败时不应写入任何数据: %q", buf.String())
 	}
 }
 
