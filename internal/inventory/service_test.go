@@ -90,6 +90,9 @@ func (s *stubStore) ArchiveHost(context.Context, uuid.UUID) error { return nil }
 // RestoreHost 恢复主机
 func (s *stubStore) RestoreHost(context.Context, uuid.UUID) error { return nil }
 
+// SetHostKey 设置主机密钥指纹
+func (s *stubStore) SetHostKey(context.Context, uuid.UUID, string) error { return nil }
+
 // UpsertHostAccount 记录账户
 func (s *stubStore) UpsertHostAccount(context.Context, HostAccount) error { return nil }
 

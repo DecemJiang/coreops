@@ -34,6 +34,29 @@ type fakeHostStore struct {
 	host    inventory.Host
 	account inventory.HostAccount
 	grants  []rbac.Grant
+
+	mu        sync.Mutex
+	setKeys   []string
+	setKeyErr error
+}
+
+// SetHostKey 记录 TOFU 写回的指纹；setKeyErr 非空时模拟写库失败
+func (f *fakeHostStore) SetHostKey(_ context.Context, _ uuid.UUID, fingerprint string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.setKeyErr != nil {
+		return f.setKeyErr
+	}
+	f.setKeys = append(f.setKeys, fingerprint)
+	f.host.SSHHostKey = fingerprint
+	return nil
+}
+
+// keyWrites 返回已记录的 TOFU 写回指纹副本
+func (f *fakeHostStore) keyWrites() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]string(nil), f.setKeys...)
 }
 
 // GetHost 按 ID 返回预置主机
@@ -63,6 +86,9 @@ type fakePeer struct {
 	sent   []tunnel.Envelope
 	frames chan tunnel.Envelope
 	once   sync.Once
+
+	// openedHostKey 非空时随 terminal_opened 回传 observed_host_key
+	openedHostKey string
 }
 
 // newFakePeer 构造内存版节点连接
@@ -83,7 +109,11 @@ func (p *fakePeer) Request(_ context.Context, env tunnel.Envelope, _ time.Durati
 	if err := p.Send(env); err != nil {
 		return tunnel.Envelope{}, err
 	}
-	return tunnel.Envelope{Type: tunnel.TypeTerminalOpened, ID: env.ID}, nil
+	opened := tunnel.Envelope{Type: tunnel.TypeTerminalOpened, ID: env.ID}
+	if p.openedHostKey != "" {
+		opened.Payload = json.RawMessage(`{"observed_host_key":"` + p.openedHostKey + `"}`)
+	}
+	return opened, nil
 }
 
 // Subscribe 返回订阅通道；取消订阅关闭通道以结束转发协程
@@ -385,6 +415,48 @@ func TestTerminalOfflineNodeReturns409(t *testing.T) {
 	if n := env.sessions.startedCount(); n != 0 {
 		t.Fatalf("创建了 %d 条终端会话, 期望 0", n)
 	}
+}
+
+// TestTerminalOpenSendsPinnedHostKey 校验主机已固定指纹时 terminal_open 下发 host_key_fp 且不回写
+func TestTerminalOpenSendsPinnedHostKey(t *testing.T) {
+	env := newTestEnv(t, true)
+	env.hosts.host.SSHHostKey = "SHA256:pinned"
+	env.peer.openedHostKey = "SHA256:pinned"
+	_ = env.dial(t, "")
+
+	open, ok := env.peer.lastOfType(tunnel.TypeTerminalOpen)
+	if !ok {
+		t.Fatal("节点未收到 terminal_open")
+	}
+	var payload struct {
+		HostKeyFP string `json:"host_key_fp"`
+	}
+	if err := json.Unmarshal(open.Payload, &payload); err != nil {
+		t.Fatalf("解析 terminal_open 载荷: %v", err)
+	}
+	if payload.HostKeyFP != "SHA256:pinned" {
+		t.Fatalf("host_key_fp = %q, 期望 SHA256:pinned", payload.HostKeyFP)
+	}
+	if writes := env.hosts.keyWrites(); len(writes) != 0 {
+		t.Fatalf("已固定指纹不应回写，实际写入 %v", writes)
+	}
+}
+
+// TestTerminalOpenWritesObservedHostKey 校验主机指纹为空时按 TOFU 回写观察值；写库失败不影响会话
+func TestTerminalOpenWritesObservedHostKey(t *testing.T) {
+	env := newTestEnv(t, true)
+	env.peer.openedHostKey = "SHA256:observed"
+	_ = env.dial(t, "")
+
+	if writes := env.hosts.keyWrites(); len(writes) != 1 || writes[0] != "SHA256:observed" {
+		t.Fatalf("TOFU 回写 = %v, 期望 [SHA256:observed]", writes)
+	}
+
+	// 写库失败只记录日志，不影响终端会话建立
+	failEnv := newTestEnv(t, true)
+	failEnv.hosts.setKeyErr = errors.New("db down")
+	failEnv.peer.openedHostKey = "SHA256:observed"
+	_ = failEnv.dial(t, "")
 }
 
 // TestTerminalForwardsDataBothWays 校验 terminal_open 载荷与双向 terminal_data 转发

@@ -8,6 +8,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"log"
 	"path"
 	"sort"
@@ -94,10 +95,14 @@ func (a *Agent) openSFTP(gen uint64, send func(tunnel.Envelope) error, env tunne
 
 	ctx, cancel := context.WithTimeout(context.Background(), terminalOpenTimeout)
 	defer cancel()
-	client, err := sshx.Dial(ctx, req.Address, req.Port, req.Username, secret)
+	client, observed, err := sshx.Dial(ctx, req.Address, req.Port, req.Username, secret, req.HostKeyFP)
 	if err != nil {
 		log.Printf("节点 SFTP %s 连接 %s 失败: %v", req.SessionID, req.Address, err)
-		replySFTPError(send, env, "dial_failed", "连接主机失败")
+		if errors.Is(err, sshx.ErrHostKeyMismatch) {
+			replySFTPError(send, env, "host_key_mismatch", "主机密钥指纹不匹配")
+		} else {
+			replySFTPError(send, env, "dial_failed", "连接主机失败")
+		}
 		return
 	}
 	sc, err := pkgsftp.NewClient(client)
@@ -125,7 +130,7 @@ func (a *Agent) openSFTP(gen uint64, send func(tunnel.Envelope) error, env tunne
 	a.sftps[req.SessionID] = ts
 	a.sftpMu.Unlock()
 
-	replySFTP(send, env, tunnel.TypeSFTPOK, nil)
+	replySFTP(send, env, tunnel.TypeSFTPOK, tunnel.SFTPOKPayload{ObservedHostKey: observed})
 }
 
 // serveSFTP 处理列目录、下载与上传帧

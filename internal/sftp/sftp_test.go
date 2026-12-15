@@ -8,10 +8,11 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
-	"sync"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -31,6 +32,11 @@ type streamPeer struct {
 	// chunks 已返回的下载分块数，达到上限后带 eof，避免测试无限循环
 	chunks int
 	subs   []chan tunnel.Envelope
+
+	// openedHostKey 非空时随 sftp_ok 回传 observed_host_key
+	openedHostKey string
+	// openHostKeyFPs 记录收到的 sftp_open 载荷里的 host_key_fp
+	openHostKeyFPs []string
 }
 
 // Subscribe 登记会话订阅
@@ -50,7 +56,21 @@ func (p *streamPeer) Send(env tunnel.Envelope) error {
 		p.closes++
 		p.mu.Unlock()
 	case tunnel.TypeSFTPOpen:
-		p.reply(tunnel.Envelope{Type: tunnel.TypeSFTPOK, ID: env.ID, SessionID: env.SessionID})
+		var req tunnel.SFTPOpenPayload
+		_ = json.Unmarshal(env.Payload, &req)
+		p.mu.Lock()
+		p.openHostKeyFPs = append(p.openHostKeyFPs, req.HostKeyFP)
+		openedKey := p.openedHostKey
+		p.mu.Unlock()
+		ok := tunnel.Envelope{Type: tunnel.TypeSFTPOK, ID: env.ID, SessionID: env.SessionID}
+		if openedKey != "" {
+			raw, _ := json.Marshal(tunnel.SFTPOKPayload{ObservedHostKey: openedKey})
+			ok.Payload = raw
+		}
+		p.reply(ok)
+	case tunnel.TypeSFTPList:
+		raw, _ := json.Marshal(tunnel.SFTPListResult{Entries: []tunnel.SFTPEntry{}})
+		p.reply(tunnel.Envelope{Type: tunnel.TypeSFTPListResult, ID: env.ID, SessionID: env.SessionID, Payload: raw})
 	case tunnel.TypeSFTPDownload:
 		p.mu.Lock()
 		eof := p.chunks >= 3
@@ -83,24 +103,53 @@ func (p *streamPeer) closeCount() int {
 	return p.closes
 }
 
+// openKeyFPs 返回收到的 sftp_open host_key_fp 副本
+func (p *streamPeer) openKeyFPs() []string {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return append([]string(nil), p.openHostKeyFPs...)
+}
+
 // stubHosts 固定返回一台主机与账户
 type stubHosts struct {
 	host    inventory.Host
 	account inventory.HostAccount
+
+	mu        sync.Mutex
+	setKeys   []string
+	setKeyErr error
+}
+
+// SetHostKey 记录 TOFU 写回的指纹；setKeyErr 非空时模拟写库失败
+func (s *stubHosts) SetHostKey(_ context.Context, _ uuid.UUID, fingerprint string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.setKeyErr != nil {
+		return s.setKeyErr
+	}
+	s.setKeys = append(s.setKeys, fingerprint)
+	return nil
+}
+
+// keyWrites 返回已记录的 TOFU 写回指纹副本
+func (s *stubHosts) keyWrites() []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]string(nil), s.setKeys...)
 }
 
 // GetHost 返回预置主机
-func (s stubHosts) GetHost(context.Context, uuid.UUID) (inventory.Host, error) {
+func (s *stubHosts) GetHost(context.Context, uuid.UUID) (inventory.Host, error) {
 	return s.host, nil
 }
 
 // GetHostAccount 返回预置账户
-func (s stubHosts) GetHostAccount(context.Context, uuid.UUID, string) (inventory.HostAccount, error) {
+func (s *stubHosts) GetHostAccount(context.Context, uuid.UUID, string) (inventory.HostAccount, error) {
 	return s.account, nil
 }
 
 // ListGrantsForUser 平台管理员走短路，不需要授权
-func (s stubHosts) ListGrantsForUser(context.Context, uuid.UUID) ([]rbac.Grant, error) {
+func (s *stubHosts) ListGrantsForUser(context.Context, uuid.UUID) ([]rbac.Grant, error) {
 	return nil, nil
 }
 
@@ -127,7 +176,7 @@ func TestDownloadStopsAtActualSizeLimit(t *testing.T) {
 	peer := &streamPeer{}
 	host := inventory.Host{ID: uuid.New(), NodeID: uuid.New(), Address: "127.0.0.1", Port: 22}
 	svc := NewService(
-		stubHosts{host: host, account: inventory.HostAccount{HostID: host.ID, Alias: "app", Username: "tester"}},
+		&stubHosts{host: host, account: inventory.HostAccount{HostID: host.ID, Alias: "app", Username: "tester"}},
 		stubPeers{peer: peer},
 		stubAuditor{},
 		func(context.Context) (auth.User, bool) {
@@ -154,13 +203,74 @@ func TestDownloadStopsAtActualSizeLimit(t *testing.T) {
 	}
 }
 
+// TestSFTPOpenSendsAndPinsHostKey 校验 sftp_open 下发固定指纹；空指纹时按 TOFU 回写观察值
+func TestSFTPOpenSendsAndPinsHostKey(t *testing.T) {
+	// 已固定指纹：下发 host_key_fp 且不回写
+	peer := &streamPeer{}
+	host := inventory.Host{ID: uuid.New(), NodeID: uuid.New(), Address: "127.0.0.1", Port: 22, SSHHostKey: "SHA256:pinned"}
+	hosts := &stubHosts{host: host, account: inventory.HostAccount{HostID: host.ID, Alias: "app", Username: "tester"}}
+	svc := NewService(hosts, stubPeers{peer: peer}, stubAuditor{},
+		func(context.Context) (auth.User, bool) {
+			return auth.User{ID: uuid.New(), IsPlatformAdmin: true}, true
+		})
+	req := httptest.NewRequest(http.MethodGet,
+		"/api/hosts/"+host.ID.String()+"/sftp/list?account=app&path=/", nil)
+	req.SetPathValue("id", host.ID.String())
+	rec := httptest.NewRecorder()
+	svc.List(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("状态码 = %d, 期望 200，响应 %s", rec.Code, rec.Body.String())
+	}
+	if fps := peer.openKeyFPs(); len(fps) != 1 || fps[0] != "SHA256:pinned" {
+		t.Fatalf("sftp_open host_key_fp = %v, 期望 [SHA256:pinned]", fps)
+	}
+	if writes := hosts.keyWrites(); len(writes) != 0 {
+		t.Fatalf("已固定指纹不应回写，实际写入 %v", writes)
+	}
+
+	// 指纹为空：回写 observed_host_key；写库失败不影响操作
+	emptyHost := inventory.Host{ID: uuid.New(), NodeID: uuid.New(), Address: "127.0.0.1", Port: 22}
+	peer2 := &streamPeer{openedHostKey: "SHA256:observed"}
+	hosts2 := &stubHosts{host: emptyHost, account: inventory.HostAccount{HostID: emptyHost.ID, Alias: "app", Username: "tester"}}
+	svc2 := NewService(hosts2, stubPeers{peer: peer2}, stubAuditor{},
+		func(context.Context) (auth.User, bool) {
+			return auth.User{ID: uuid.New(), IsPlatformAdmin: true}, true
+		})
+	req2 := httptest.NewRequest(http.MethodGet,
+		"/api/hosts/"+emptyHost.ID.String()+"/sftp/list?account=app&path=/", nil)
+	req2.SetPathValue("id", emptyHost.ID.String())
+	rec2 := httptest.NewRecorder()
+	svc2.List(rec2, req2)
+	if rec2.Code != http.StatusOK {
+		t.Fatalf("状态码 = %d, 期望 200，响应 %s", rec2.Code, rec2.Body.String())
+	}
+	if writes := hosts2.keyWrites(); len(writes) != 1 || writes[0] != "SHA256:observed" {
+		t.Fatalf("TOFU 回写 = %v, 期望 [SHA256:observed]", writes)
+	}
+
+	peer3 := &streamPeer{openedHostKey: "SHA256:observed"}
+	hosts3 := &stubHosts{host: emptyHost, account: inventory.HostAccount{HostID: emptyHost.ID, Alias: "app", Username: "tester"}, setKeyErr: errors.New("db down")}
+	svc3 := NewService(hosts3, stubPeers{peer: peer3}, stubAuditor{},
+		func(context.Context) (auth.User, bool) {
+			return auth.User{ID: uuid.New(), IsPlatformAdmin: true}, true
+		})
+	req3 := httptest.NewRequest(http.MethodGet,
+		"/api/hosts/"+emptyHost.ID.String()+"/sftp/list?account=app&path=/", nil)
+	req3.SetPathValue("id", emptyHost.ID.String())
+	rec3 := httptest.NewRecorder()
+	svc3.List(rec3, req3)
+	if rec3.Code != http.StatusOK {
+		t.Fatalf("回写失败不应影响会话，状态码 = %d，响应 %s", rec3.Code, rec3.Body.String())
+	}
+}
+
 // TestSFTPRejectsArchivedHost 验证已归档主机的 SFTP 操作返回 409「主机已归档」且不联系节点
 func TestSFTPRejectsArchivedHost(t *testing.T) {
 	peer := &streamPeer{}
 	now := time.Now()
 	host := inventory.Host{ID: uuid.New(), NodeID: uuid.New(), Address: "127.0.0.1", Port: 22, ArchivedAt: &now}
 	svc := NewService(
-		stubHosts{host: host, account: inventory.HostAccount{HostID: host.ID, Alias: "app", Username: "tester"}},
+		&stubHosts{host: host, account: inventory.HostAccount{HostID: host.ID, Alias: "app", Username: "tester"}},
 		stubPeers{peer: peer},
 		stubAuditor{},
 		func(context.Context) (auth.User, bool) {

@@ -42,6 +42,7 @@ func (h *Inventory) Register(mux *http.ServeMux, sessions *auth.Sessions) {
 	mux.Handle("POST /api/hosts/import", require(h.importHosts))
 	mux.Handle("GET /api/hosts/{id}", require(h.getHost))
 	mux.Handle("PUT /api/hosts/{id}", require(h.updateHost))
+	mux.Handle("PUT /api/hosts/{id}/host-key", require(h.putHostKey))
 	mux.Handle("DELETE /api/hosts/{id}", require(h.deleteHost))
 	mux.Handle("POST /api/hosts/{id}/restore", require(h.restoreHost))
 	mux.Handle("GET /api/hosts/{id}/accounts", require(h.listHostAccounts))
@@ -402,6 +403,45 @@ func (h *Inventory) updateHost(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, updated)
+}
+
+// hostKeyRequest 主机密钥指纹请求体；空串表示清除固定
+type hostKeyRequest struct {
+	Fingerprint string `json:"fingerprint"`
+}
+
+// putHostKey 处理 PUT /api/hosts/{id}/host-key，设置或清除主机指纹并写审计
+func (h *Inventory) putHostKey(w http.ResponseWriter, r *http.Request) {
+	id, ok := pathUUID(w, r)
+	if !ok {
+		return
+	}
+	var req hostKeyRequest
+	if !decodeJSON(w, r, &req) {
+		return
+	}
+	existing, err := h.store.GetHost(r.Context(), id)
+	if err != nil {
+		writeInventoryErr(w, err)
+		return
+	}
+	if !h.requireHostManager(w, r, rbac.ActionInventoryManage, existing) {
+		return
+	}
+	if !writeAudit(w, r, h.auditor, audit.Entry{
+		ActorID:    auditActor(r),
+		Action:     "host.host_key",
+		TargetType: "host",
+		TargetID:   id.String(),
+		Detail:     map[string]any{"fingerprint": req.Fingerprint},
+	}) {
+		return
+	}
+	if err := h.svc.SetHostKey(r.Context(), id, req.Fingerprint); err != nil {
+		writeInventoryErr(w, err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
 }
 
 // deleteHost 处理 DELETE /api/hosts/{id}，改为归档（写 archived_at）并保留会话历史

@@ -83,6 +83,9 @@ func (stubInventoryStore) UpsertHost(_ context.Context, h inventory.Host) (inven
 	return h, nil
 }
 
+// SetHostKey 返回成功
+func (stubInventoryStore) SetHostKey(context.Context, uuid.UUID, string) error { return nil }
+
 // ArchiveHost 返回成功
 func (stubInventoryStore) ArchiveHost(context.Context, uuid.UUID) error { return nil }
 
@@ -733,6 +736,88 @@ func doMultipart(h http.Handler, path string, cookie *http.Cookie, field, filena
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
 	return rec
+}
+
+// TestPutHostKeySetsClearsAndAudits 集成：管理员设置/清除主机指纹，校验范围权限与 host.host_key 审计
+func TestPutHostKeySetsClearsAndAudits(t *testing.T) {
+	ctx, pool := integrationPool(t)
+	store := inventory.NewPGStore(pool)
+	suffix := fmt.Sprintf("%d", time.Now().UnixNano())
+	site, err := store.CreateSite(ctx, "指纹测试站点-"+suffix, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	node, err := store.CreateNode(ctx, site.ID, "指纹测试节点-"+suffix)
+	if err != nil {
+		t.Fatal(err)
+	}
+	host, err := store.CreateHost(ctx, inventory.Host{
+		NodeID: node.ID, Name: "指纹测试主机", Address: "10.1.1.1", Port: 22,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		pool.Exec(context.Background(), `delete from hosts where id = $1`, host.ID)
+		pool.Exec(context.Background(), `delete from nodes where id = $1`, node.ID)
+		pool.Exec(context.Background(), `delete from sites where id = $1`, site.ID)
+	})
+
+	sessions := auth.NewSessions(pool, time.Hour)
+	mux := http.NewServeMux()
+	NewInventory(store, audit.New(pool)).Register(mux, sessions)
+
+	deniedID := insertTestUser(t, pool, false)
+	rec := doJSON(mux, http.MethodPut, "/api/hosts/"+host.ID.String()+"/host-key",
+		newTestSession(t, sessions, deniedID), `{"fingerprint":"SHA256:pin"}`)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("无授权用户状态码 = %d, 期望 403，响应 %s", rec.Code, rec.Body.String())
+	}
+
+	adminID := insertTestUser(t, pool, true)
+	adminCookie := newTestSession(t, sessions, adminID)
+	rec = doJSON(mux, http.MethodPut, "/api/hosts/"+host.ID.String()+"/host-key", adminCookie,
+		`{"fingerprint":"SHA256:pin"}`)
+	if rec.Code != http.StatusNoContent {
+		t.Fatalf("设置指纹状态码 = %d, 期望 204，响应 %s", rec.Code, rec.Body.String())
+	}
+	var got string
+	if err := pool.QueryRow(ctx, `select ssh_host_key from hosts where id = $1`, host.ID).Scan(&got); err != nil {
+		t.Fatal(err)
+	}
+	if got != "SHA256:pin" {
+		t.Fatalf("ssh_host_key = %q, 期望 SHA256:pin", got)
+	}
+	var detail string
+	if err := pool.QueryRow(ctx,
+		`select detail::text from audit_logs where action = 'host.host_key' and target_id = $1 order by id desc limit 1`,
+		host.ID.String()).Scan(&detail); err != nil {
+		t.Fatal(err)
+	}
+	if detail != `{"fingerprint": "SHA256:pin"}` && detail != `{"fingerprint":"SHA256:pin"}` {
+		t.Fatalf("审计 detail = %s, 只应包含 fingerprint", detail)
+	}
+
+	rec = doJSON(mux, http.MethodPut, "/api/hosts/"+host.ID.String()+"/host-key", adminCookie,
+		`{"fingerprint":""}`)
+	if rec.Code != http.StatusNoContent {
+		t.Fatalf("清除指纹状态码 = %d, 期望 204，响应 %s", rec.Code, rec.Body.String())
+	}
+	if err := pool.QueryRow(ctx, `select ssh_host_key from hosts where id = $1`, host.ID).Scan(&got); err != nil {
+		t.Fatal(err)
+	}
+	if got != "" {
+		t.Fatalf("清除后 ssh_host_key = %q, 期望为空", got)
+	}
+	var n int
+	if err := pool.QueryRow(ctx,
+		`select count(*) from audit_logs where action = 'host.host_key' and target_id = $1`,
+		host.ID.String()).Scan(&n); err != nil {
+		t.Fatal(err)
+	}
+	if n != 2 {
+		t.Fatalf("host.host_key 审计条数 = %d, 期望 2", n)
+	}
 }
 
 // integrationPool 连接测试库，未配置时跳过

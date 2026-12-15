@@ -77,6 +77,14 @@ func (s *Service) ListHosts(ctx context.Context, f HostFilter) ([]Host, error) {
 	return hosts, nil
 }
 
+// SetHostKey 设置或清除主机 SSH 主机密钥指纹，空串表示清除
+func (s *Service) SetHostKey(ctx context.Context, id uuid.UUID, fingerprint string) error {
+	if err := s.store.SetHostKey(ctx, id, fingerprint); err != nil {
+		return fmt.Errorf("设置主机密钥指纹: %w", err)
+	}
+	return nil
+}
+
 // UpsertHostAccount 校验账户别名后写入或覆盖
 func (s *Service) UpsertHostAccount(ctx context.Context, a HostAccount) error {
 	if err := ValidateHostAccount(a); err != nil {

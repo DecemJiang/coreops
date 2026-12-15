@@ -81,7 +81,7 @@ func readExact(t *testing.T, r io.Reader, n int) string {
 func TestShellEchoesInput(t *testing.T) {
 	host, port := startEchoServer(t, "tcp4", "127.0.0.1:0")
 
-	client, err := Dial(context.Background(), host, port, "tester", testPassword)
+	client, _, err := Dial(context.Background(), host, port, "tester", testPassword, "")
 	if err != nil {
 		t.Fatalf("Dial: %v", err)
 	}
@@ -108,7 +108,7 @@ func TestDialIPv6AndCustomPort(t *testing.T) {
 		t.Skipf("监听主机 = %q, 非 IPv6 回环", host)
 	}
 
-	client, err := Dial(context.Background(), "::1", port, "tester", testPassword)
+	client, _, err := Dial(context.Background(), "::1", port, "tester", testPassword, "")
 	if err != nil {
 		t.Fatalf("Dial IPv6: %v", err)
 	}
@@ -137,7 +137,7 @@ func TestDialIPv6AndCustomPort(t *testing.T) {
 func TestShellResizeDoesNotError(t *testing.T) {
 	host, port := startEchoServer(t, "tcp4", "127.0.0.1:0")
 
-	client, err := Dial(context.Background(), host, port, "tester", testPassword)
+	client, _, err := Dial(context.Background(), host, port, "tester", testPassword, "")
 	if err != nil {
 		t.Fatalf("Dial: %v", err)
 	}

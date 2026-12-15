@@ -67,7 +67,7 @@ func TestDuplicateOpenDoesNotTruncateRecording(t *testing.T) {
 	}
 
 	sessionID := uuid.NewString()
-	agent.handleTerminal(send, encodeTerminalOpen(t, &key.PublicKey, "req-1", sessionID, host, port, password))
+	agent.handleTerminal(send, encodeTerminalOpen(t, &key.PublicKey, "req-1", sessionID, host, port, password, ""))
 	if opened := waitFrame(t, frames, tunnel.TypeTerminalOpened); opened.ID != "req-1" {
 		t.Fatalf("terminal_opened ID = %q, 期望 req-1", opened.ID)
 	}
@@ -89,7 +89,7 @@ func TestDuplicateOpenDoesNotTruncateRecording(t *testing.T) {
 	}
 
 	// 重复打开同一会话必须被拒绝
-	agent.handleTerminal(send, encodeTerminalOpen(t, &key.PublicKey, "req-dup", sessionID, host, port, password))
+	agent.handleTerminal(send, encodeTerminalOpen(t, &key.PublicKey, "req-dup", sessionID, host, port, password, ""))
 	dup := waitFrame(t, frames, tunnel.TypeError)
 	if dup.ID != "req-dup" {
 		t.Fatalf("重复打开错误帧 ID = %q, 期望 req-dup", dup.ID)

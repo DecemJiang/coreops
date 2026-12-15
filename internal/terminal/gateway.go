@@ -59,6 +59,8 @@ type HostStore interface {
 	GetHost(ctx context.Context, id uuid.UUID) (inventory.Host, error)
 	GetHostAccount(ctx context.Context, hostID uuid.UUID, alias string) (inventory.HostAccount, error)
 	ListGrantsForUser(ctx context.Context, userID uuid.UUID) ([]rbac.Grant, error)
+	// SetHostKey 主机未固定指纹时写入观察值（TOFU）
+	SetHostKey(ctx context.Context, hostID uuid.UUID, fingerprint string) error
 }
 
 // SessionStore 终端会话元信息落库
@@ -125,17 +127,6 @@ func (h hubPeers) Peer(nodeID uuid.UUID) (Peer, bool) {
 		return nil, false
 	}
 	return p, true
-}
-
-// openPayload 发往节点的 terminal_open 载荷；凭据只传密文
-type openPayload struct {
-	SessionID     string `json:"session_id"`
-	Address       string `json:"address"`
-	Port          int    `json:"port"`
-	Username      string `json:"username"`
-	CiphertextB64 string `json:"ciphertext_b64"`
-	Cols          int    `json:"cols"`
-	Rows          int    `json:"rows"`
 }
 
 // browserMessage 浏览器发来的终端帧，仅识别 type 与 payload
@@ -248,6 +239,15 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		g.finish(sessionID, "error")
 		http.Error(w, "terminal open failed", http.StatusBadGateway)
 		return
+	}
+	if host.SSHHostKey == "" {
+		// 首次连接（TOFU）回写观察到的指纹；失败只记日志，不影响已建立的会话
+		var openedPayload tunnel.TerminalOpenedPayload
+		if err := json.Unmarshal(opened.Payload, &openedPayload); err == nil && openedPayload.ObservedHostKey != "" {
+			if err := g.hosts.SetHostKey(r.Context(), host.ID, openedPayload.ObservedHostKey); err != nil {
+				log.Printf("终端网关回写主机 %s 密钥指纹失败: %v", host.ID, err)
+			}
+		}
 	}
 
 	browser, err := g.upgrader.Upgrade(w, r, nil)
@@ -397,12 +397,13 @@ func (g *Gateway) finish(sessionID uuid.UUID, status string) {
 // encodeOpenPayload 组装 terminal_open 载荷；凭据只做 base64 编码，不解析明文
 func encodeOpenPayload(sessionID uuid.UUID, host inventory.Host, account inventory.HostAccount, cols, rows int) ([]byte, error) {
 	// shortcut: terminal frames base64 in JSON, switch to binary framing if CPU/bandwidth becomes an issue
-	raw, err := json.Marshal(openPayload{
+	raw, err := json.Marshal(tunnel.TerminalOpenPayload{
 		SessionID:     sessionID.String(),
 		Address:       host.Address,
 		Port:          host.Port,
 		Username:      account.Username,
 		CiphertextB64: base64.StdEncoding.EncodeToString(account.CredentialCiphertext),
+		HostKeyFP:     host.SSHHostKey,
 		Cols:          cols,
 		Rows:          rows,
 	})

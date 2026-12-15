@@ -183,6 +183,9 @@ func (f fakeSFTPStore) ListGrantsForUser(context.Context, uuid.UUID) ([]rbac.Gra
 	return f.grants, nil
 }
 
+// SetHostKey 忽略 TOFU 写回
+func (f *fakeSFTPStore) SetHostKey(context.Context, uuid.UUID, string) error { return nil }
+
 // fakeSFTPAuditor 记录审计条目
 type fakeSFTPAuditor struct {
 	mu      sync.Mutex
@@ -207,7 +210,7 @@ func newSFTPTestService(t *testing.T, user auth.User, grants []rbac.Grant, peer 
 func newSFTPTestServiceWithPeers(t *testing.T, user auth.User, grants []rbac.Grant, peers fakeSFTPPeers) (*sftp.Service, *fakeSFTPAuditor, inventory.Host) {
 	t.Helper()
 	host := inventory.Host{ID: uuid.New(), NodeID: uuid.New(), Name: "测试主机", Address: "127.0.0.1", Port: 22}
-	store := fakeSFTPStore{
+	store := &fakeSFTPStore{
 		host:    host,
 		account: inventory.HostAccount{HostID: host.ID, Alias: "app", Username: "tester"},
 		grants:  grants,

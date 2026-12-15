@@ -46,17 +46,19 @@ type Node struct {
 
 // Host 主机元信息
 type Host struct {
-	ID        uuid.UUID         `json:"id"`
-	NodeID    uuid.UUID         `json:"node_id"`
-	Name      string            `json:"name"`
-	Address   string            `json:"address"`
-	Port      int               `json:"port"`
-	OS        string            `json:"os"`
-	DomainID  *uuid.UUID        `json:"domain_id,omitempty"`
-	Tags       map[string]string `json:"tags"`
-	ArchivedAt *time.Time        `json:"archived_at,omitempty"`
-	CreatedAt  time.Time         `json:"created_at"`
-	UpdatedAt  time.Time         `json:"updated_at"`
+	ID       uuid.UUID         `json:"id"`
+	NodeID   uuid.UUID         `json:"node_id"`
+	Name     string            `json:"name"`
+	Address  string            `json:"address"`
+	Port     int               `json:"port"`
+	OS       string            `json:"os"`
+	DomainID *uuid.UUID        `json:"domain_id,omitempty"`
+	Tags     map[string]string `json:"tags"`
+	// SSHHostKey 固定的 SSH 主机密钥 SHA256 指纹，空表示尚未固定（TOFU）
+	SSHHostKey string     `json:"ssh_host_key"`
+	ArchivedAt *time.Time `json:"archived_at,omitempty"`
+	CreatedAt  time.Time  `json:"created_at"`
+	UpdatedAt  time.Time  `json:"updated_at"`
 }
 
 // HostAccount 主机账户元信息；凭据只存密文且不对外输出
@@ -113,6 +115,8 @@ type Store interface {
 	ArchiveHost(ctx context.Context, id uuid.UUID) error
 	// RestoreHost 恢复已归档主机
 	RestoreHost(ctx context.Context, id uuid.UUID) error
+	// SetHostKey 设置或清除主机 SSH 主机密钥指纹，空串表示清除
+	SetHostKey(ctx context.Context, id uuid.UUID, fingerprint string) error
 	// UpsertHostAccount 写入或覆盖主机账户
 	UpsertHostAccount(ctx context.Context, a HostAccount) error
 	// ListHostAccounts 列出主机账户；不返回凭据密文以外的敏感字段

@@ -45,6 +45,23 @@ const (
 	SFTPMaxFileSize int64 = 200 << 20
 )
 
+// TerminalOpenPayload terminal_open 载荷；凭据只以密文下发
+type TerminalOpenPayload struct {
+	SessionID     string `json:"session_id"`
+	Address       string `json:"address"`
+	Port          int    `json:"port"`
+	Username      string `json:"username"`
+	CiphertextB64 string `json:"ciphertext_b64"`
+	HostKeyFP     string `json:"host_key_fp"`
+	Cols          int    `json:"cols"`
+	Rows          int    `json:"rows"`
+}
+
+// TerminalOpenedPayload terminal_opened 载荷，回传节点观察到的主机密钥指纹供中心 TOFU 固定
+type TerminalOpenedPayload struct {
+	ObservedHostKey string `json:"observed_host_key,omitempty"`
+}
+
 // SFTPOpenPayload sftp_open 载荷；凭据只以密文下发，与 terminal_open 一致
 type SFTPOpenPayload struct {
 	SessionID     string `json:"session_id"`
@@ -52,6 +69,12 @@ type SFTPOpenPayload struct {
 	Port          int    `json:"port"`
 	Username      string `json:"username"`
 	CiphertextB64 string `json:"ciphertext_b64"`
+	HostKeyFP     string `json:"host_key_fp"`
+}
+
+// SFTPOKPayload sftp_ok 载荷；仅打开会话时携带观察到的指纹，上传等操作可为空
+type SFTPOKPayload struct {
+	ObservedHostKey string `json:"observed_host_key,omitempty"`
 }
 
 // SFTPEntry 目录项

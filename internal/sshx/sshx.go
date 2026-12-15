@@ -6,6 +6,7 @@ package sshx
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"net"
@@ -15,18 +16,30 @@ import (
 	"golang.org/x/crypto/ssh"
 )
 
+// ErrHostKeyMismatch 观察到的主机密钥指纹与期望值不一致
+var ErrHostKeyMismatch = errors.New("SSH 主机密钥指纹不匹配")
+
 // dialTimeout 建链与握手超时；小于中心等待 terminal_opened 的 10s
 const dialTimeout = 8 * time.Second
 
-// Dial 建立 SSH 客户端连接；address 与 port 分开传入，统一用 net.JoinHostPort 拼接
-func Dial(ctx context.Context, address string, port int, username, secret string) (*ssh.Client, error) {
+// Dial 建立 SSH 客户端连接并返回连接与观察到的指纹；
+// wantFingerprint 非空且与远端不一致时返回 ErrHostKeyMismatch
+func Dial(ctx context.Context, address string, port int, username, secret, wantFingerprint string) (*ssh.Client, string, error) {
 	addr := net.JoinHostPort(address, strconv.Itoa(port))
+	var (
+		observed      string
+		hostKeyFailed bool
+	)
 	cfg := &ssh.ClientConfig{
 		User: username,
 		Auth: []ssh.AuthMethod{ssh.Password(secret)},
-		// shortcut: host key pinning deferred to M2；M1 接受任意主机密钥，只记录其指纹供审计
 		HostKeyCallback: func(_ string, _ net.Addr, key ssh.PublicKey) error {
-			log.Printf("SSH %s 主机密钥指纹 %s", addr, ssh.FingerprintSHA256(key))
+			observed = ssh.FingerprintSHA256(key)
+			log.Printf("SSH %s 主机密钥指纹 %s", addr, observed)
+			if wantFingerprint != "" && observed != wantFingerprint {
+				hostKeyFailed = true
+				return ErrHostKeyMismatch
+			}
 			return nil
 		},
 		Timeout: dialTimeout,
@@ -35,12 +48,16 @@ func Dial(ctx context.Context, address string, port int, username, secret string
 	dialer := net.Dialer{Timeout: dialTimeout}
 	conn, err := dialer.DialContext(ctx, "tcp", addr)
 	if err != nil {
-		return nil, fmt.Errorf("连接 SSH %s: %w", addr, err)
+		return nil, "", fmt.Errorf("连接 SSH %s: %w", addr, err)
 	}
 	clientConn, chans, reqs, err := ssh.NewClientConn(conn, addr, cfg)
 	if err != nil {
 		_ = conn.Close()
-		return nil, fmt.Errorf("SSH 握手 %s: %w", addr, err)
+		// 指纹回调失败时统一包装为 ErrHostKeyMismatch，避免底层握手错误丢失语义
+		if hostKeyFailed || errors.Is(err, ErrHostKeyMismatch) {
+			return nil, observed, fmt.Errorf("SSH 握手 %s: %w", addr, ErrHostKeyMismatch)
+		}
+		return nil, observed, fmt.Errorf("SSH 握手 %s: %w", addr, err)
 	}
-	return ssh.NewClient(clientConn, chans, reqs), nil
+	return ssh.NewClient(clientConn, chans, reqs), observed, nil
 }

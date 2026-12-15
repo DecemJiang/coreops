@@ -8,6 +8,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"log"
 	"os"
 	"path/filepath"
@@ -33,17 +34,6 @@ const (
 	// recordingMaxAge 启动清理本地录像的保留期
 	recordingMaxAge = 7 * 24 * time.Hour
 )
-
-// terminalOpenPayload 节点收到的 terminal_open 载荷；凭据只以密文下发
-type terminalOpenPayload struct {
-	SessionID     string `json:"session_id"`
-	Address       string `json:"address"`
-	Port          int    `json:"port"`
-	Username      string `json:"username"`
-	CiphertextB64 string `json:"ciphertext_b64"`
-	Cols          int    `json:"cols"`
-	Rows          int    `json:"rows"`
-}
 
 // terminalDataPayload 终端数据帧，data 为 base64 明文
 type terminalDataPayload struct {
@@ -106,7 +96,7 @@ func (a *Agent) handleTerminal(send func(tunnel.Envelope) error, env tunnel.Enve
 
 // openTerminal 解密凭据、建立 SSH 连接与 shell，成功后回 terminal_opened 并开始转发输出
 func (a *Agent) openTerminal(gen uint64, send func(tunnel.Envelope) error, env tunnel.Envelope) {
-	var req terminalOpenPayload
+	var req tunnel.TerminalOpenPayload
 	if err := json.Unmarshal(env.Payload, &req); err != nil {
 		a.replyTerminalError(send, env.ID, req.SessionID, "invalid_open", "终端打开载荷非法")
 		return
@@ -141,10 +131,14 @@ func (a *Agent) openTerminal(gen uint64, send func(tunnel.Envelope) error, env t
 
 	ctx, cancel := context.WithTimeout(context.Background(), terminalOpenTimeout)
 	defer cancel()
-	client, err := sshx.Dial(ctx, req.Address, req.Port, req.Username, secret)
+	client, observed, err := sshx.Dial(ctx, req.Address, req.Port, req.Username, secret, req.HostKeyFP)
 	if err != nil {
 		log.Printf("节点终端 %s 连接 %s 失败: %v", req.SessionID, req.Address, err)
-		a.replyTerminalError(send, env.ID, req.SessionID, "dial_failed", "连接主机失败")
+		if errors.Is(err, sshx.ErrHostKeyMismatch) {
+			a.replyTerminalError(send, env.ID, req.SessionID, "host_key_mismatch", "主机密钥指纹不匹配")
+		} else {
+			a.replyTerminalError(send, env.ID, req.SessionID, "dial_failed", "连接主机失败")
+		}
 		return
 	}
 	shell, err := sshx.OpenShell(client, cols, rows)
@@ -176,7 +170,8 @@ func (a *Agent) openTerminal(gen uint64, send func(tunnel.Envelope) error, env t
 	a.termMu.Unlock()
 
 	// terminal_opened 必须回显请求 ID 且不带 session_id，中心据此把响应交给等待方
-	if err := send(tunnel.Envelope{Type: tunnel.TypeTerminalOpened, ID: env.ID}); err != nil {
+	openedPayload, _ := json.Marshal(tunnel.TerminalOpenedPayload{ObservedHostKey: observed})
+	if err := send(tunnel.Envelope{Type: tunnel.TypeTerminalOpened, ID: env.ID, Payload: openedPayload}); err != nil {
 		a.finishTerminal(nil, req.SessionID, ts, false)
 		return
 	}

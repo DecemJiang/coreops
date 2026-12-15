@@ -19,13 +19,22 @@ import (
 	"time"
 
 	gliderssh "github.com/gliderlabs/ssh"
+	"golang.org/x/crypto/ssh"
 
 	"github.com/coreops/coreops/internal/tunnel"
 )
 
 // startTerminalEchoServer 启动终端测试 SSH 服务端，收到一行即回写 "echo:<行内容>"
-func startTerminalEchoServer(t *testing.T, password string) (string, int) {
+func startTerminalEchoServer(t *testing.T, password string) (string, int, string) {
 	t.Helper()
+	hostKey, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatalf("生成测试主机密钥: %v", err)
+	}
+	signer, err := ssh.NewSignerFromKey(hostKey)
+	if err != nil {
+		t.Fatalf("构造主机密钥签名器: %v", err)
+	}
 	srv := &gliderssh.Server{
 		PasswordHandler: func(_ gliderssh.Context, got string) bool { return got == password },
 		Handler: func(sess gliderssh.Session) {
@@ -36,6 +45,7 @@ func startTerminalEchoServer(t *testing.T, password string) (string, int) {
 			_, _ = fmt.Fprintf(sess, "echo:%s", strings.TrimRight(line, "\r\n"))
 		},
 	}
+	srv.AddHostKey(signer)
 	ln, err := net.Listen("tcp4", "127.0.0.1:0")
 	if err != nil {
 		t.Fatalf("监听测试 SSH 服务端: %v", err)
@@ -44,11 +54,11 @@ func startTerminalEchoServer(t *testing.T, password string) (string, int) {
 	go func() { _ = srv.Serve(ln) }()
 
 	addr := ln.Addr().(*net.TCPAddr)
-	return addr.IP.String(), addr.Port
+	return addr.IP.String(), addr.Port, ssh.FingerprintSHA256(signer.PublicKey())
 }
 
 // encodeTerminalOpen 组装 terminal_open 帧，凭据用节点公钥按 RSA-OAEP SHA-256 加密
-func encodeTerminalOpen(t *testing.T, pub *rsa.PublicKey, reqID, sessionID, host string, port int, password string) tunnel.Envelope {
+func encodeTerminalOpen(t *testing.T, pub *rsa.PublicKey, reqID, sessionID, host string, port int, password, hostKeyFP string) tunnel.Envelope {
 	t.Helper()
 	ciphertext, err := rsa.EncryptOAEP(sha256.New(), rand.Reader, pub, []byte(password), nil)
 	if err != nil {
@@ -60,6 +70,7 @@ func encodeTerminalOpen(t *testing.T, pub *rsa.PublicKey, reqID, sessionID, host
 		"port":           port,
 		"username":       "tester",
 		"ciphertext_b64": base64.StdEncoding.EncodeToString(ciphertext),
+		"host_key_fp":    hostKeyFP,
 		"cols":           80,
 		"rows":           24,
 	})
@@ -150,7 +161,7 @@ func waitData(t *testing.T, frames <-chan tunnel.Envelope, sessionID, want strin
 // TestSlowOpenDoesNotBlockOtherSessions 验证一个卡住的 SSH 握手不会阻塞其他终端的数据处理
 func TestSlowOpenDoesNotBlockOtherSessions(t *testing.T) {
 	const password = "terminal-secret"
-	echoHost, echoPort := startTerminalEchoServer(t, password)
+	echoHost, echoPort, _ := startTerminalEchoServer(t, password)
 	blackholeHost, blackholePort := startBlackhole(t)
 
 	key, err := rsa.GenerateKey(rand.Reader, 2048)
@@ -166,13 +177,13 @@ func TestSlowOpenDoesNotBlockOtherSessions(t *testing.T) {
 
 	// 会话 A 连到不做握手的服务端：分发必须立即返回，真正的握手在后台等待超时
 	start := time.Now()
-	agent.handleTerminal(send, encodeTerminalOpen(t, &key.PublicKey, "req-a", "sess-a", blackholeHost, blackholePort, password))
+	agent.handleTerminal(send, encodeTerminalOpen(t, &key.PublicKey, "req-a", "sess-a", blackholeHost, blackholePort, password, ""))
 	if elapsed := time.Since(start); elapsed > 500*time.Millisecond {
 		t.Fatalf("terminal_open 分发耗时 %v，阻塞了隧道读循环", elapsed)
 	}
 
 	// 会话 B 正常建链并在 A 仍卡住时完成一次数据往返
-	agent.handleTerminal(send, encodeTerminalOpen(t, &key.PublicKey, "req-b", "sess-b", echoHost, echoPort, password))
+	agent.handleTerminal(send, encodeTerminalOpen(t, &key.PublicKey, "req-b", "sess-b", echoHost, echoPort, password, ""))
 	opened := waitFrame(t, frames, tunnel.TypeTerminalOpened)
 	if opened.ID != "req-b" {
 		t.Fatalf("terminal_opened ID = %q, 期望 req-b", opened.ID)
@@ -191,7 +202,7 @@ func TestSlowOpenDoesNotBlockOtherSessions(t *testing.T) {
 // TestDuplicateOpenRejected 验证同一 session_id 重复打开返回错误且不影响已存在的会话
 func TestDuplicateOpenRejected(t *testing.T) {
 	const password = "terminal-secret"
-	host, port := startTerminalEchoServer(t, password)
+	host, port, _ := startTerminalEchoServer(t, password)
 
 	key, err := rsa.GenerateKey(rand.Reader, 2048)
 	if err != nil {
@@ -205,12 +216,12 @@ func TestDuplicateOpenRejected(t *testing.T) {
 		return nil
 	}
 
-	agent.handleTerminal(send, encodeTerminalOpen(t, &key.PublicKey, "req-1", "sess-1", host, port, password))
+	agent.handleTerminal(send, encodeTerminalOpen(t, &key.PublicKey, "req-1", "sess-1", host, port, password, ""))
 	if opened := waitFrame(t, frames, tunnel.TypeTerminalOpened); opened.ID != "req-1" {
 		t.Fatalf("terminal_opened ID = %q, 期望 req-1", opened.ID)
 	}
 
-	agent.handleTerminal(send, encodeTerminalOpen(t, &key.PublicKey, "req-dup", "sess-1", host, port, password))
+	agent.handleTerminal(send, encodeTerminalOpen(t, &key.PublicKey, "req-dup", "sess-1", host, port, password, ""))
 	dup := waitFrame(t, frames, tunnel.TypeError)
 	if dup.ID != "req-dup" {
 		t.Fatalf("重复打开错误帧 ID = %q, 期望 req-dup", dup.ID)
@@ -287,7 +298,7 @@ func TestTerminalOpenDecryptFailureRepliesError(t *testing.T) {
 // TestTerminalOpenShellRoundTrip 验证凭据解密、建链、双向数据与关闭只结束一次
 func TestTerminalOpenShellRoundTrip(t *testing.T) {
 	const password = "terminal-secret"
-	host, port := startTerminalEchoServer(t, password)
+	host, port, _ := startTerminalEchoServer(t, password)
 
 	key, err := rsa.GenerateKey(rand.Reader, 2048)
 	if err != nil {
@@ -301,7 +312,7 @@ func TestTerminalOpenShellRoundTrip(t *testing.T) {
 		return nil
 	}
 
-	agent.handleTerminal(send, encodeTerminalOpen(t, &key.PublicKey, "req-1", "sess-1", host, port, password))
+	agent.handleTerminal(send, encodeTerminalOpen(t, &key.PublicKey, "req-1", "sess-1", host, port, password, ""))
 
 	opened := waitFrame(t, frames, tunnel.TypeTerminalOpened)
 	if opened.ID != "req-1" {
@@ -363,5 +374,76 @@ func TestTerminalOpenShellRoundTrip(t *testing.T) {
 			t.Fatal("重复 terminal_close 产生了第二个 terminal_exit")
 		}
 	case <-time.After(200 * time.Millisecond):
+	}
+}
+
+// TestTerminalRejectsHostKeyMismatch 验证主机指纹不匹配时回 host_key_mismatch 且不建立 shell 会话
+func TestTerminalRejectsHostKeyMismatch(t *testing.T) {
+	const password = "terminal-secret"
+	host, port, _ := startTerminalEchoServer(t, password)
+
+	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatalf("生成节点凭据密钥: %v", err)
+	}
+	agent := &Agent{encPriv: key, terminals: make(map[string]*terminalSession)}
+	t.Cleanup(agent.closeTerminals)
+	frames := make(chan tunnel.Envelope, 16)
+	send := func(env tunnel.Envelope) error {
+		frames <- env
+		return nil
+	}
+
+	agent.handleTerminal(send, encodeTerminalOpen(t, &key.PublicKey, "req-mismatch", "sess-mismatch", host, port, password, "SHA256:wrong"))
+	env := waitFrame(t, frames, tunnel.TypeError)
+	if env.ID != "req-mismatch" {
+		t.Fatalf("错误帧 ID = %q, 期望 req-mismatch", env.ID)
+	}
+	var info terminalErrorPayload
+	if err := json.Unmarshal(env.Payload, &info); err != nil {
+		t.Fatalf("解析错误载荷: %v", err)
+	}
+	if info.Code != "host_key_mismatch" {
+		t.Fatalf("错误码 = %q, 期望 host_key_mismatch", info.Code)
+	}
+	if agent.lookupTerminal("sess-mismatch") != nil {
+		t.Fatal("指纹不匹配不应创建终端会话")
+	}
+	select {
+	case extra := <-frames:
+		if extra.Type == tunnel.TypeTerminalOpened {
+			t.Fatal("指纹不匹配不应回 terminal_opened")
+		}
+	case <-time.After(200 * time.Millisecond):
+	}
+}
+
+// TestTerminalReportsObservedHostKey 验证未固定指纹时 terminal_opened 带回观察到的指纹
+func TestTerminalReportsObservedHostKey(t *testing.T) {
+	const password = "terminal-secret"
+	host, port, wantFP := startTerminalEchoServer(t, password)
+
+	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatalf("生成节点凭据密钥: %v", err)
+	}
+	agent := &Agent{encPriv: key, terminals: make(map[string]*terminalSession)}
+	t.Cleanup(agent.closeTerminals)
+	frames := make(chan tunnel.Envelope, 16)
+	send := func(env tunnel.Envelope) error {
+		frames <- env
+		return nil
+	}
+
+	agent.handleTerminal(send, encodeTerminalOpen(t, &key.PublicKey, "req-tofu", "sess-tofu", host, port, password, ""))
+	opened := waitFrame(t, frames, tunnel.TypeTerminalOpened)
+	var payload struct {
+		ObservedHostKey string `json:"observed_host_key"`
+	}
+	if err := json.Unmarshal(opened.Payload, &payload); err != nil {
+		t.Fatalf("解析 terminal_opened 载荷: %v", err)
+	}
+	if payload.ObservedHostKey != wantFP {
+		t.Fatalf("observed_host_key = %q, 期望 %q", payload.ObservedHostKey, wantFP)
 	}
 }
