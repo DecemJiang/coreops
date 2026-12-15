@@ -95,4 +95,12 @@ export const api = {
     }
     return res.status
   },
+  // download 以 GET 拉取二进制附件正文，失败同样抛出带状态码的 ApiError
+  async download(path: string): Promise<Blob> {
+    const res = await send("GET", path)
+    if (!res.ok) {
+      throw new ApiError(res.status, await readErrorDetail(res))
+    }
+    return res.blob()
+  },
 }

@@ -42,6 +42,7 @@ async function logout() {
         <router-link to="/monitor">监控告警</router-link>
         <router-link to="/monitor/sources">监控源</router-link>
         <router-link to="/settings/danger-rules">危险命令规则</router-link>
+        <router-link to="/audit">审计日志</router-link>
         <router-link v-if="me?.is_platform_admin" to="/admin">系统管理</router-link>
       </nav>
       <div class="user">

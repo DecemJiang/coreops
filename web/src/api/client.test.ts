@@ -127,4 +127,34 @@ describe("api client", () => {
     expect(err).toBeInstanceOf(ApiError)
     expect((err as ApiError).status).toBe(404)
   })
+
+  it("download 成功返回 Blob 且携带 credentials include", async () => {
+    stubLocation()
+    const fetchMock = vi.fn().mockResolvedValue(new Response(new Blob(["x"]), { status: 200 }))
+    vi.stubGlobal("fetch", fetchMock)
+
+    const blob = await api.download("/api/audit/export?format=jsonl")
+    expect(blob).toBeInstanceOf(Blob)
+    expect(fetchMock).toHaveBeenCalledWith(
+      "/api/audit/export?format=jsonl",
+      expect.objectContaining({ method: "GET", credentials: "include" }),
+    )
+  })
+
+  it("download 非 2xx 抛出带状态码的 ApiError", async () => {
+    stubLocation()
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response(null, { status: 403 })))
+
+    const err = await api.download("/api/audit/export?format=csv").catch((e: unknown) => e)
+    expect(err).toBeInstanceOf(ApiError)
+    expect((err as ApiError).status).toBe(403)
+  })
+
+  it("download 401 时跳转 /login", async () => {
+    const location = stubLocation()
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response(null, { status: 401 })))
+
+    await expect(api.download("/api/audit/export?format=csv")).rejects.toThrow("Unauthorized")
+    expect(location.href).toBe("/login")
+  })
 })
