@@ -63,8 +63,12 @@ func newDangerTestEnv(t *testing.T) *dangerTestEnv {
 	t.Cleanup(func() {
 		c := context.Background()
 		// audit_logs 只追加，不清理审计记录，只按名称后缀清理规则并删除测试用户
-		pool.Exec(c, `delete from danger_rules where name like '%' || $1 || '%'`, env.suffix)
-		pool.Exec(c, `delete from users where id = $1`, env.userID)
+		if _, err := pool.Exec(c, `delete from danger_rules where name like '%' || $1 || '%'`, env.suffix); err != nil {
+			t.Errorf("清理测试危险规则失败: %v", err)
+		}
+		if _, err := pool.Exec(c, `delete from users where id = $1`, env.userID); err != nil {
+			t.Errorf("清理测试用户失败: %v", err)
+		}
 	})
 	return env
 }
@@ -461,31 +465,44 @@ func TestRuleEnabledOrdered(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	// 共享测试库可能含其他规则，只断言本测试创建的三条规则的相对顺序与可见性
+	ownIDs := map[uuid.UUID]bool{first.ID: true, second.ID: true, disabled.ID: true}
 	rules, err := env.store.Enabled(env.ctx)
 	if err != nil {
 		t.Fatalf("查询启用规则失败: %v", err)
 	}
-	gotIDs := make([]uuid.UUID, 0, len(rules))
+	gotIDs := make([]uuid.UUID, 0, 2)
 	for _, r := range rules {
+		if !ownIDs[r.ID] {
+			continue
+		}
 		if !r.Enabled {
 			t.Fatalf("Enabled 不应返回禁用规则: %+v", r)
+		}
+		if r.ID == disabled.ID {
+			t.Fatalf("Enabled 不应包含禁用规则: %+v", r)
 		}
 		gotIDs = append(gotIDs, r.ID)
 	}
 	if len(gotIDs) != 2 || gotIDs[0] != second.ID || gotIDs[1] != first.ID {
 		t.Fatalf("启用规则顺序不符: %v，期望 [%s %s]", gotIDs, second.ID, first.ID)
 	}
-	for _, r := range rules {
-		if r.ID == disabled.ID {
-			t.Fatalf("Enabled 不应包含禁用规则: %+v", r)
-		}
-	}
 
 	compiled, err := svc.EnabledCompiled(env.ctx)
 	if err != nil {
 		t.Fatalf("EnabledCompiled 失败: %v", err)
 	}
-	if len(compiled) != 2 || compiled[0].Rule.ID != second.ID || compiled[1].Rule.ID != first.ID {
-		t.Fatalf("EnabledCompiled 结果不符: %+v", compiled)
+	compiledIDs := make([]uuid.UUID, 0, 2)
+	for _, c := range compiled {
+		if !ownIDs[c.Rule.ID] {
+			continue
+		}
+		if c.Rule.ID == disabled.ID {
+			t.Fatalf("EnabledCompiled 不应包含禁用规则: %+v", c.Rule)
+		}
+		compiledIDs = append(compiledIDs, c.Rule.ID)
+	}
+	if len(compiledIDs) != 2 || compiledIDs[0] != second.ID || compiledIDs[1] != first.ID {
+		t.Fatalf("EnabledCompiled 结果不符: %v，期望 [%s %s]", compiledIDs, second.ID, first.ID)
 	}
 }

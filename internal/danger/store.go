@@ -125,7 +125,7 @@ func (s *Store) Create(ctx context.Context, in Rule, after func(context.Context,
 	}
 	if after != nil {
 		if err := after(ctx, tx, created); err != nil {
-			return Rule{}, err
+			return Rule{}, fmt.Errorf("创建危险规则审计回调: %w", err)
 		}
 	}
 	if err := tx.Commit(ctx); err != nil {
@@ -179,7 +179,7 @@ func (s *Store) Update(ctx context.Context, id uuid.UUID, in Rule, after func(co
 	}
 	if after != nil {
 		if err := after(ctx, tx, old, updated); err != nil {
-			return Rule{}, err
+			return Rule{}, fmt.Errorf("更新危险规则审计回调: %w", err)
 		}
 	}
 	if err := tx.Commit(ctx); err != nil {
@@ -210,7 +210,7 @@ func (s *Store) Delete(ctx context.Context, id uuid.UUID, after func(context.Con
 	}
 	if after != nil {
 		if err := after(ctx, tx, old); err != nil {
-			return err
+			return fmt.Errorf("删除危险规则审计回调: %w", err)
 		}
 	}
 	if err := tx.Commit(ctx); err != nil {

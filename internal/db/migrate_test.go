@@ -75,12 +75,12 @@ func TestMigrateIsIdempotent(t *testing.T) {
 		t.Fatalf("表 danger_rules 不存在")
 	}
 
-	// 0009_m4a_security.sql 在 schema_migrations 中只记录一次
+	// 0010_m4a_security.sql 在 schema_migrations 中只记录一次
 	var securityApplied int
-	if err := pool.QueryRow(ctx, "select count(*) from schema_migrations where filename = '0009_m4a_security.sql'").Scan(&securityApplied); err != nil {
+	if err := pool.QueryRow(ctx, "select count(*) from schema_migrations where filename = '0010_m4a_security.sql'").Scan(&securityApplied); err != nil {
 		t.Fatal(err)
 	}
 	if securityApplied != 1 {
-		t.Fatalf("schema_migrations 中 0009_m4a_security.sql 记录数 = %d, 期望 1", securityApplied)
+		t.Fatalf("schema_migrations 中 0010_m4a_security.sql 记录数 = %d, 期望 1", securityApplied)
 	}
 }
