@@ -92,6 +92,8 @@ type Agent struct {
 	recAckMu sync.Mutex
 	// recAcks 录像分块 ack 等待表，按上传帧 ID 索引
 	recAcks map[string]chan struct{}
+	// recResumeMu 串行化断线录像重传扫描，避免重连并发重发同一文件
+	recResumeMu sync.Mutex
 
 	// HandleFrame 处理注册控制帧之外的隧道帧；终端帧由 Agent 内部处理，其余从这里接入
 	HandleFrame func(tunnel.Envelope)
@@ -218,6 +220,8 @@ func (a *Agent) session(ctx context.Context) (registered bool, err error) {
 				return registered, err
 			}
 			go a.heartbeat(conn, stopBeat)
+			// 注册成功说明隧道可用，补传断线时保留的录像
+			go a.resumeRecordings(func(env tunnel.Envelope) error { return a.send(conn, env) })
 			continue
 		}
 		if isTerminalFrame(env.Type) {

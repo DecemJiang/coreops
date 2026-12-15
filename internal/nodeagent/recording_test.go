@@ -21,6 +21,7 @@ import (
 	gliderssh "github.com/gliderlabs/ssh"
 	"github.com/google/uuid"
 
+	"github.com/coreops/coreops/internal/recording"
 	"github.com/coreops/coreops/internal/tunnel"
 )
 
@@ -136,5 +137,82 @@ func TestCleanupRecordingsOnlyRemovesExpired(t *testing.T) {
 	}
 	if _, err := os.Stat(recentPath); err != nil {
 		t.Fatalf("近期录像不应被删除: %v", err)
+	}
+}
+
+// TestResumeRecordingsResendsFromSeqOne 校验启动/注册后按元数据整段重发录像，最后一帧 last=true 且 ack 后删除文件
+func TestResumeRecordingsResendsFromSeqOne(t *testing.T) {
+	dataDir := t.TempDir()
+	recDir := filepath.Join(dataDir, "rec")
+	if err := os.MkdirAll(recDir, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	sessionID := uuid.NewString()
+	// 构造跨多个分块的内容
+	content := bytes.Repeat([]byte("x"), recording.UploadChunkSize*2)
+	content = append(content, []byte("tail")...)
+	castPath := filepath.Join(recDir, sessionID+".cast")
+	if err := os.WriteFile(castPath, content, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	meta, err := json.Marshal(pendingRecording{TerminalSessionID: sessionID, LastSeq: 3})
+	if err != nil {
+		t.Fatalf("编码元数据: %v", err)
+	}
+	metaPath := filepath.Join(recDir, sessionID+".json")
+	if err := os.WriteFile(metaPath, meta, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	agent := &Agent{cfg: Config{DataDir: dataDir}, terminals: make(map[string]*terminalSession)}
+	var (
+		seqs      []uint64
+		lastFlags []bool
+		data      []byte
+	)
+	send := func(env tunnel.Envelope) error {
+		if env.Type != tunnel.TypeRecordingUpload {
+			t.Fatalf("意外帧类型 %q", env.Type)
+		}
+		var payload recordingUploadPayload
+		if err := json.Unmarshal(env.Payload, &payload); err != nil {
+			t.Fatalf("解析录像分块: %v", err)
+		}
+		if payload.SessionID != sessionID {
+			t.Fatalf("session_id = %q, 期望 %q", payload.SessionID, sessionID)
+		}
+		raw, err := base64.StdEncoding.DecodeString(payload.DataB64)
+		if err != nil {
+			t.Fatalf("解码录像分块: %v", err)
+		}
+		seqs = append(seqs, payload.Seq)
+		lastFlags = append(lastFlags, payload.Last)
+		data = append(data, raw...)
+		// 模拟中心立即 ack
+		agent.handleRecordingAck(env.ID)
+		return nil
+	}
+
+	agent.resumeRecordings(send)
+
+	if len(seqs) != 3 {
+		t.Fatalf("分块数 = %d, 期望 3（seq=%v）", len(seqs), seqs)
+	}
+	for i, seq := range seqs {
+		if seq != uint64(i+1) {
+			t.Fatalf("第 %d 块 seq = %d, 期望 %d", i, seq, i+1)
+		}
+		if lastFlags[i] != (i == len(seqs)-1) {
+			t.Fatalf("第 %d 块 last = %v, 期望 %v", i, lastFlags[i], i == len(seqs)-1)
+		}
+	}
+	if !bytes.Equal(data, content) {
+		t.Fatalf("重发内容长度 = %d, 期望 %d", len(data), len(content))
+	}
+	if _, err := os.Stat(castPath); !os.IsNotExist(err) {
+		t.Fatalf(".cast 应在收到最后 ack 后删除，stat err = %v", err)
+	}
+	if _, err := os.Stat(metaPath); !os.IsNotExist(err) {
+		t.Fatalf(".json 应在收到最后 ack 后删除，stat err = %v", err)
 	}
 }

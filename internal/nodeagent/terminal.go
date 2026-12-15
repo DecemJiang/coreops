@@ -323,9 +323,13 @@ func (a *Agent) finishTerminal(send func(tunnel.Envelope) error, id string, ts *
 		a.termMu.Unlock()
 
 		ts.closeConns()
-		// 上传放到独立协程，避免阻塞隧道读循环
-		if recPath := ts.closeRecording(); recPath != "" && send != nil {
-			go a.uploadRecording(send, id, recPath)
+		// 先写元数据再上传，上传中途断开也能在重连后整段重发
+		if recPath := ts.closeRecording(); recPath != "" {
+			a.enqueueRecording(id, recPath)
+			// 上传放到独立协程，避免阻塞隧道读循环
+			if send != nil {
+				go a.uploadRecording(send, id, recPath)
+			}
 		}
 		if notify && send != nil {
 			if err := send(tunnel.Envelope{Type: tunnel.TypeTerminalExit, SessionID: id}); err != nil {
@@ -343,9 +347,14 @@ func (a *Agent) closeTerminals() {
 	a.terminals = make(map[string]*terminalSession)
 	a.termMu.Unlock()
 
-	for _, ts := range sessions {
-		// 隧道已断开，无法上传；仍要关闭录制文件避免句柄泄漏
-		ts.once.Do(func() { ts.closeConns(); ts.closeRecording() })
+	for id, ts := range sessions {
+		// 隧道已断开，无法上传；关闭录制文件并写元数据，重连后由 resumeRecordings 重发
+		ts.once.Do(func() {
+			ts.closeConns()
+			if path := ts.closeRecording(); path != "" {
+				a.enqueueRecording(id, path)
+			}
+		})
 	}
 }
 
@@ -361,8 +370,8 @@ func (a *Agent) replyTerminalError(send func(tunnel.Envelope) error, id, session
 	}
 }
 
-// cleanupRecordings 清理 <DataDir>/rec 下超过保留期的录制文件；启动时无活动会话，不会删除正在写/传的文件
-// shortcut: 孤儿录像不重传，M1 只按保留期清理，需要重传时改为启动扫描并上传
+// cleanupRecordings 清理 <DataDir>/rec 下超过保留期仍未上传成功的录像与对应元数据；
+// 启动时无活动会话，不会删除正在写/传的文件
 func cleanupRecordings(dataDir string, now time.Time) {
 	if dataDir == "" {
 		return
@@ -374,7 +383,7 @@ func cleanupRecordings(dataDir string, now time.Time) {
 		return
 	}
 	for _, entry := range entries {
-		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".cast") {
+		if entry.IsDir() || (!strings.HasSuffix(entry.Name(), ".cast") && !strings.HasSuffix(entry.Name(), ".json")) {
 			continue
 		}
 		info, err := entry.Info()
@@ -387,6 +396,12 @@ func cleanupRecordings(dataDir string, now time.Time) {
 		path := filepath.Join(dir, entry.Name())
 		if err := os.Remove(path); err != nil {
 			log.Printf("节点启动清理旧录像 %s 失败: %v", path, err)
+		}
+		if strings.HasSuffix(entry.Name(), ".cast") {
+			metaPath := filepath.Join(dir, strings.TrimSuffix(entry.Name(), ".cast")+".json")
+			if err := os.Remove(metaPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+				log.Printf("节点启动清理旧录像元数据 %s 失败: %v", metaPath, err)
+			}
 		}
 	}
 }
@@ -453,9 +468,14 @@ func (a *Agent) uploadRecording(send func(tunnel.Envelope) error, sessionID, pat
 	if size == 0 && !a.sendRecordingChunk(send, sessionID, seq, true, nil) {
 		return
 	}
-	// 仅在中心确认收齐后删除本地临时文件
+	// 仅在中心确认收齐后删除本地录像与待传元数据；先关文件，Windows 不允许删除打开中的文件
+	_ = f.Close()
 	if err := os.Remove(path); err != nil {
 		log.Printf("节点终端 %s 删除录制文件失败: %v", sessionID, err)
+	}
+	metaPath := filepath.Join(filepath.Dir(path), sessionID+".json")
+	if err := os.Remove(metaPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+		log.Printf("节点终端 %s 删除待传录像元数据失败: %v", sessionID, err)
 	}
 }
 
