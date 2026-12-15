@@ -37,6 +37,8 @@ const (
 	sshPort     = 2222
 	// marker 是命令执行后的输出，pty 回显的输入是 CORE""OPS-E2E-OK，两者不相等
 	marker = "COREOPS-E2E-OK"
+	// taskMarker 是批量命令 echo CORE""OPS-TASK-OK 执行后的输出 marker
+	taskMarker = "COREOPS-TASK-OK"
 )
 
 // apiClient 带 Cookie 的 HTTP 客户端，TLS 信任冒烟环境的自签名 CA
@@ -79,6 +81,137 @@ func TestSmokeTerminalAndRecording(t *testing.T) {
 	client.putAccount(t, hostID)
 	sessionID := client.openTerminal(t, hostID)
 	client.verifyRecording(t, sessionID)
+}
+
+// TestTask 覆盖 M2 真实批量命令：正确密码成功并含输出 marker，错密码失败；未设置环境变量时跳过
+func TestTask(t *testing.T) {
+	baseURL := strings.TrimSuffix(os.Getenv("COREOPS_E2E_BASE_URL"), "/")
+	if baseURL == "" {
+		t.Skip("未设置 COREOPS_E2E_BASE_URL，跳过端到端批量命令测试")
+	}
+	nodeBin := os.Getenv("COREOPS_E2E_NODE_BIN")
+	if nodeBin == "" {
+		t.Skip("未设置 COREOPS_E2E_NODE_BIN，跳过端到端批量命令测试")
+	}
+	username := envOr("COREOPS_E2E_USER", "admin")
+	password := envOr("COREOPS_E2E_PASS", "admin-pass")
+	caFile := os.Getenv("COREOPS_E2E_CA_FILE")
+
+	client := newAPIClient(t, baseURL, caFile)
+	client.login(t, username, password)
+
+	siteID := client.ensureSite(t)
+	nodeID, registrationToken := client.createNode(t, siteID)
+	startNode(t, nodeBin, baseURL, registrationToken, caFile, nodeID)
+	client.waitNodeOnline(t, nodeID)
+
+	hostID := client.createHost(t, nodeID)
+	t.Cleanup(func() {
+		if status, body := client.tryDeleteHost(hostID); status != http.StatusNoContent {
+			t.Logf("cleanup skipped: host=%s status=%d body=%s", hostID, status, body)
+		}
+	})
+
+	// 正确密码：命令成功，stdout 含 marker
+	client.putAccountWithPassword(t, hostID, sshPassword)
+	taskID := client.createCommandTask(t, hostID, `echo CORE""OPS-TASK-OK`)
+	target := client.waitTaskTargetTerminal(t, taskID, hostID)
+	if target.Status != "succeeded" {
+		t.Fatalf("正确密码目标状态 = %q，期望 succeeded，error=%q", target.Status, target.ErrorMessage)
+	}
+	output := client.taskOutput(t, taskID, hostID)
+	if !strings.Contains(output.Stdout, taskMarker) {
+		t.Fatalf("任务输出未包含 %q，实际 stdout=%q stderr=%q", taskMarker, output.Stdout, output.Stderr)
+	}
+
+	// 错密码：覆盖账户凭据后再次执行，目标应失败且有错误信息
+	client.putAccountWithPassword(t, hostID, "wrong-password")
+	taskID = client.createCommandTask(t, hostID, `echo CORE""OPS-TASK-OK`)
+	target = client.waitTaskTargetTerminal(t, taskID, hostID)
+	if target.Status != "failed" {
+		t.Fatalf("错密码目标状态 = %q，期望 failed", target.Status)
+	}
+	if target.ErrorMessage == "" {
+		t.Fatal("错密码失败目标应带非空错误信息")
+	}
+}
+
+// taskDetailView e2e 使用的任务详情结构
+type taskDetailView struct {
+	ID      uuid.UUID        `json:"id"`
+	Status  string           `json:"status"`
+	Targets []taskTargetView `json:"targets"`
+}
+
+// taskTargetView e2e 使用的逐台目标结构
+type taskTargetView struct {
+	TargetID     uuid.UUID `json:"target_id"`
+	Status       string    `json:"status"`
+	ExitCode     *int      `json:"exit_code"`
+	ErrorMessage string    `json:"error_message"`
+}
+
+// taskOutputView 单台目标输出
+type taskOutputView struct {
+	Stdout    string `json:"stdout"`
+	Stderr    string `json:"stderr"`
+	Truncated bool   `json:"truncated"`
+}
+
+// createCommandTask 创建命令任务并返回任务 ID
+func (c *apiClient) createCommandTask(t *testing.T, hostID uuid.UUID, command string) uuid.UUID {
+	t.Helper()
+	body := c.do(t, http.MethodPost, "/api/tasks", map[string]any{
+		"kind":          "command",
+		"target":        map[string]any{"host_ids": []uuid.UUID{hostID}},
+		"command":       command,
+		"account_alias": sshUser,
+	}, http.StatusCreated)
+	var view taskDetailView
+	if err := json.Unmarshal(body, &view); err != nil {
+		t.Fatalf("解析创建任务响应: %v", err)
+	}
+	if view.ID == uuid.Nil {
+		t.Fatalf("创建任务未返回 ID: %s", body)
+	}
+	return view.ID
+}
+
+// waitTaskTargetTerminal 轮询任务详情直到目标进入终态（最多 30s）
+func (c *apiClient) waitTaskTargetTerminal(t *testing.T, taskID, hostID uuid.UUID) taskTargetView {
+	t.Helper()
+	var target taskTargetView
+	waitFor(t, 30*time.Second, "任务目标进入终态", func() (bool, error) {
+		body := c.do(t, http.MethodGet, "/api/tasks/"+taskID.String(), nil, http.StatusOK)
+		var view taskDetailView
+		if err := json.Unmarshal(body, &view); err != nil {
+			return false, err
+		}
+		for _, tg := range view.Targets {
+			if tg.TargetID != hostID {
+				continue
+			}
+			if tg.Status == "pending" || tg.Status == "running" {
+				return false, nil
+			}
+			target = tg
+			return true, nil
+		}
+		return false, nil
+	})
+	t.Logf("任务 %s 目标 %s 终态=%s exit=%v error=%q", taskID, hostID, target.Status, target.ExitCode, target.ErrorMessage)
+	return target
+}
+
+// taskOutput 查询单台目标输出
+func (c *apiClient) taskOutput(t *testing.T, taskID, hostID uuid.UUID) taskOutputView {
+	t.Helper()
+	body := c.do(t, http.MethodGet, "/api/tasks/"+taskID.String()+"/targets/"+hostID.String()+"/output", nil, http.StatusOK)
+	var view taskOutputView
+	if err := json.Unmarshal(body, &view); err != nil {
+		t.Fatalf("解析任务输出: %v", err)
+	}
+	return view
 }
 
 // newAPIClient 构造 HTTP 客户端；配置了 CA 文件则用它校验中心证书
@@ -262,8 +395,14 @@ func (c *apiClient) createHost(t *testing.T, nodeID uuid.UUID) uuid.UUID {
 	return host.ID
 }
 
-// putAccount 取节点公钥，RSA-OAEP-SHA256 加密密码后写入账户
+// putAccount 用约定密码写入主机账户
 func (c *apiClient) putAccount(t *testing.T, hostID uuid.UUID) {
+	t.Helper()
+	c.putAccountWithPassword(t, hostID, sshPassword)
+}
+
+// putAccountWithPassword 取节点公钥，RSA-OAEP-SHA256 加密密码后写入账户
+func (c *apiClient) putAccountWithPassword(t *testing.T, hostID uuid.UUID, password string) {
 	t.Helper()
 	body := c.do(t, http.MethodGet, "/api/hosts/"+hostID.String()+"/node-public-key", nil, http.StatusOK)
 	var keyResp struct {
@@ -276,7 +415,7 @@ func (c *apiClient) putAccount(t *testing.T, hostID uuid.UUID) {
 	if err != nil {
 		t.Fatalf("解析节点公钥: %v", err)
 	}
-	ciphertext, err := rsa.EncryptOAEP(sha256.New(), rand.Reader, pub, []byte(sshPassword), nil)
+	ciphertext, err := rsa.EncryptOAEP(sha256.New(), rand.Reader, pub, []byte(password), nil)
 	if err != nil {
 		t.Fatalf("加密凭据: %v", err)
 	}
