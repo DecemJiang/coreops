@@ -942,6 +942,418 @@ func TestGatewayBlockAuditFailureStillBlocks(t *testing.T) {
 	}
 }
 
+// compiledConfirmRule 构造一条 confirm 测试规则
+func compiledConfirmRule(t *testing.T, name, pattern, desc string) danger.CompiledRule {
+	t.Helper()
+	compiled, err := danger.CompileRules([]danger.Rule{{
+		ID:          uuid.New(),
+		Name:        name,
+		Pattern:     pattern,
+		Action:      danger.ActionConfirm,
+		Enabled:     true,
+		Description: desc,
+	}})
+	if err != nil {
+		t.Fatalf("编译测试规则: %v", err)
+	}
+	return compiled[0]
+}
+
+// sendTerminalConfirm 向网关发送一条终端确认帧
+func sendTerminalConfirm(t *testing.T, conn *websocket.Conn, requestID string, approve bool) {
+	t.Helper()
+	if err := conn.WriteJSON(map[string]any{
+		"type": FrameTerminalConfirm,
+		"payload": map[string]any{
+			"request_id": requestID,
+			"approve":    approve,
+		},
+	}); err != nil {
+		t.Fatalf("浏览器写终端确认帧: %v", err)
+	}
+}
+
+// sendTerminalResize 向网关发送一条终端窗口调整帧
+func sendTerminalResize(t *testing.T, conn *websocket.Conn, cols, rows int) {
+	t.Helper()
+	if err := conn.WriteJSON(map[string]any{
+		"type":    tunnel.TypeTerminalResize,
+		"payload": map[string]int{"cols": cols, "rows": rows},
+	}); err != nil {
+		t.Fatalf("浏览器写 resize: %v", err)
+	}
+}
+
+// dangerFramePayload terminal_danger 事件载荷
+type dangerFramePayload struct {
+	RequestID   string `json:"request_id"`
+	Action      string `json:"action"`
+	RuleID      string `json:"rule_id"`
+	RuleName    string `json:"rule_name"`
+	Description string `json:"description"`
+}
+
+// readDangerConfirm 读取一条 terminal_danger 帧并断言为 confirm 动作，返回解析后的载荷
+func readDangerConfirm(t *testing.T, conn *websocket.Conn) dangerFramePayload {
+	t.Helper()
+	frame := readBrowserFrame(t, conn)
+	if frame.Type != FrameTerminalDanger {
+		t.Fatalf("浏览器帧类型 = %q, 期望 %q", frame.Type, FrameTerminalDanger)
+	}
+	var payload dangerFramePayload
+	if err := json.Unmarshal(frame.Payload, &payload); err != nil {
+		t.Fatalf("解析危险命令帧: %v", err)
+	}
+	if payload.Action != "confirm" || payload.RequestID == "" {
+		t.Fatalf("危险命令确认帧载荷 = %+v", payload)
+	}
+	return payload
+}
+
+// TestGatewayConfirmApproveAuditsThenForwardsNewline 校验批准后先写确认审计，再转发被扣回车与后续输入
+func TestGatewayConfirmApproveAuditsThenForwardsNewline(t *testing.T) {
+	env := newTestEnv(t, true)
+	rule := compiledConfirmRule(t, "重启主机", `^reboot$`, "需要二次确认")
+	env.gateway.SetDangerRules(&fakeRuleProvider{rules: []danger.CompiledRule{rule}})
+	conn := env.dial(t, "")
+
+	sendTerminalData(t, conn, "reboot\nls\n")
+	waitFor(t, "命中确认规则仅转发命令文本", func() bool {
+		return peerDataBytes(t, env.peer) == "reboot"
+	})
+	if strings.Contains(peerDataBytes(t, env.peer), "\n") {
+		t.Fatalf("待确认时不应转发回车，实际 %q", peerDataBytes(t, env.peer))
+	}
+	frame := readDangerConfirm(t, conn)
+	if frame.RuleID != rule.Rule.ID.String() || frame.RuleName != rule.Rule.Name || frame.Description != rule.Rule.Description {
+		t.Fatalf("确认帧载荷 = %+v", frame)
+	}
+
+	sendTerminalConfirm(t, conn, frame.RequestID, true)
+	waitFor(t, "批准后转发回车与后续输入", func() bool {
+		return peerDataBytes(t, env.peer) == "reboot\nls\n"
+	})
+
+	entry, ok := env.auditor.entryForAction("terminal.command_confirmed")
+	if !ok {
+		t.Fatal("批准后未写 terminal.command_confirmed 审计")
+	}
+	if entry.TargetType != "terminal_session" || entry.TargetID == "" {
+		t.Fatalf("确认审计目标 = %+v", entry)
+	}
+	detail, ok := entry.Detail.(map[string]any)
+	if !ok {
+		t.Fatalf("确认审计 detail 类型异常: %T", entry.Detail)
+	}
+	if strings.Contains(fmt.Sprint(detail), "reboot") {
+		t.Fatalf("确认审计 detail 不应含命令文本: %+v", detail)
+	}
+	if detail["host_id"] != env.hostID.String() || detail["account_alias"] != "ops" ||
+		detail["rule_id"] != rule.Rule.ID.String() || detail["rule_name"] != rule.Rule.Name ||
+		detail["action"] != "confirm" || detail["session_id"] == "" {
+		t.Fatalf("确认审计 detail = %+v", detail)
+	}
+}
+
+// TestGatewayConfirmRejectAndTimeout 校验取消与超时均发送 Ctrl-C、丢失输入并写对应原因的拒绝审计
+func TestGatewayConfirmRejectAndTimeout(t *testing.T) {
+	t.Run("canceled", func(t *testing.T) {
+		env := newTestEnv(t, true)
+		rule := compiledConfirmRule(t, "重启主机", `^reboot$`, "")
+		env.gateway.SetDangerRules(&fakeRuleProvider{rules: []danger.CompiledRule{rule}})
+		conn := env.dial(t, "")
+
+		sendTerminalData(t, conn, "reboot\n")
+		waitFor(t, "节点收到命令文本", func() bool {
+			return peerDataBytes(t, env.peer) == "reboot"
+		})
+		frame := readDangerConfirm(t, conn)
+
+		sendTerminalConfirm(t, conn, frame.RequestID, false)
+		waitFor(t, "取消后节点收到 Ctrl-C", func() bool {
+			return peerDataBytes(t, env.peer) == "reboot\x03"
+		})
+		if strings.Contains(peerDataBytes(t, env.peer), "\n") {
+			t.Fatalf("取消时不应转发回车，实际 %q", peerDataBytes(t, env.peer))
+		}
+		var entry audit.Entry
+		waitFor(t, "写入 terminal.command_rejected 审计", func() bool {
+			var ok bool
+			entry, ok = env.auditor.entryForAction("terminal.command_rejected")
+			return ok
+		})
+		detail, ok := entry.Detail.(map[string]any)
+		if !ok {
+			t.Fatalf("拒绝审计 detail 类型异常: %T", entry.Detail)
+		}
+		if detail["reason"] != "canceled" || detail["action"] != "confirm" ||
+			detail["rule_id"] != rule.Rule.ID.String() || detail["rule_name"] != rule.Rule.Name ||
+			detail["host_id"] != env.hostID.String() || detail["account_alias"] != "ops" ||
+			detail["session_id"] == "" {
+			t.Fatalf("拒绝审计 detail = %+v", detail)
+		}
+		if strings.Contains(fmt.Sprint(detail), "reboot") {
+			t.Fatalf("拒绝审计 detail 不应含命令文本: %+v", detail)
+		}
+
+		sendTerminalData(t, conn, "ls\n")
+		waitFor(t, "取消后后续输入正常转发", func() bool {
+			return peerDataBytes(t, env.peer) == "reboot\x03ls\n"
+		})
+	})
+
+	t.Run("timeout", func(t *testing.T) {
+		env := newTestEnv(t, true)
+		env.gateway.confirmTimeout = 50 * time.Millisecond
+		rule := compiledConfirmRule(t, "重启主机", `^reboot$`, "")
+		env.gateway.SetDangerRules(&fakeRuleProvider{rules: []danger.CompiledRule{rule}})
+		conn := env.dial(t, "")
+
+		sendTerminalData(t, conn, "reboot\n")
+		waitFor(t, "节点收到命令文本", func() bool {
+			return peerDataBytes(t, env.peer) == "reboot"
+		})
+		frame := readDangerConfirm(t, conn)
+
+		expired := readBrowserFrame(t, conn)
+		if expired.Type != FrameTerminalDangerExpired {
+			t.Fatalf("浏览器帧类型 = %q, 期望 %q", expired.Type, FrameTerminalDangerExpired)
+		}
+		var expiredPayload struct {
+			RequestID string `json:"request_id"`
+		}
+		if err := json.Unmarshal(expired.Payload, &expiredPayload); err != nil {
+			t.Fatalf("解析超时帧: %v", err)
+		}
+		if expiredPayload.RequestID != frame.RequestID {
+			t.Fatalf("超时帧 request_id = %q, 期望 %q", expiredPayload.RequestID, frame.RequestID)
+		}
+
+		waitFor(t, "超时后节点收到 Ctrl-C", func() bool {
+			return peerDataBytes(t, env.peer) == "reboot\x03"
+		})
+		if strings.Contains(peerDataBytes(t, env.peer), "\n") {
+			t.Fatalf("超时时不应转发回车，实际 %q", peerDataBytes(t, env.peer))
+		}
+		var entry audit.Entry
+		waitFor(t, "写入超时拒绝审计", func() bool {
+			var ok bool
+			entry, ok = env.auditor.entryForAction("terminal.command_rejected")
+			return ok
+		})
+		detail, ok := entry.Detail.(map[string]any)
+		if !ok || detail["reason"] != "timeout" || detail["rule_id"] != rule.Rule.ID.String() {
+			t.Fatalf("超时拒绝审计 detail = %+v", entry.Detail)
+		}
+
+		sendTerminalData(t, conn, "ls\n")
+		waitFor(t, "超时后后续输入正常转发", func() bool {
+			return peerDataBytes(t, env.peer) == "reboot\x03ls\n"
+		})
+	})
+}
+
+// TestGatewayConfirmAuditFailureDenies 校验确认审计写失败时按拒绝处理，绝不放行回车
+func TestGatewayConfirmAuditFailureDenies(t *testing.T) {
+	env := newTestEnv(t, true)
+	env.auditor.failAction = "terminal.command_confirmed"
+	rule := compiledConfirmRule(t, "重启主机", `^reboot$`, "")
+	env.gateway.SetDangerRules(&fakeRuleProvider{rules: []danger.CompiledRule{rule}})
+	conn := env.dial(t, "")
+
+	sendTerminalData(t, conn, "reboot\n")
+	waitFor(t, "节点收到命令文本", func() bool {
+		return peerDataBytes(t, env.peer) == "reboot"
+	})
+	frame := readDangerConfirm(t, conn)
+
+	sendTerminalConfirm(t, conn, frame.RequestID, true)
+	waitFor(t, "审计失败转为拒绝并发送 Ctrl-C", func() bool {
+		return peerDataBytes(t, env.peer) == "reboot\x03"
+	})
+	if strings.Contains(peerDataBytes(t, env.peer), "\n") {
+		t.Fatalf("审计失败时不应转发回车，实际 %q", peerDataBytes(t, env.peer))
+	}
+
+	expired := readBrowserFrame(t, conn)
+	if expired.Type != FrameTerminalDangerExpired {
+		t.Fatalf("浏览器帧类型 = %q, 期望 %q", expired.Type, FrameTerminalDangerExpired)
+	}
+	var expiredPayload struct {
+		RequestID string `json:"request_id"`
+	}
+	if err := json.Unmarshal(expired.Payload, &expiredPayload); err != nil {
+		t.Fatalf("解析超时帧: %v", err)
+	}
+	if expiredPayload.RequestID != frame.RequestID {
+		t.Fatalf("超时帧 request_id = %q, 期望 %q", expiredPayload.RequestID, frame.RequestID)
+	}
+	if n := env.auditor.countAction("terminal.command_confirmed"); n != 0 {
+		t.Fatalf("确认审计失败却记录了 %d 条成功审计", n)
+	}
+	var entry audit.Entry
+	waitFor(t, "写入 audit_failed 拒绝审计", func() bool {
+		var ok bool
+		entry, ok = env.auditor.entryForAction("terminal.command_rejected")
+		return ok
+	})
+	detail, ok := entry.Detail.(map[string]any)
+	if !ok || detail["reason"] != "audit_failed" {
+		t.Fatalf("审计失败拒绝 detail = %+v", entry.Detail)
+	}
+
+	sendTerminalData(t, conn, "ls\n")
+	waitFor(t, "审计失败后后续输入正常转发", func() bool {
+		return peerDataBytes(t, env.peer) == "reboot\x03ls\n"
+	})
+}
+
+// TestGatewayConfirmPendingDropsInputKeepsResize 校验待确认期间普通输入被丢弃、resize 仍转发
+func TestGatewayConfirmPendingDropsInputKeepsResize(t *testing.T) {
+	env := newTestEnv(t, true)
+	rule := compiledConfirmRule(t, "重启主机", `^reboot$`, "")
+	env.gateway.SetDangerRules(&fakeRuleProvider{rules: []danger.CompiledRule{rule}})
+	conn := env.dial(t, "")
+
+	sendTerminalData(t, conn, "reboot\n")
+	waitFor(t, "节点收到命令文本", func() bool {
+		return peerDataBytes(t, env.peer) == "reboot"
+	})
+	frame := readDangerConfirm(t, conn)
+
+	sendTerminalData(t, conn, "ls\n")
+	sendTerminalResize(t, conn, 100, 40)
+	waitFor(t, "待确认期间 resize 仍转发", func() bool {
+		return env.peer.countType(tunnel.TypeTerminalResize) == 1
+	})
+	if got := peerDataBytes(t, env.peer); got != "reboot" {
+		t.Fatalf("待确认期间普通输入应被丢弃，实际节点收到 %q", got)
+	}
+
+	sendTerminalConfirm(t, conn, frame.RequestID, true)
+	waitFor(t, "批准后转发回车", func() bool {
+		return peerDataBytes(t, env.peer) == "reboot\n"
+	})
+	sendTerminalData(t, conn, "ls\n")
+	waitFor(t, "确认后新输入正常转发", func() bool {
+		return peerDataBytes(t, env.peer) == "reboot\nls\n"
+	})
+}
+
+// TestGatewayConfirmIgnoresStaleAndDuplicateFrames 校验无待确认、错误 request_id 与重复确认帧均被忽略
+func TestGatewayConfirmIgnoresStaleAndDuplicateFrames(t *testing.T) {
+	env := newTestEnv(t, true)
+	rule := compiledConfirmRule(t, "重启主机", `^reboot$`, "")
+	env.gateway.SetDangerRules(&fakeRuleProvider{rules: []danger.CompiledRule{rule}})
+	conn := env.dial(t, "")
+
+	// 无待确认时发送确认帧：不发送 Ctrl-C、不写审计、不影响后续输入
+	sendTerminalConfirm(t, conn, uuid.NewString(), false)
+	sendTerminalData(t, conn, "ls\n")
+	waitFor(t, "无待确认时输入正常转发且不带 Ctrl-C", func() bool {
+		return peerDataBytes(t, env.peer) == "ls\n"
+	})
+	if n := env.auditor.countAction("terminal.command_rejected"); n != 0 {
+		t.Fatalf("无待确认时不应写拒绝审计，实际 %d 条", n)
+	}
+
+	// 有待确认时发送错误 request_id：被忽略且 pending 仍可被真正 request_id 批准
+	sendTerminalData(t, conn, "reboot\n")
+	waitFor(t, "节点收到命令文本", func() bool {
+		return peerDataBytes(t, env.peer) == "ls\nreboot"
+	})
+	frame := readDangerConfirm(t, conn)
+	sendTerminalConfirm(t, conn, uuid.NewString(), false)
+	sendTerminalConfirm(t, conn, frame.RequestID, true)
+	waitFor(t, "正确 request_id 仍可批准", func() bool {
+		return peerDataBytes(t, env.peer) == "ls\nreboot\n"
+	})
+	waitFor(t, "写入确认审计", func() bool {
+		return env.auditor.countAction("terminal.command_confirmed") == 1
+	})
+
+	// 批准后重复发送同一 request_id 的拒绝帧：被忽略且不清掉后续输入
+	sendTerminalConfirm(t, conn, frame.RequestID, false)
+	sendTerminalData(t, conn, "pwd\n")
+	waitFor(t, "重复确认帧后输入正常转发", func() bool {
+		return peerDataBytes(t, env.peer) == "ls\nreboot\npwd\n"
+	})
+	if n := env.auditor.countAction("terminal.command_rejected"); n != 0 {
+		t.Fatalf("重复确认帧不应写拒绝审计，实际 %d 条", n)
+	}
+}
+
+// TestGatewayConfirmTailCanTriggerSecondConfirm 校验批准后暂存后缀重新进入过滤器并可再次命中确认
+func TestGatewayConfirmTailCanTriggerSecondConfirm(t *testing.T) {
+	env := newTestEnv(t, true)
+	rule := compiledConfirmRule(t, "重启主机", `^reboot$`, "")
+	env.gateway.SetDangerRules(&fakeRuleProvider{rules: []danger.CompiledRule{rule}})
+	conn := env.dial(t, "")
+
+	sendTerminalData(t, conn, "reboot\nreboot\n")
+	waitFor(t, "第一次命中仅转发命令文本", func() bool {
+		return peerDataBytes(t, env.peer) == "reboot"
+	})
+	first := readDangerConfirm(t, conn)
+
+	sendTerminalConfirm(t, conn, first.RequestID, true)
+	waitFor(t, "第一次批准后转发回车并再次命中扣住第二条", func() bool {
+		return peerDataBytes(t, env.peer) == "reboot\nreboot"
+	})
+	second := readDangerConfirm(t, conn)
+	if second.RequestID == first.RequestID {
+		t.Fatalf("第二次确认 request_id 与第一次相同: %q", second.RequestID)
+	}
+	if second.RuleID != rule.Rule.ID.String() || second.RuleName != rule.Rule.Name {
+		t.Fatalf("第二次确认帧载荷 = %+v", second)
+	}
+
+	sendTerminalConfirm(t, conn, second.RequestID, true)
+	waitFor(t, "第二次批准后转发回车", func() bool {
+		return peerDataBytes(t, env.peer) == "reboot\nreboot\n"
+	})
+	waitFor(t, "写入两条确认审计", func() bool {
+		return env.auditor.countAction("terminal.command_confirmed") == 2
+	})
+	if n := env.auditor.countAction("terminal.command_rejected"); n != 0 {
+		t.Fatalf("不应写拒绝审计，实际 %d 条", n)
+	}
+}
+
+// TestGatewayConfirmCleanupOnDisconnect 校验待确认时浏览器断开将停止 timer 且无后续发帧或审计
+func TestGatewayConfirmCleanupOnDisconnect(t *testing.T) {
+	env := newTestEnv(t, true)
+	env.gateway.confirmTimeout = 80 * time.Millisecond
+	rule := compiledConfirmRule(t, "重启主机", `^reboot$`, "")
+	env.gateway.SetDangerRules(&fakeRuleProvider{rules: []danger.CompiledRule{rule}})
+	conn := env.dial(t, "")
+
+	sendTerminalData(t, conn, "reboot\n")
+	waitFor(t, "节点收到命令文本", func() bool {
+		return peerDataBytes(t, env.peer) == "reboot"
+	})
+	_ = readDangerConfirm(t, conn)
+
+	conn.Close()
+	waitFor(t, "会话结束落库一次", func() bool {
+		return len(env.sessions.finishedSnapshot()) == 1
+	})
+	// 等待超过 confirmTimeout，确认 timer 已停且不会发送 Ctrl-C 或写拒绝审计
+	time.Sleep(200 * time.Millisecond)
+	if got := len(env.sessions.finishedSnapshot()); got != 1 {
+		t.Fatalf("会话结束记录 = %d 条, 期望 1", got)
+	}
+	if got := peerDataBytes(t, env.peer); got != "reboot" {
+		t.Fatalf("断线后节点不应再收到数据，实际 %q", got)
+	}
+	if n := env.peer.countType(tunnel.TypeTerminalClose); n != 1 {
+		t.Fatalf("节点收到 %d 条 terminal_close, 期望 1", n)
+	}
+	if n := env.auditor.countAction("terminal.command_rejected"); n != 0 {
+		t.Fatalf("断线清理不应写拒绝审计，实际 %d 条", n)
+	}
+}
+
 // insertTerminalFixture 建站点/节点/用户/主机，返回连接池与 ID；未配置测试库时跳过
 func insertTerminalFixture(t *testing.T) (context.Context, *pgxpool.Pool, uuid.UUID, uuid.UUID, uuid.UUID) {
 	t.Helper()
