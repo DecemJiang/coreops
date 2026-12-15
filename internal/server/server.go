@@ -23,6 +23,7 @@ import (
 	"github.com/coreops/coreops/internal/config"
 	"github.com/coreops/coreops/internal/httpapi"
 	"github.com/coreops/coreops/internal/inventory"
+	"github.com/coreops/coreops/internal/monitor"
 	"github.com/coreops/coreops/internal/nodepkg"
 	"github.com/coreops/coreops/internal/nodes"
 	"github.com/coreops/coreops/internal/recording"
@@ -142,6 +143,12 @@ func New(cfg config.Config, deps Deps) (*http.Server, error) {
 			TaskRetentionDays: cfg.TaskRetentionDays,
 		})
 		go scheduler.Run(schedCtx)
+		// 监控源：路由始终注册（未配密钥时写接口由服务拒绝），轮询与过期清理随进程生命周期运行
+		monStore := monitor.NewStore(deps.Pool)
+		monSvc := monitor.NewService(monStore, invStore, auditor, cfg.SecretKey)
+		httpapi.NewMonitor(monSvc).Register(mux, sessions)
+		poller := monitor.NewPoller(monStore, monitor.NewHTTPClient(), cfg.SecretKey, cfg.MonitorRetentionDays)
+		go poller.Run(schedCtx)
 	}
 
 	return srv, nil

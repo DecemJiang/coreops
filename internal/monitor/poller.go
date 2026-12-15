@@ -37,8 +37,21 @@ func NewPoller(store *Store, client Client, key []byte, retentionDays int) *Poll
 	}
 }
 
-// Run 启动后立即扫描一次到期源，随后每 5s 扫描一次直到 ctx 取消
+// Run 启动后立即清理一次过期告警并扫描到期源，随后每 5s 扫描一次且每日清理，直到 ctx 取消
 func (p *Poller) Run(ctx context.Context) {
+	// 清理过期已恢复告警属系统维护，失败只记日志不阻断轮询
+	nextPrune := time.Now()
+	prune := func() {
+		now := time.Now()
+		if now.Before(nextPrune) {
+			return
+		}
+		if _, err := p.store.PruneResolvedProblems(ctx, p.retentionDays, now); err != nil && ctx.Err() == nil {
+			p.logf("monitor poller: 清理过期已恢复告警失败: %v", err)
+		}
+		nextPrune = now.Add(24 * time.Hour)
+	}
+	prune()
 	p.syncDue(ctx)
 	ticker := time.NewTicker(pollInterval)
 	defer ticker.Stop()
@@ -47,6 +60,7 @@ func (p *Poller) Run(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
+			prune()
 			p.syncDue(ctx)
 		}
 	}

@@ -880,6 +880,62 @@ func TestPollerMetricsMissingItemAndMalformed(t *testing.T) {
 	}
 }
 
+// TestPollerRunPrunesResolvedProblemsAtStartup 验证 Run 启动时清理超过保留期的已恢复告警且保留近期记录
+func TestPollerRunPrunesResolvedProblemsAtStartup(t *testing.T) {
+	env := newMonitorTestEnv(t)
+	src := env.createSourceWithToken(t, "prune-src", "tok-prune", 60, nil)
+	// 源推迟到未来，避免启动扫描触发远程拉取
+	if _, err := env.pool.Exec(env.ctx,
+		`update monitor_sources set next_sync_at = $2 where id = $1`,
+		src.ID, time.Now().UTC().Add(24*time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC()
+	if _, err := env.pool.Exec(env.ctx, `
+		insert into monitor_problems
+			(source_id, eventid, triggerid, name, severity, status, started_at, resolved_at)
+		values
+			($1, 'OLD-PRUNE', 'T1', 'old', 1, 'resolved', $2, $3),
+			($1, 'RECENT-PRUNE', 'T2', 'recent', 1, 'resolved', $4, $5)`,
+		src.ID, now.Add(-9*24*time.Hour), now.Add(-8*24*time.Hour),
+		now.Add(-2*24*time.Hour), now.Add(-24*time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+
+	fake := &fakeZabbixClient{}
+	poller := NewPoller(env.store, fake, pollerTestKey, 7)
+	ctx, cancel := context.WithCancel(env.ctx)
+	defer cancel()
+	done := make(chan struct{})
+	go func() {
+		poller.Run(ctx)
+		close(done)
+	}()
+
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		if n := countRows(t, env,
+			`select count(*) from monitor_problems where source_id = $1 and eventid = 'OLD-PRUNE'`, src.ID); n == 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			cancel()
+			t.Fatalf("Run 启动时未清理过期已恢复告警")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if n := countRows(t, env,
+		`select count(*) from monitor_problems where source_id = $1 and eventid = 'RECENT-PRUNE'`, src.ID); n != 1 {
+		t.Fatalf("保留期内已恢复告警不应被清理: %d", n)
+	}
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("ctx 取消后 Run 未退出")
+	}
+}
+
 // TestPollerDueSourcesAndRunCancel 验证 DueSources 到期筛选排序与 Run 在 ctx 取消后及时退出
 func TestPollerDueSourcesAndRunCancel(t *testing.T) {
 	env := newMonitorTestEnv(t)
