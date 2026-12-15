@@ -52,7 +52,7 @@ func (s *Sessions) Lookup(ctx context.Context, token string) (User, error) {
 	err := s.pool.QueryRow(ctx,
 		`select u.id, u.username, u.display_name, u.source, u.is_platform_admin
 		 from sessions s join users u on u.id = s.user_id
-		 where s.token_hash = $1 and s.expires_at > now()`,
+		 where s.token_hash = $1 and s.expires_at > now() and u.is_active`,
 		hashToken(token),
 	).Scan(&user.ID, &user.Username, &user.DisplayName, &user.Source, &user.IsPlatformAdmin)
 	if errors.Is(err, pgx.ErrNoRows) {

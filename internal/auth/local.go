@@ -62,13 +62,13 @@ func NewPGUserStore(pool *pgxpool.Pool) *PGUserStore {
 	return &PGUserStore{pool: pool}
 }
 
-// FindLocal 查询 source='local' 的用户及其密码哈希
+// FindLocal 查询 source='local' 且启用的用户及其密码哈希
 func (s *PGUserStore) FindLocal(ctx context.Context, username string) (User, string, error) {
 	var user User
 	var hash *string
 	err := s.pool.QueryRow(ctx,
 		`select id, username, display_name, source, is_platform_admin, password_hash
-		 from users where username = $1 and source = 'local'`,
+		 from users where username = $1 and source = 'local' and is_active`,
 		username,
 	).Scan(&user.ID, &user.Username, &user.DisplayName, &user.Source, &user.IsPlatformAdmin, &hash)
 	if errors.Is(err, pgx.ErrNoRows) {

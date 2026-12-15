@@ -29,7 +29,7 @@ func NewLDAPUserStore(pool *pgxpool.Pool) *LDAPUserStore {
 	return &LDAPUserStore{pool: pool}
 }
 
-// Upsert 按用户名插入或更新 LDAP 用户；同名本地账号不会被接管
+// Upsert 按用户名插入或更新 LDAP 用户；同名本地账号与已停用用户不会被接管或恢复
 func (s *LDAPUserStore) Upsert(ctx context.Context, username, displayName string) (User, error) {
 	if displayName == "" {
 		displayName = username
@@ -39,12 +39,12 @@ func (s *LDAPUserStore) Upsert(ctx context.Context, username, displayName string
 		`insert into users (username, display_name, source)
 		 values ($1, $2, 'ldap')
 		 on conflict (username) do update set display_name = excluded.display_name
-		 where users.source = 'ldap'
+		 where users.source = 'ldap' and users.is_active
 		 returning id, username, display_name, source, is_platform_admin`,
 		username, displayName,
 	).Scan(&user.ID, &user.Username, &user.DisplayName, &user.Source, &user.IsPlatformAdmin)
 	if errors.Is(err, pgx.ErrNoRows) {
-		// 用户名已被本地账号占用，按凭据错误处理，避免 LDAP 接管本地账号
+		// 用户名已被本地账号占用或 LDAP 用户已停用，按凭据错误处理，避免接管或恢复
 		return User{}, ErrInvalidCredentials
 	}
 	if err != nil {
