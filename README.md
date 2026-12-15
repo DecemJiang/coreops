@@ -173,9 +173,9 @@ go build -ldflags "-X github.com/coreops/coreops/internal/nodeagent.Version=1.2.
 | `disk` | `vfs.fs.size[/,pused]` |
 | `uptime` | `system.uptime` |
 
-- **主机映射**：每次成功同步自动重算——先按 Zabbix 主接口 IP 与 CoreOps 主机地址精确匹配，无命中再按 Zabbix 技术名/可见名与主机名精确匹配（大小写不敏感）；多个候选命中视为歧义、保持未映射。管理员可在「监控源」页面手工绑定、解绑（`host_id: null` 表示手工禁止自动映射）或恢复自动；手工映射在同步中不被覆盖。未映射主机的告警仅对拥有全局 `monitor:view` 且无任何 `monitor:view` deny 的用户可见。
+- **主机映射**：每次成功同步自动重算——先按 Zabbix 主接口 IP 与 CoreOps 主机地址精确匹配；若 IP 命中多个候选主机则视为歧义、保持未映射且不再回退主机名匹配；IP 无命中时才按 Zabbix 技术名/可见名与主机名精确匹配（大小写不敏感），多个候选命中同样视为歧义、保持未映射。管理员可在「监控源」页面手工绑定、解绑（`host_id: null` 表示手工禁止自动映射）或恢复自动；手工映射在同步中不被覆盖。未映射主机的告警仅对拥有全局 `monitor:view` 且无任何 `monitor:view` deny 的用户可见。
 - **页面与接口**：
-  - `/monitor`（监控告警）：全局告警列表，支持状态/等级/来源/业务域/主机/关键字筛选与分页，降级源提示条，Zabbix 原始链接（`<web_url>/tr_events.php?triggerid=<triggerid>&eventid=<eventid>`，未配置 `web_url` 时不生成链接）。对应 `GET /api/monitor/problems`。
+  - `/monitor`（监控告警）：全局告警列表，页面支持状态/等级/关键字筛选与分页，降级源提示条，Zabbix 原始链接（`<web_url>/tr_events.php?triggerid=<triggerid>&eventid=<eventid>`，未配置 `web_url` 时不生成链接）。对应接口 `GET /api/monitor/problems` 除页面筛选外还支持 `source_id`/`domain_id`/`host_id` 等查询参数。
   - `/monitor/sources`（监控源）：平台管理员维护监控源与手工映射，对应 `GET/POST /api/monitor/sources`、`PUT/DELETE /api/monitor/sources/{id}`、`POST /api/monitor/sources/{id}/sync`、`GET /api/monitor/sources/{id}/hosts`、`PUT /api/monitor/sources/{id}/hosts/{zhostid}/mapping`（均要求 `users.is_platform_admin`）。
   - 主机详情页监控区块：展示各映射源状态、4 项最新指标与最近 50 条告警，对应 `GET /api/hosts/{id}/monitor`。
 - **权限**：查看接口要求对目标主机 `monitor:view`（按主机范围判定，deny 优先；平台管理员放行）；管理接口仅平台管理员。
