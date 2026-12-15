@@ -733,6 +733,18 @@ func TestRetryTaskEndpoint(t *testing.T) {
 		t.Fatalf("回滚任务重试状态码 = %d，期望 400，响应 %s", rec.Code, rec.Body.String())
 	}
 
+	// 原任务尚未结束时返回 400
+	runningTask := createdTask("command", []task.Target{
+		{TargetID: h1, NodeID: f.nodeID, Status: "failed"},
+	})
+	if _, err := f.pool.Exec(f.ctx, `update tasks set status = 'running' where id = $1`, runningTask.ID); err != nil {
+		t.Fatal(err)
+	}
+	rec = doJSON(mux, http.MethodPost, "/api/tasks/"+runningTask.ID.String()+"/retry", cookie, "")
+	if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "任务尚未结束") {
+		t.Fatalf("运行中任务重试状态码 = %d，期望 400，响应 %s", rec.Code, rec.Body.String())
+	}
+
 	// 不可见原任务的用户返回 403
 	otherID := insertTestUser(t, f.pool, false)
 	otherCookie := newTestSession(t, sessions, otherID)

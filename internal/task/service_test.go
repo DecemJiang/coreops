@@ -569,6 +569,24 @@ func TestRetryReauthorizesAndRejectsInvalid(t *testing.T) {
 	archivedTask := e.createOriginalTask(t, "command", []Target{
 		{TargetID: archivedHost.ID, NodeID: e.nodeID, AccountAlias: "root", Status: "failed"},
 	})
+	// 未结束任务：pending 与 running 均拒绝重试
+	pendingTask := Task{
+		ID: uuid.New(), Kind: "command", CreatedBy: e.userID, Status: "pending",
+		Content: []byte(`{"command":"echo hi"}`), Strategy: orig.Strategy,
+	}
+	if err := e.store.Create(e.ctx, pendingTask, []Target{
+		{TaskID: pendingTask.ID, TargetID: allowedHost.ID, NodeID: e.nodeID, TargetType: "host", AccountAlias: "root", Status: "failed"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	runningTask := pendingTask
+	runningTask.ID = uuid.New()
+	runningTask.Status = "running"
+	if err := e.store.Create(e.ctx, runningTask, []Target{
+		{TaskID: runningTask.ID, TargetID: allowedHost.ID, NodeID: e.nodeID, TargetType: "host", AccountAlias: "root", Status: "failed"},
+	}); err != nil {
+		t.Fatal(err)
+	}
 
 	otherID := uuid.New()
 	if _, err := e.pool.Exec(e.ctx,
@@ -591,6 +609,8 @@ func TestRetryReauthorizesAndRejectsInvalid(t *testing.T) {
 		{"回滚任务", auth.User{ID: e.userID}, rollbackTask.ID, "仅 command/deploy 任务支持重试"},
 		{"节点升级任务", auth.User{ID: e.userID}, upgradeTask.ID, "仅 command/deploy 任务支持重试"},
 		{"主机已归档", auth.User{ID: e.userID}, archivedTask.ID, "主机已归档"},
+		{"pending 任务", auth.User{ID: e.userID}, pendingTask.ID, "任务尚未结束"},
+		{"running 任务", auth.User{ID: e.userID}, runningTask.ID, "任务尚未结束"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -613,5 +633,29 @@ func TestRetryReauthorizesAndRejectsInvalid(t *testing.T) {
 	}
 	if _, err := e.svc.Retry(e.ctx, auth.User{ID: e.userID}, uuid.New()); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("不存在的任务 err = %v，期望 ErrNotFound", err)
+	}
+}
+
+// TestRetryRejectsRemovedAccount 验证重试时账户别名已删除返回 ErrInvalid 且不生成子任务
+func TestRetryRejectsRemovedAccount(t *testing.T) {
+	e := newRollbackTestEnv(t)
+	host := e.addHost(t, true)
+	orig := e.createOriginalTask(t, "command", []Target{
+		{TargetID: host.ID, NodeID: e.nodeID, AccountAlias: "root", Status: "failed"},
+	})
+	if _, err := e.pool.Exec(e.ctx, `delete from host_accounts where host_id = $1 and alias = 'root'`, host.ID); err != nil {
+		t.Fatalf("删除主机账户: %v", err)
+	}
+
+	_, err := e.svc.Retry(e.ctx, auth.User{ID: e.userID, IsPlatformAdmin: true}, orig.ID)
+	if !errors.Is(err, ErrInvalid) || !strings.Contains(err.Error(), "不存在账户别名") {
+		t.Fatalf("err = %v，期望 ErrInvalid 含「不存在账户别名」", err)
+	}
+	var count int
+	if err := e.pool.QueryRow(e.ctx, `select count(*) from tasks where parent_task_id = $1`, orig.ID).Scan(&count); err != nil {
+		t.Fatal(err)
+	}
+	if count != 0 {
+		t.Fatalf("账户不存在仍生成 %d 个子任务", count)
 	}
 }

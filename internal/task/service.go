@@ -323,6 +323,10 @@ func (s *Service) Retry(ctx context.Context, user auth.User, taskID uuid.UUID) (
 	if !canView {
 		return Task{}, ErrForbidden
 	}
+	// 原任务仍在执行时拒绝重试，避免与调度中的原任务重叠执行同一目标
+	if orig.Status == "pending" || orig.Status == "running" {
+		return Task{}, fmt.Errorf("%w: 任务尚未结束", ErrInvalid)
+	}
 	// 仅 command/deploy 支持重试；节点升级需专用编排，回滚任务不应再次重试
 	if orig.Kind != "command" && orig.Kind != "deploy" {
 		return Task{}, fmt.Errorf("%w: 仅 command/deploy 任务支持重试", ErrInvalid)
@@ -354,12 +358,17 @@ func (s *Service) Retry(ctx context.Context, user auth.User, taskID uuid.UUID) (
 		if host.ArchivedAt != nil {
 			return Task{}, fmt.Errorf("%w: 主机已归档: %s", ErrInvalid, host.ID)
 		}
+		// 与 Create 一致：账户别名不存在时拒绝整个请求，避免生成执行期必然失败的目标
+		alias, err := s.resolveAccount(ctx, host.ID, origTarget.AccountAlias)
+		if err != nil {
+			return Task{}, err
+		}
 		target := Target{
 			TaskID:       newTaskID,
 			TargetID:     host.ID,
 			NodeID:       origTarget.NodeID,
 			TargetType:   "host",
-			AccountAlias: origTarget.AccountAlias,
+			AccountAlias: alias,
 			Status:       "pending",
 		}
 		if !user.IsPlatformAdmin && !allowed(grants, user.ID, actionForKind(orig.Kind), host, target.AccountAlias) {
