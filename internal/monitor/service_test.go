@@ -12,6 +12,8 @@ import (
 	"testing"
 
 	"github.com/google/uuid"
+
+	"github.com/coreops/coreops/internal/auth"
 )
 
 // testSecretKey 构造固定的 32 字节测试密钥
@@ -75,7 +77,9 @@ func TestServiceCreateSourceValidatesAndEncrypts(t *testing.T) {
 		{"非法 api_url scheme", func(s *SourceInput) { s.APIURL = "ftp://zabbix/api" }},
 		{"相对 api_url", func(s *SourceInput) { s.APIURL = "/api_jsonrpc.php" }},
 		{"api_url 无 host", func(s *SourceInput) { s.APIURL = "http:///api" }},
+		{"api_url 过长", func(s *SourceInput) { s.APIURL = "http://zabbix.example/" + strings.Repeat("a", 2000) }},
 		{"非法 web_url", func(s *SourceInput) { s.WebURL = "javascript:alert(1)" }},
+		{"web_url 过长", func(s *SourceInput) { s.WebURL = "http://zabbix.example/" + strings.Repeat("a", 2000) }},
 		{"间隔过小", func(s *SourceInput) { s.SyncIntervalSeconds = 14 }},
 		{"间隔过大", func(s *SourceInput) { s.SyncIntervalSeconds = 3601 }},
 		{"未知指标 key", func(s *SourceInput) { s.MetricKeys = map[string]string{"cpu": "a", "bogus": "b"} }},
@@ -189,8 +193,12 @@ func TestServiceUpdateSourceTokenBlankKeepsExisting(t *testing.T) {
 		t.Fatal(err)
 	}
 	detailJSON := string(detailRaw)
-	if strings.Contains(detailJSON, "old-token-value") || strings.Contains(detailJSON, "custom.cpu") {
+	if strings.Contains(detailJSON, "old-token-value") || strings.Contains(detailJSON, "custom.cpu") ||
+		strings.Contains(detailJSON, updated.Name) || strings.Contains(detailJSON, "http://zabbix") {
 		t.Fatalf("更新审计 detail 不应包含值/Token: %s", detailJSON)
+	}
+	if detail["name"] != nil || detail["api_url"] != nil {
+		t.Fatalf("更新审计 detail 只应记变更字段名，不应包含 name/api_url 值: %s", detailJSON)
 	}
 	changedRaw, ok := detail["changed"].([]any)
 	if !ok {
@@ -234,6 +242,19 @@ func TestServiceUpdateSourceTokenBlankKeepsExisting(t *testing.T) {
 	plain, err := OpenToken(key, newCipher)
 	if err != nil || plain != "new-token-value" {
 		t.Fatalf("新密文解密不符: %q err=%v", plain, err)
+	}
+}
+
+// TestServiceRejectsOverlongQuery 验证告警列表与来源主机列表 q 超过 200 字符返回 ErrInvalid
+func TestServiceRejectsOverlongQuery(t *testing.T) {
+	env := newMonitorTestEnv(t)
+	svc := NewService(env.store, nil, env.auditor, testSecretKey())
+	longQ := strings.Repeat("q", 201)
+	if _, err := svc.ListProblems(env.ctx, auth.User{ID: env.userID, IsPlatformAdmin: true}, ProblemFilter{Query: longQ}); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("告警列表 q 过长应返回 ErrInvalid，实际 %v", err)
+	}
+	if _, err := svc.ListSourceHosts(env.ctx, uuid.New(), SourceHostFilter{Query: longQ}); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("来源主机列表 q 过长应返回 ErrInvalid，实际 %v", err)
 	}
 }
 

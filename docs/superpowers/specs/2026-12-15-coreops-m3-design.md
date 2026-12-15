@@ -102,7 +102,7 @@ M2 后主机终端、文件传输、批量任务、CMDB、节点升级都已可�
 | `COREOPS_MONITOR_RETENTION_DAYS` | `7` | 已恢复告警保留天数，正整数；启动与每日清理，维护操作不写审计。拉取周期源级配置（默认 60s，范围 15–3600s），无全局周期变量。 |
 
 - 每源 Zabbix HTTP 请求超时 10s，不跟随 HTTP 重定向（防止 Token 被转发到其他主机）；非 2xx 与 JSON-RPC error 均判失败。
-- 调度循环每 5s 扫一次 `monitor_sources`，单源拉取不重叠；以 `next_sync_at` 列控制到期：新建源默认 `now()`；更新源配置、调用“立即同步”、手工映射变更均把 `next_sync_at` 置为 `now()`，下一轮 5s 扫描即拉取（无需重启）。每次拉取尝试后写 `next_sync_at = now() + sync_interval_seconds`，失败同样等待下一个周期再试，不做快速重试风暴。
+- 调度循环每 5s 扫一次 `monitor_sources`，单源拉取不重叠；以 `next_sync_at` 列控制到期：新建源默认 `now()`；更新源配置、调用“立即同步”、手工映射变更均把 `next_sync_at` 置为 `now()`，下一轮 5s 扫描即拉取（无需重启）。每次拉取尝试后写 `next_sync_at = now() + sync_interval_seconds`，失败同样等待下一个周期再试，不做快速重试风暴；若拉取进行期间管理员把 `next_sync_at` 改成新的立即同步请求，则快照成功或失败落地都保留该值不被旧周期覆盖。
 - 错误信息截断到 500 字符，写入/记录前把 Token 字符串替换为 `***`；不记录请求体与请求头。
 
 ## 7. 数据模型（迁移 `0008_monitor.sql`）
@@ -199,8 +199,8 @@ monitor_problem_hosts (
   1. 读取所有未归档 CoreOps 主机作为自动映射候选。
   2. 按 8.2 计算映射；`mapping='manual'` 的行原样保留 `host_id` 与 `mapping`（包括手工解绑 `host_id IS NULL`）。若手工映射指向的主机已物理删除（外键置空），`manual` 仍保持“手工解绑”语义。
   3. upsert `monitor_hosts`；删除本轮响应中不存在的 Zabbix 主机（级联指标），并删除这些已消失主机在 `monitor_problem_hosts` 中的关联。
-  4. upsert `monitor_problems`：响应中存在的按返回状态写；该源已存在但本轮响应中不存在的未恢复问题置 `resolved`、`resolved_at=now()`（兼容不带最近已恢复的 Zabbix API），并**保留其原有主机关联**，使保留期内的已恢复告警仍可从主机详情/业务域筛选查到。
-  5. 对响应中出现的每条告警，按 `triggerid → hostid` 替换其 `monitor_problem_hosts` 关联（先删该 `(source_id, eventid)` 旧关联再插入）；未出现在本轮响应中的已恢复告警关联不动。
+  4. upsert `monitor_problems`：响应中存在的按返回状态写；API 标记 `resolved` 但未返回 `r_clock` 时，若已有 `resolved_at` 则保留原值（不因重复轮询后移），否则取本轮时间；该源已存在但本轮响应中不存在的未恢复问题置 `resolved`、`resolved_at=now()`（兼容不带最近已恢复的 Zabbix API），并**保留其原有主机关联**，使保留期内的已恢复告警仍可从主机详情/业务域筛选查到。
+  5. 对响应中出现的每条告警，按 `triggerid → hostid` 替换其 `monitor_problem_hosts` 关联（先删该 `(source_id, eventid)` 旧关联再插入；仅写入本轮 `hosts` 响应中存在的 `zabbix_hostid`，避免悬空关联）；未出现在本轮响应中的已恢复告警关联不动。
   6. upsert `monitor_metrics`（先删该源旧指标再插入，避免残留已删除项；只覆盖本轮有 item 数据的已映射主机）。
   7. 删除 `status='resolved' AND resolved_at < now() - 保留期` 的告警（级联关联）；更新源 `last_success_at=now()`、`last_error=''`。
 - 拉取失败与成功都不写审计（只读外部 + 维护快照）；日志只记源 ID/名称与脱敏错误。
@@ -241,8 +241,9 @@ monitor_problem_hosts (
   }
   ```
   该主机最近 50 条告警（未恢复在前，按开始时间倒序），指标缺项仍返回 label 和空 `value` 占位（前端显示“—”）。`link` 仅在源配置了 `web_url` 时给出，格式 `<web_url 去尾斜杠>/tr_events.php?triggerid=<triggerid>&eventid=<eventid>`。
+- `GET /api/monitor/sources/options`：要求登录且平台管理员或持有任意 `monitor:view` allow 授权，仅返回 `[{id,name}]` 供告警页来源筛选下拉使用，不泄露 Token/api_url/last_error 等字段。
 - `GET /api/monitor/problems?status=&severity=&source_id=&domain_id=&host_id=&q=&limit=&offset=`：
-  - 默认 `status=problem`，可选 `all`/`resolved`；`severity` 0–5（可选，多值不要求）；`q` 对问题名 `ILIKE`；`limit` 默认 50、上限 200，`offset` 分页；按 `status=problem` 优先、severity 倒序、`started_at DESC` 排序（具体排序固定并在测试锁定）。
+  - 默认 `status=problem`，可选 `all`/`resolved`；`severity` 0–5（可选，多值不要求）；`q` 对问题名 `ILIKE`（按字面匹配，转义 `%`/`_`/`\`，长度 ≤ 200）；`limit` 默认 50、上限 200，`offset` 分页；按 `status=problem` 优先、severity 倒序、`started_at DESC` 排序（具体排序固定并在测试锁定）。
   - 响应 `{items:[{source_id, source_name, eventid, triggerid, name, severity, status, started_at, resolved_at, acknowledged, link, hosts:[{host_id?, host_name, domain_id?, zabbix_hostid, zabbix_host_name}]}], total, degraded_sources:[{id,name,last_success_at}]}`。
   - `hosts` 条目：已映射主机带 `host_id/host_name/domain_id`；未映射 Zabbix 主机带 `zabbix_hostid/zabbix_host_name`，`host_id/domain_id` 为 `null`、`host_name` 为空串。
   - 可见性（SQL 分页前预过滤，deny 优先）：
@@ -257,11 +258,11 @@ monitor_problem_hosts (
 
 - `GET /api/monitor/sources`：列表，返回 `id,name,api_url,web_url,sync_interval_seconds,metric_keys,token_set,status,last_attempt_at,last_success_at,last_error,host_count,mapped_count`；**永不返回 Token**。
 - `POST /api/monitor/sources`：`{name, api_url, web_url?, token, sync_interval_seconds?, metric_keys?}`。校验：名称非空唯一；url 为 http/https 绝对地址且带 host；`token` 非空；间隔 15–3600；指标 key 仅允许 `cpu/memory/disk/uptime` 且非空、≤200 字符。校验通过后加密 Token、同事务写源并写 `monitor.source.create` 审计（detail：id、name、api_url；不含 Token）；审计失败回滚。未配置 `COREOPS_SECRET_KEY` 返回 503。
-- `PUT /api/monitor/sources/{id}`：**全量替换**可编辑字段（`name/api_url` 必填；`web_url` 省略即清空；`sync_interval_seconds` 省略取默认 60；`metric_keys` 省略重置为默认 `{}`）；唯一例外是 `token` 留空表示保持原密文。更新后置 `next_sync_at=now()` 让下一轮 5s 扫描立即拉取（重启/保存后状态很快刷新）；不改写已有快照与 `last_error`，由拉取结果覆盖。写 `monitor.source.update` 审计（detail 只记变更字段名，不记值/Token）。
+- `PUT /api/monitor/sources/{id}`：**全量替换**可编辑字段（`name/api_url` 必填，`api_url`/`web_url` 长度 ≤ 2000；`web_url` 省略即清空；`sync_interval_seconds` 省略取默认 60；`metric_keys` 省略重置为默认 `{}`）；唯一例外是 `token` 留空表示保持原密文（在存储事务内锁定行合并，避免并发更新用旧密文覆盖新 Token）。更新后置 `next_sync_at=now()` 让下一轮 5s 扫描立即拉取（重启/保存后状态很快刷新）；不改写已有快照与 `last_error`，由拉取结果覆盖。写 `monitor.source.update` 审计（detail 只记变更字段名，不记值/Token）。
 - `DELETE /api/monitor/sources/{id}`：删除源及级联快照，写 `monitor.source.delete` 审计（fail-closed）。
 - `POST /api/monitor/sources/{id}/sync`：置 `next_sync_at=now()` 令该源下一轮 5s 扫描立即拉取，返回 202；不写审计（只读/维护）。
 - `GET /api/monitor/sources/{id}/hosts?mapping=all|unmapped|mapped&q=&limit=&offset=`：返回该源 Zabbix 主机列表（zabbix_hostid、name、technical_name、ip、monitored、mapping、host_id、CoreOps 主机名/地址若已映射），供手工映射页面选择；默认 100、上限 500。`q` 对 name/technical_name/ip `ILIKE`。
-- `PUT /api/monitor/sources/{id}/hosts/{zhostid}/mapping`：请求 `{"host_id":"<uuid>"}` 或 `{"host_id":null}` 或 `{"mode":"auto"}`。绑定校验主机存在且未归档；映射本身在事务内立即生效，同时置 `next_sync_at=now()` 触发一次拉取以补齐/刷新该主机的指标与告警关联。写 `monitor.mapping.update` 审计（detail：source_id、zabbix_hostid、zabbix_name、old_host_id、new_host_id、mode），审计失败回滚。
+- `PUT /api/monitor/sources/{id}/hosts/{zhostid}/mapping`：请求 `{"host_id":"<uuid>"}` 或 `{"host_id":null}` 或 `{"mode":"auto"}`（`mode` 仅允许 `auto`/`manual`/省略，未知值或 manual 缺少 `host_id` 键返回 400）。绑定校验主机存在且未归档；映射本身在事务内立即生效，同时置 `next_sync_at=now()` 触发一次拉取以补齐/刷新该主机的指标与告警关联。写 `monitor.mapping.update` 审计（detail：source_id、zabbix_hostid、zabbix_name、old_host_id、new_host_id、mode），审计失败回滚。
 - 管理接口仅平台管理员：沿用现有 `requirePlatformAdmin`（只检查 `users.is_platform_admin`，不扩展全局 `platform:admin` 授权判定），与节点包/升级包接口保持一致。
 
 ## 10. 实现结构

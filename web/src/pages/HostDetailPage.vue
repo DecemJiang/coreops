@@ -510,7 +510,11 @@ onMounted(async () => {
           title="部分监控源暂不可用，展示最近一次成功数据"
         />
         <div v-if="monitor.sources.length === 0" class="empty">暂无映射的监控源</div>
-        <div v-for="source in monitor.sources" :key="source.source_id" class="monitor-source">
+        <div
+          v-for="source in monitor.sources"
+          :key="`${source.source_id}-${source.zabbix_hostid}`"
+          class="monitor-source"
+        >
           <div class="source-header">
             <span class="source-name">{{ source.source_name }}</span>
             <el-tag :type="monitorStatusType(source.status)" size="small">{{ monitorStatusLabel(source.status) }}</el-tag>

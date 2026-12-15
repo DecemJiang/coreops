@@ -1,12 +1,36 @@
-<!-- 文件名: MonitorPage.vue 描述: 全局告警列表页，支持状态/等级/关键字筛选、分页、降级源提示与 Zabbix 跳转 作者: 江超欢 创建日期: 2026-12-15 -->
+<!-- 文件名: MonitorPage.vue 描述: 全局告警列表页，支持状态/等级/来源/业务域/主机/关键字筛选、分页、降级源提示与 Zabbix 跳转 作者: 江超欢 创建日期: 2026-12-15 -->
 <script setup lang="ts">
 import { ElMessage } from "element-plus"
 import { onMounted, ref } from "vue"
+import { useRoute } from "vue-router"
 
-import { listMonitorProblems, type ProblemItem, type ProblemQuery } from "../api/monitor"
+import { api } from "../api/client"
+import { listHosts } from "../api/hosts"
+import {
+  listMonitorProblems,
+  listMonitorSourceOptions,
+  type ProblemItem,
+  type ProblemQuery,
+} from "../api/monitor"
 
 // 告警列表每页数量
 const PAGE_SIZE = 50
+
+// Named 业务域/来源/主机下拉选项的通用命名结构
+interface Named {
+  id: string
+  name: string
+}
+
+// queryText 把路由查询参数归一化为字符串，数组取首项
+function queryText(value: unknown): string {
+  if (Array.isArray(value)) {
+    return typeof value[0] === "string" ? value[0] : ""
+  }
+  return typeof value === "string" ? value : ""
+}
+
+const route = useRoute()
 
 // 等级选项，对应 Zabbix severity 0–5
 const severityOptions = [
@@ -23,10 +47,20 @@ const total = ref(0)
 const page = ref(1)
 const loading = ref(false)
 const degraded = ref<{ id: string; name: string; last_success_at?: string | null }[]>([])
-// status 为空表示由后端按默认 status=problem 过滤
-const status = ref("")
-const severity = ref<number | undefined>(undefined)
-const keyword = ref("")
+// 筛选状态支持从 URL 查询参数初始化，status 为空表示由后端按默认 status=problem 过滤
+const status = ref(queryText(route.query.status))
+const severityRaw = queryText(route.query.severity)
+const severity = ref<number | undefined>(
+  severityRaw !== "" && !Number.isNaN(Number(severityRaw)) ? Number(severityRaw) : undefined,
+)
+const sourceId = ref(queryText(route.query.source_id))
+const domainId = ref(queryText(route.query.domain_id))
+const hostId = ref(queryText(route.query.host_id))
+const keyword = ref(queryText(route.query.q))
+const sourceOptions = ref<Named[]>([])
+const domainOptions = ref<Named[]>([])
+const hostOptions = ref<Named[]>([])
+const hostLoading = ref(false)
 
 // formatTime 把 RFC3339 时间渲染为本地时间
 function formatTime(value: string): string {
@@ -45,6 +79,39 @@ function severityType(value: number): "info" | "warning" | "danger" {
   return "info"
 }
 
+// loadOptions 加载来源/业务域下拉与初始主机候选，失败不阻塞告警列表
+async function loadOptions() {
+  const [sources, domains] = await Promise.allSettled([
+    listMonitorSourceOptions(),
+    api.get<Named[]>("/api/domains"),
+  ])
+  if (sources.status === "fulfilled" && Array.isArray(sources.value)) {
+    sourceOptions.value = sources.value
+  }
+  if (domains.status === "fulfilled" && Array.isArray(domains.value)) {
+    domainOptions.value = domains.value
+  }
+  await searchHosts()
+}
+
+// searchHosts 按关键字远程搜索 CoreOps 主机候选
+async function searchHosts(keywordText = "") {
+  hostLoading.value = true
+  try {
+    const hosts = await listHosts({ q: keywordText.trim() || undefined, limit: 50 })
+    hostOptions.value = hosts.map((host) => ({ id: host.id, name: `${host.name}（${host.address}）` }))
+  } catch {
+    // 主机选项加载失败只影响下拉候选
+  } finally {
+    hostLoading.value = false
+  }
+}
+
+// rowKey 告警行唯一键，不同源可能复用相同 eventid
+function rowKey(row: ProblemItem): string {
+  return `${row.source_id}-${row.eventid}`
+}
+
 // load 按当前筛选与页码拉取告警列表
 async function load() {
   loading.value = true
@@ -52,6 +119,9 @@ async function load() {
     const q: ProblemQuery = {
       status: status.value || undefined,
       severity: severity.value,
+      source_id: sourceId.value || undefined,
+      domain_id: domainId.value || undefined,
+      host_id: hostId.value || undefined,
       q: keyword.value.trim() || undefined,
       limit: PAGE_SIZE,
       offset: (page.value - 1) * PAGE_SIZE,
@@ -88,6 +158,7 @@ function nextPage() {
 }
 
 onMounted(() => {
+  void loadOptions()
   void load()
 })
 </script>
@@ -122,6 +193,24 @@ onMounted(() => {
             :value="item.value"
           />
         </el-select>
+        <el-select v-model="sourceId" placeholder="来源" clearable filterable class="filter-source">
+          <el-option v-for="item in sourceOptions" :key="item.id" :label="item.name" :value="item.id" />
+        </el-select>
+        <el-select v-model="domainId" placeholder="业务域" clearable filterable class="filter-domain">
+          <el-option v-for="item in domainOptions" :key="item.id" :label="item.name" :value="item.id" />
+        </el-select>
+        <el-select
+          v-model="hostId"
+          placeholder="主机"
+          clearable
+          filterable
+          remote
+          :remote-method="searchHosts"
+          :loading="hostLoading"
+          class="filter-host"
+        >
+          <el-option v-for="item in hostOptions" :key="item.id" :label="item.name" :value="item.id" />
+        </el-select>
         <el-input
           v-model="keyword"
           class="filter-keyword"
@@ -132,7 +221,7 @@ onMounted(() => {
         <el-button type="primary" class="query-button" @click="search">查询</el-button>
       </div>
 
-      <el-table v-loading="loading" :data="rows" row-key="eventid" empty-text="暂无告警">
+      <el-table v-loading="loading" :data="rows" :row-key="rowKey" empty-text="暂无告警">
         <el-table-column label="等级" width="130">
           <template #default="{ row }">
             <el-tag :type="severityType(row.severity)" size="small">

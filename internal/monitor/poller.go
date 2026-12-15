@@ -110,7 +110,7 @@ func (p *Poller) SyncSource(ctx context.Context, sourceID uuid.UUID) error {
 		}
 		failNow := time.Now()
 		next := failNow.Add(time.Duration(src.SyncIntervalSeconds) * time.Second)
-		if err := p.store.MarkSyncFailure(ctx, sourceID, msg, failNow, next); err != nil {
+		if err := p.store.MarkSyncFailure(ctx, sourceID, msg, src.NextSyncAt, failNow, next); err != nil {
 			if ctx.Err() != nil {
 				return ctx.Err()
 			}
@@ -137,7 +137,7 @@ func (p *Poller) SyncSource(ctx context.Context, sourceID uuid.UUID) error {
 
 	now := time.Now()
 	nextSync := now.Add(time.Duration(src.SyncIntervalSeconds) * time.Second)
-	if err := p.store.ApplySnapshot(ctx, sourceID, snap, now, nextSync, p.retentionDays); err != nil {
+	if err := p.store.ApplySnapshot(ctx, sourceID, snap, src.NextSyncAt, now, nextSync, p.retentionDays); err != nil {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}

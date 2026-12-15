@@ -242,6 +242,29 @@ describe("HostDetailPage", () => {
     expect(link.attributes("rel")).toBe("noopener")
   })
 
+  it("renders multiple zabbix hosts under the same source", async () => {
+    const duplicated = {
+      sources: [
+        monitorWithSource.sources[0],
+        {
+          ...monitorWithSource.sources[0],
+          zabbix_hostid: "10002",
+          zabbix_host_name: "web-01-second",
+          metrics: [{ key: "cpu", label: "CPU", value: "7", units: "%", clock: "2026-12-15T10:00:00Z" }],
+          problems: [],
+        },
+      ],
+    }
+    mockApi(true, [], duplicated)
+    const wrapper = mount(HostDetailPage, { global: { plugins: [ElementPlus] } })
+    await flushPromises()
+
+    const sections = wrapper.findAll(".monitor-source")
+    expect(sections).toHaveLength(2)
+    expect(wrapper.text()).toContain("42")
+    expect(wrapper.text()).toContain("7")
+  })
+
   it("shows degraded monitor without breaking host page", async () => {
     mockApi(true, [], monitorDegraded)
     const wrapper = mount(HostDetailPage, { global: { plugins: [ElementPlus] } })

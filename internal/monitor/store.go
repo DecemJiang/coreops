@@ -86,6 +86,12 @@ type MappingRequest struct {
 	HostID *uuid.UUID `json:"host_id"`
 }
 
+// SourceOption 告警页来源筛选下拉选项，仅包含 id 与名称，不泄露源配置与错误信息
+type SourceOption struct {
+	ID   uuid.UUID `json:"id"`
+	Name string    `json:"name"`
+}
+
 // Store 监控源 PostgreSQL 存储
 type Store struct {
 	pool *pgxpool.Pool
@@ -229,26 +235,41 @@ func (s *Store) CreateSource(ctx context.Context, src Source, auditFn func(conte
 	return created, nil
 }
 
-// UpdateSource 全量更新监控源可编辑字段并刷新 next_sync_at，保留最近同步状态，审计失败则回滚
-func (s *Store) UpdateSource(ctx context.Context, src Source, auditFn func(context.Context, pgx.Tx, Source) error) (Source, error) {
+// UpdateSource 在事务内锁定源行后全量更新可编辑字段并刷新 next_sync_at，保留最近同步状态；
+// src.TokenCiphertext 为 nil 表示保留当前库内密文，避免并发更新用旧密文覆盖新 Token；审计失败则回滚
+func (s *Store) UpdateSource(ctx context.Context, src Source, auditFn func(context.Context, pgx.Tx, Source, Source) error) (Source, error) {
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
 		return Source{}, fmt.Errorf("开启监控源事务: %w", err)
 	}
 	defer tx.Rollback(ctx) // 已提交时为空操作
 
+	row := tx.QueryRow(ctx,
+		`SELECT `+sourceColumns+` FROM monitor_sources WHERE id = $1 FOR UPDATE`, src.ID)
+	old, err := scanSource(row)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return Source{}, ErrNotFound
+	}
+	if err != nil {
+		return Source{}, fmt.Errorf("锁定监控源: %w", err)
+	}
+
+	cipher := src.TokenCiphertext
+	if cipher == nil {
+		cipher = old.TokenCiphertext
+	}
 	metrics, err := encodeMetricKeys(src.MetricKeys)
 	if err != nil {
 		return Source{}, err
 	}
-	row := tx.QueryRow(ctx, `
+	row = tx.QueryRow(ctx, `
 		UPDATE monitor_sources
 		SET name = $2, api_url = $3, web_url = $4, token_ciphertext = $5,
 		    sync_interval_seconds = $6, metric_keys = $7::jsonb,
 		    updated_at = now(), next_sync_at = now()
 		WHERE id = $1
 		RETURNING `+sourceColumns,
-		src.ID, src.Name, src.APIURL, src.WebURL, src.TokenCiphertext,
+		src.ID, src.Name, src.APIURL, src.WebURL, cipher,
 		src.SyncIntervalSeconds, metrics,
 	)
 	updated, err := scanSource(row)
@@ -259,7 +280,7 @@ func (s *Store) UpdateSource(ctx context.Context, src Source, auditFn func(conte
 		return Source{}, mapSourceErr("更新监控源", err)
 	}
 	if auditFn != nil {
-		if err := auditFn(ctx, tx, updated); err != nil {
+		if err := auditFn(ctx, tx, old, updated); err != nil {
 			return Source{}, err
 		}
 	}
@@ -312,6 +333,28 @@ func (s *Store) GetSource(ctx context.Context, id uuid.UUID) (Source, error) {
 		return Source{}, fmt.Errorf("读取监控源: %w", err)
 	}
 	return src, nil
+}
+
+// ListSourceOptions 列出告警页来源筛选选项，仅返回 id 与名称，按名称排序
+func (s *Store) ListSourceOptions(ctx context.Context) ([]SourceOption, error) {
+	rows, err := s.pool.Query(ctx, `SELECT id, name FROM monitor_sources ORDER BY name, id`)
+	if err != nil {
+		return nil, fmt.Errorf("查询监控源选项: %w", err)
+	}
+	defer rows.Close()
+
+	out := make([]SourceOption, 0)
+	for rows.Next() {
+		var o SourceOption
+		if err := rows.Scan(&o.ID, &o.Name); err != nil {
+			return nil, fmt.Errorf("扫描监控源选项: %w", err)
+		}
+		out = append(out, o)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("读取监控源选项: %w", err)
+	}
+	return out, nil
 }
 
 // ListSources 列出全部监控源，含主机总数与已映射主机数，按名称排序
@@ -399,7 +442,7 @@ func (s *Store) ListSourceHosts(ctx context.Context, sourceID uuid.UUID, f Sourc
 		where = append(where, "mh.host_id IS NULL")
 	}
 	if f.Query != "" {
-		args = append(args, "%"+f.Query+"%")
+		args = append(args, "%"+escapeLike(f.Query)+"%")
 		n := len(args)
 		where = append(where, fmt.Sprintf(
 			"(mh.name ILIKE $%d OR mh.technical_name ILIKE $%d OR mh.ip ILIKE $%d)", n, n, n))
@@ -687,8 +730,14 @@ func (s *Store) MappedHostIDsFor(ctx context.Context, sourceID uuid.UUID, zHosts
 	return ids, nil
 }
 
-// ApplySnapshot 在单事务内应用一次成功拉取的 Zabbix 快照（设计 §8.1 第 1–7 步）
-func (s *Store) ApplySnapshot(ctx context.Context, sourceID uuid.UUID, snap RemoteSnapshot, now, nextSync time.Time, retentionDays int) error {
+// escapeLike 转义 ILIKE 模式中的通配符与转义符，使搜索词按字面匹配
+func escapeLike(s string) string {
+	return strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`).Replace(s)
+}
+
+// ApplySnapshot 在单事务内应用一次成功拉取的 Zabbix 快照（设计 §8.1 第 1–7 步）；
+// baselineNextSync 为拉取开始前读到的 next_sync_at（库时钟），若期间管理员把它改成立即同步请求则保留之
+func (s *Store) ApplySnapshot(ctx context.Context, sourceID uuid.UUID, snap RemoteSnapshot, baselineNextSync, now, nextSync time.Time, retentionDays int) error {
 	if retentionDays < 1 {
 		retentionDays = 7
 	}
@@ -722,8 +771,10 @@ func (s *Store) ApplySnapshot(ctx context.Context, sourceID uuid.UUID, snap Remo
 
 	// 第 3 步：upsert 主机，删除响应中消失的主机及其指标与告警关联
 	hostIDs := make([]string, 0, len(snap.Hosts))
+	knownHosts := make(map[string]bool, len(snap.Hosts))
 	for _, z := range snap.Hosts {
 		hostIDs = append(hostIDs, z.ZabbixHostID)
+		knownHosts[z.ZabbixHostID] = true
 		m := resolved[z.ZabbixHostID]
 		if _, err := tx.Exec(ctx, `
 			INSERT INTO monitor_hosts
@@ -762,13 +813,16 @@ func (s *Store) ApplySnapshot(ctx context.Context, sourceID uuid.UUID, snap Remo
 		eventIDs = append(eventIDs, p.EventID)
 		status := "problem"
 		var resolvedArg any
+		// API 已恢复但未返回 r_clock 时用本轮时间兜底；若之前已记录恢复时间则保留原值避免每轮后移
+		fallbackResolved := false
 		if p.Resolved {
 			status = "resolved"
-			resolvedAt := now
 			if p.ResolvedAt != nil {
-				resolvedAt = *p.ResolvedAt
+				resolvedArg = *p.ResolvedAt
+			} else {
+				resolvedArg = now
+				fallbackResolved = true
 			}
-			resolvedArg = resolvedAt
 		}
 		if _, err := tx.Exec(ctx, `
 			INSERT INTO monitor_problems
@@ -780,10 +834,14 @@ func (s *Store) ApplySnapshot(ctx context.Context, sourceID uuid.UUID, snap Remo
 				severity = EXCLUDED.severity,
 				status = EXCLUDED.status,
 				started_at = EXCLUDED.started_at,
-				resolved_at = EXCLUDED.resolved_at,
+				resolved_at = CASE
+					WHEN $10 AND monitor_problems.status = 'resolved' AND monitor_problems.resolved_at IS NOT NULL
+						THEN monitor_problems.resolved_at
+					ELSE EXCLUDED.resolved_at
+				END,
 				acknowledged = EXCLUDED.acknowledged`,
 			sourceID, p.EventID, p.TriggerID, p.Name, p.Severity, status,
-			p.Clock, resolvedArg, p.Acknowledged,
+			p.Clock, resolvedArg, p.Acknowledged, fallbackResolved,
 		); err != nil {
 			return fmt.Errorf("写入监控告警快照: %w", err)
 		}
@@ -803,6 +861,10 @@ func (s *Store) ApplySnapshot(ctx context.Context, sourceID uuid.UUID, snap Remo
 			return fmt.Errorf("清理告警旧关联: %w", err)
 		}
 		for _, zhostID := range snap.TriggerHosts[p.TriggerID] {
+			// 仅关联本轮已知 Zabbix 主机，避免产生指向已消失主机的悬空关联
+			if !knownHosts[zhostID] {
+				continue
+			}
 			if _, err := tx.Exec(ctx, `
 				INSERT INTO monitor_problem_hosts (source_id, eventid, zabbix_hostid)
 				VALUES ($1, $2, $3)
@@ -843,9 +905,10 @@ func (s *Store) ApplySnapshot(ctx context.Context, sourceID uuid.UUID, snap Remo
 	}
 	if _, err := tx.Exec(ctx, `
 		UPDATE monitor_sources
-		SET last_attempt_at = $2, last_success_at = $2, last_error = '', next_sync_at = $3
+		SET last_attempt_at = $2, last_success_at = $2, last_error = '',
+		    next_sync_at = CASE WHEN next_sync_at IS DISTINCT FROM $4 THEN next_sync_at ELSE $3 END
 		WHERE id = $1`,
-		sourceID, now, nextSync); err != nil {
+		sourceID, now, nextSync, baselineNextSync); err != nil {
 		return fmt.Errorf("更新监控源成功状态: %w", err)
 	}
 
@@ -1001,7 +1064,7 @@ func (s *Store) ListProblems(ctx context.Context, f ProblemQuery) (ProblemPage, 
 		where = append(where, "p.source_id = "+addArg(*f.SourceID))
 	}
 	if f.Query != "" {
-		where = append(where, "p.name ILIKE "+addArg("%"+f.Query+"%"))
+		where = append(where, "p.name ILIKE "+addArg("%"+escapeLike(f.Query)+"%"))
 	}
 	// 非全局用户：告警必须至少关联一台可见已映射主机，作为 WHERE 先于分页过滤
 	if !f.Global {
@@ -1154,14 +1217,16 @@ func (s *Store) PruneResolvedProblems(ctx context.Context, retentionDays int, no
 	return tag.RowsAffected(), nil
 }
 
-// MarkSyncFailure 记录一次拉取失败：仅更新尝试时间、脱敏截断的错误和下次同步时间，保留旧快照与成功时间
-func (s *Store) MarkSyncFailure(ctx context.Context, sourceID uuid.UUID, errMsg string, now, nextSync time.Time) error {
+// MarkSyncFailure 记录一次拉取失败：仅更新尝试时间、脱敏截断的错误和下次同步时间，保留旧快照与成功时间；
+// 与 ApplySnapshot 相同，若拉取期间管理员请求了立即同步（next_sync_at 已变化）则保留其值
+func (s *Store) MarkSyncFailure(ctx context.Context, sourceID uuid.UUID, errMsg string, baselineNextSync, now, nextSync time.Time) error {
 	msg := sanitize(errMsg, "")
 	tag, err := s.pool.Exec(ctx, `
 		UPDATE monitor_sources
-		SET last_attempt_at = $2, last_error = $3, next_sync_at = $4
+		SET last_attempt_at = $2, last_error = $3,
+		    next_sync_at = CASE WHEN next_sync_at IS DISTINCT FROM $5 THEN next_sync_at ELSE $4 END
 		WHERE id = $1`,
-		sourceID, now, msg, nextSync)
+		sourceID, now, msg, nextSync, baselineNextSync)
 	if err != nil {
 		return fmt.Errorf("记录监控源同步失败: %w", err)
 	}

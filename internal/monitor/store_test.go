@@ -376,6 +376,7 @@ func TestSourceAuditFailClosed(t *testing.T) {
 	env := newMonitorTestEnv(t)
 	auditErr := errors.New("audit down")
 	failAudit := func(context.Context, pgx.Tx, Source) error { return auditErr }
+	failUpdateAudit := func(context.Context, pgx.Tx, Source, Source) error { return auditErr }
 	failMappingAudit := func(context.Context, pgx.Tx, SourceHost, SourceHost) error { return auditErr }
 
 	src := Source{
@@ -405,7 +406,7 @@ func TestSourceAuditFailClosed(t *testing.T) {
 
 	updated := created
 	updated.Name = env.name("audit-renamed")
-	if _, err := env.store.UpdateSource(env.ctx, updated, failAudit); !errors.Is(err, auditErr) {
+	if _, err := env.store.UpdateSource(env.ctx, updated, failUpdateAudit); !errors.Is(err, auditErr) {
 		t.Fatalf("更新审计失败应返回审计错误，实际 %v", err)
 	}
 	got, err := env.store.GetSource(env.ctx, created.ID)
@@ -523,19 +524,226 @@ func TestListSourceHostsFilterPaging(t *testing.T) {
 	}
 }
 
+// TestUpdateSourceKeepsLockedTokenWhenBlank 验证事务内 TokenCiphertext 为 nil 时保留锁定行的当前密文，不被旧值覆盖
+func TestUpdateSourceKeepsLockedTokenWhenBlank(t *testing.T) {
+	env := newMonitorTestEnv(t)
+	cipher1 := []byte("cipher-one-1234567890")
+	src, err := env.store.CreateSource(env.ctx, Source{
+		Name:                env.name("token-lock"),
+		APIURL:              "http://zabbix/api_jsonrpc.php",
+		TokenCiphertext:     cipher1,
+		SyncIntervalSeconds: 60,
+		MetricKeys:          map[string]string{},
+	}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// 模拟另一请求已轮换密文，旧服务快照为 nil 时不得覆盖
+	cipher2 := []byte("cipher-two-abcdefghij")
+	if _, err := env.pool.Exec(env.ctx,
+		`update monitor_sources set token_ciphertext = $2 where id = $1`, src.ID, cipher2,
+	); err != nil {
+		t.Fatal(err)
+	}
+	updated, err := env.store.UpdateSource(env.ctx, Source{
+		ID:                  src.ID,
+		Name:                env.name("token-lock-renamed"),
+		APIURL:              "http://zabbix/api_jsonrpc.php",
+		TokenCiphertext:     nil,
+		SyncIntervalSeconds: 60,
+		MetricKeys:          map[string]string{},
+	}, nil)
+	if err != nil {
+		t.Fatalf("更新源失败: %v", err)
+	}
+	if !strings.EqualFold(updated.Name, env.name("token-lock-renamed")) {
+		t.Fatalf("更新名称不符: %q", updated.Name)
+	}
+	if string(updated.TokenCiphertext) != string(cipher2) {
+		t.Fatalf("nil TokenCiphertext 应保留库内最新密文，实际 %q", updated.TokenCiphertext)
+	}
+}
+
+// TestListQueriesEscapeLike 验证来源主机 q 与告警 q 的 %/_/\ 按字面匹配
+func TestListQueriesEscapeLike(t *testing.T) {
+	env := newMonitorTestEnv(t)
+	src := env.createSourceWithToken(t, "like-src", "tok-like", 60, nil)
+	env.insertHostRow(t, src.ID, "l1", "a_b", "a_b", "10.40.0.1")
+	env.insertHostRow(t, src.ID, "l2", "aXb", "aXb", "10.40.0.2")
+	env.insertHostRow(t, src.ID, "l3", "pct%host", "pct%host", "10.40.0.3")
+	env.insertHostRow(t, src.ID, "l4", "pctZhost", "pctZhost", "10.40.0.4")
+
+	page, err := env.store.ListSourceHosts(env.ctx, src.ID, SourceHostFilter{Query: "a_b"})
+	if err != nil || page.Total != 1 || page.Items[0].ZabbixHostID != "l1" {
+		t.Fatalf("来源主机下划线应按字面匹配: %+v err=%v", page, err)
+	}
+	page, err = env.store.ListSourceHosts(env.ctx, src.ID, SourceHostFilter{Query: "pct%"})
+	if err != nil || page.Total != 1 || page.Items[0].ZabbixHostID != "l3" {
+		t.Fatalf("来源主机百分号应按字面匹配: %+v err=%v", page, err)
+	}
+
+	now := time.Now().UTC()
+	for _, p := range []struct{ event, name string }{
+		{"E1", "cpu 100% high"},
+		{"E2", "cpu 1000 high"},
+		{"E3", "under_score"},
+		{"E4", "underXscore"},
+		{"E5", `back\slash`},
+		{"E6", "backXslash"},
+	} {
+		if _, err := env.pool.Exec(env.ctx, `
+			insert into monitor_problems
+				(source_id, eventid, triggerid, name, severity, status, started_at)
+			values ($1, $2, 'T', $3, 2, 'problem', $4)`,
+			src.ID, p.event, p.name, now); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cases := []struct {
+		q    string
+		want string
+	}{
+		{"100%", "E1"},
+		{"under_score", "E3"},
+		{`back\slash`, "E5"},
+	}
+	for _, tc := range cases {
+		got, err := env.store.ListProblems(env.ctx, ProblemQuery{
+			Status: "problem", Query: tc.q, Limit: 50, Global: true,
+		})
+		if err != nil || got.Total != 1 || got.Items[0].EventID != tc.want {
+			t.Fatalf("告警 q=%q 应按字面匹配 %s: total=%d err=%v", tc.q, tc.want, got.Total, err)
+		}
+	}
+}
+
+// TestApplySnapshotPreservesImmediateSyncAndResolvedAt 验证拉取期间立即同步不被覆盖、
+// 无 r_clock 的已恢复告警保留原 resolved_at 且只关联本轮已知主机
+func TestApplySnapshotPreservesImmediateSyncAndResolvedAt(t *testing.T) {
+	env := newMonitorTestEnv(t)
+	src := env.createSourceWithToken(t, "race-src", "tok-race", 60, nil)
+	oldSync := time.Now().UTC().Add(-time.Hour)
+	if _, err := env.pool.Exec(env.ctx,
+		`update monitor_sources set next_sync_at = $2 where id = $1`, src.ID, oldSync,
+	); err != nil {
+		t.Fatal(err)
+	}
+
+	// 模拟拉取开始后管理员调用立即同步，快照落地不得把 next_sync_at 推回旧周期
+	baselineNextSync := oldSync
+	if err := env.store.RequestSync(env.ctx, src.ID); err != nil {
+		t.Fatal(err)
+	}
+	var requestedAt time.Time
+	if err := env.pool.QueryRow(env.ctx,
+		`select next_sync_at from monitor_sources where id = $1`, src.ID,
+	).Scan(&requestedAt); err != nil {
+		t.Fatal(err)
+	}
+
+	t1 := time.Now().UTC()
+	snap := RemoteSnapshot{
+		Hosts: []ZabbixHost{
+			{ZabbixHostID: "z1", Name: "z1", TechnicalName: "z1", IP: "10.31.0.1", Monitored: true},
+		},
+		Problems: []RemoteProblem{
+			{EventID: "R1", TriggerID: "T1", Name: "resolved no r_clock", Severity: 2,
+				Clock: t1.Add(-time.Hour), Resolved: true, ResolvedAt: nil},
+		},
+		TriggerHosts: map[string][]string{"T1": {"z1", "ghost"}},
+		Metrics:      map[string]map[string]RemoteMetric{},
+	}
+	nextSync := requestedAt.Add(time.Hour)
+	if err := env.store.ApplySnapshot(env.ctx, src.ID, snap, baselineNextSync, t1, nextSync, 7); err != nil {
+		t.Fatalf("应用快照失败: %v", err)
+	}
+	var gotNext time.Time
+	if err := env.pool.QueryRow(env.ctx,
+		`select next_sync_at from monitor_sources where id = $1`, src.ID,
+	).Scan(&gotNext); err != nil {
+		t.Fatal(err)
+	}
+	assertTimeNear(t, "并发立即同步 next_sync_at", gotNext, requestedAt, 2*time.Second)
+	if !gotNext.Before(nextSync.Add(-30 * time.Minute)) {
+		t.Fatalf("next_sync_at 被快照推回旧周期: got=%v nextSync=%v", gotNext, nextSync)
+	}
+
+	// 首次 resolved_at 取本轮时间，且只写入本轮存在的 zhost 关联
+	var resolved1 time.Time
+	if err := env.pool.QueryRow(env.ctx,
+		`select resolved_at from monitor_problems where source_id = $1 and eventid = 'R1'`, src.ID,
+	).Scan(&resolved1); err != nil {
+		t.Fatal(err)
+	}
+	assertTimeNear(t, "首次 resolved_at", resolved1, t1, 2*time.Second)
+	if n := countRows(t, env, `select count(*) from monitor_problem_hosts where source_id = $1 and eventid = 'R1' and zabbix_hostid = 'z1'`, src.ID); n != 1 {
+		t.Fatalf("应关联本轮存在的 z1: %d", n)
+	}
+	if n := countRows(t, env, `select count(*) from monitor_problem_hosts where source_id = $1 and eventid = 'R1' and zabbix_hostid = 'ghost'`, src.ID); n != 0 {
+		t.Fatalf("未知主机不应写入告警关联: %d", n)
+	}
+
+	// 第二次同步仍为 Resolved=true 且无 r_clock：resolved_at 不得被后移
+	t2 := t1.Add(10 * time.Minute)
+	if err := env.store.ApplySnapshot(env.ctx, src.ID, snap, t2, t2, t2.Add(time.Minute), 7); err != nil {
+		t.Fatalf("二次应用快照失败: %v", err)
+	}
+	var resolved2 time.Time
+	if err := env.pool.QueryRow(env.ctx,
+		`select resolved_at from monitor_problems where source_id = $1 and eventid = 'R1'`, src.ID,
+	).Scan(&resolved2); err != nil {
+		t.Fatal(err)
+	}
+	if !resolved2.Equal(resolved1) {
+		t.Fatalf("无 r_clock 已恢复告警 resolved_at 不应后移: %v -> %v", resolved1, resolved2)
+	}
+
+	// 失败路径同样保留拉取期间新发起的立即同步
+	oldSync2 := time.Now().UTC().Add(-time.Hour)
+	if _, err := env.pool.Exec(env.ctx,
+		`update monitor_sources set next_sync_at = $2 where id = $1`, src.ID, oldSync2,
+	); err != nil {
+		t.Fatal(err)
+	}
+	if err := env.store.RequestSync(env.ctx, src.ID); err != nil {
+		t.Fatal(err)
+	}
+	var requested2 time.Time
+	if err := env.pool.QueryRow(env.ctx,
+		`select next_sync_at from monitor_sources where id = $1`, src.ID,
+	).Scan(&requested2); err != nil {
+		t.Fatal(err)
+	}
+	failNext := requested2.Add(time.Hour)
+	if err := env.store.MarkSyncFailure(env.ctx, src.ID, "boom", oldSync2, time.Now().UTC(), failNext); err != nil {
+		t.Fatalf("记录失败状态出错: %v", err)
+	}
+	var gotFailNext time.Time
+	if err := env.pool.QueryRow(env.ctx,
+		`select next_sync_at from monitor_sources where id = $1`, src.ID,
+	).Scan(&gotFailNext); err != nil {
+		t.Fatal(err)
+	}
+	assertTimeNear(t, "失败时并发立即同步 next_sync_at", gotFailNext, requested2, 2*time.Second)
+	if !gotFailNext.Before(failNext.Add(-30 * time.Minute)) {
+		t.Fatalf("MarkSyncFailure 把 next_sync_at 推回旧周期: got=%v failNext=%v", gotFailNext, failNext)
+	}
+}
+
 // TestApplySnapshotStoreSemantics 验证快照应用事务的错误语义、保留期默认值、失败回滚与失败标记截断
 func TestApplySnapshotStoreSemantics(t *testing.T) {
 	env := newMonitorTestEnv(t)
 	now := time.Now().UTC()
 	unknown := uuid.New()
-	if err := env.store.ApplySnapshot(env.ctx, unknown, RemoteSnapshot{}, now, now.Add(time.Minute), 7); !errors.Is(err, ErrNotFound) {
+	if err := env.store.ApplySnapshot(env.ctx, unknown, RemoteSnapshot{}, now, now, now.Add(time.Minute), 7); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("不存在源 ApplySnapshot 应返回 ErrNotFound，实际 %v", err)
 	}
-	if err := env.store.MarkSyncFailure(env.ctx, unknown, "x", now, now.Add(time.Minute)); !errors.Is(err, ErrNotFound) {
+	if err := env.store.MarkSyncFailure(env.ctx, unknown, "x", now, now, now.Add(time.Minute)); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("不存在源 MarkSyncFailure 应返回 ErrNotFound，实际 %v", err)
 	}
 
 	src := env.createSourceWithToken(t, "snap-store", "tok-snap", 60, nil)
+	baselineNextSync := src.NextSyncAt
 	h := env.createHost(t, env.name("snap-host"), "10.30.0.1", false)
 
 	snap := RemoteSnapshot{
@@ -553,7 +761,7 @@ func TestApplySnapshotStoreSemantics(t *testing.T) {
 	}
 	next := now.Add(time.Minute)
 	// retentionDays=0 应按 7 天处理
-	if err := env.store.ApplySnapshot(env.ctx, src.ID, snap, now, next, 0); err != nil {
+	if err := env.store.ApplySnapshot(env.ctx, src.ID, snap, baselineNextSync, now, next, 0); err != nil {
 		t.Fatalf("应用快照失败: %v", err)
 	}
 	if n := countRows(t, env, `select count(*) from monitor_problems where source_id = $1 and eventid = 'R8'`, src.ID); n != 0 {
@@ -590,7 +798,7 @@ func TestApplySnapshotStoreSemantics(t *testing.T) {
 		},
 	}
 	later := now.Add(5 * time.Minute)
-	if err := env.store.ApplySnapshot(env.ctx, src.ID, badSnap, later, later.Add(time.Minute), 7); err == nil {
+	if err := env.store.ApplySnapshot(env.ctx, src.ID, badSnap, next, later, later.Add(time.Minute), 7); err == nil {
 		t.Fatalf("非法指标应导致 ApplySnapshot 失败")
 	}
 	if n := countRows(t, env, `select count(*) from monitor_hosts where source_id = $1 and zabbix_hostid = 'z1'`, src.ID); n != 1 {
@@ -613,7 +821,7 @@ func TestApplySnapshotStoreSemantics(t *testing.T) {
 	// MarkSyncFailure 仅更新尝试时间、错误与下次同步时间，错误截断 500 字符且保留 last_success_at
 	failNext := later.Add(time.Minute)
 	longMsg := strings.Repeat("错", 600)
-	if err := env.store.MarkSyncFailure(env.ctx, src.ID, longMsg, later, failNext); err != nil {
+	if err := env.store.MarkSyncFailure(env.ctx, src.ID, longMsg, next, later, failNext); err != nil {
 		t.Fatalf("MarkSyncFailure 失败: %v", err)
 	}
 	failed, err := env.store.GetSource(env.ctx, src.ID)

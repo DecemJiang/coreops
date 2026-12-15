@@ -320,7 +320,7 @@ func TestGetHostMonitorMetricsAndProblems(t *testing.T) {
 
 	// 源 A 降级后仍返回旧数据与 degraded 状态，且响应不含 last_error
 	now := t0.Add(3 * time.Hour)
-	if err := env.store.MarkSyncFailure(env.ctx, srcA.ID, "token secret error detail", now, now.Add(time.Minute)); err != nil {
+	if err := env.store.MarkSyncFailure(env.ctx, srcA.ID, "token secret error detail", now, now, now.Add(time.Minute)); err != nil {
 		t.Fatal(err)
 	}
 	view, err = svc.GetHostMonitor(env.ctx, admin, host)
@@ -448,7 +448,7 @@ func TestListProblemsVisibilityGlobalAllowAndGlobalUser(t *testing.T) {
 			`update monitor_sources set last_success_at = $2 where id = $1`, src.ID, successAt); err != nil {
 			t.Fatal(err)
 		}
-		if err := env.store.MarkSyncFailure(env.ctx, src.ID, "secret last error", base, base.Add(time.Minute)); err != nil {
+		if err := env.store.MarkSyncFailure(env.ctx, src.ID, "secret last error", base, base, base.Add(time.Minute)); err != nil {
 			t.Fatal(err)
 		}
 	}

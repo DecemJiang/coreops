@@ -81,8 +81,11 @@ func validateSourceInput(in SourceInput) (SourceInput, error) {
 	return out, nil
 }
 
-// validateHTTPURL 校验绝对 http/https URL 且带 host
+// validateHTTPURL 校验绝对 http/https URL 且带 host，长度不超过 2000 字符
 func validateHTTPURL(raw string) error {
+	if utf8.RuneCountInString(raw) > 2000 {
+		return fmt.Errorf("%w: URL 不超过 2000 个字符", ErrInvalid)
+	}
 	u, err := url.Parse(raw)
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
 		return fmt.Errorf("%w: URL 必须为带 host 的 http/https 绝对地址", ErrInvalid)
@@ -179,19 +182,16 @@ func (s *Service) CreateSource(ctx context.Context, actor *uuid.UUID, in SourceI
 	return toSourceView(created), nil
 }
 
-// UpdateSource 全量替换源可编辑字段（Token 留空保留旧密文），刷新同步时间并写变更字段名审计
+// UpdateSource 全量替换源可编辑字段（Token 留空保留旧密文），刷新同步时间并写变更字段名审计；
+// Token 密文合并与变更字段计算都在存储层事务内完成，避免并发更新覆盖新 Token
 func (s *Service) UpdateSource(ctx context.Context, actor *uuid.UUID, id uuid.UUID, in SourceInput) (SourceView, error) {
 	norm, err := validateSourceInput(in)
 	if err != nil {
 		return SourceView{}, err
 	}
-	old, err := s.store.GetSource(ctx, id)
-	if err != nil {
-		return SourceView{}, err
-	}
 
-	cipher := old.TokenCiphertext
 	tokenChanged := strings.TrimSpace(in.Token) != ""
+	var cipher []byte
 	if tokenChanged {
 		if len(s.key) == 0 {
 			return SourceView{}, ErrNoSecretKey
@@ -201,47 +201,42 @@ func (s *Service) UpdateSource(ctx context.Context, actor *uuid.UUID, id uuid.UU
 			return SourceView{}, err
 		}
 	}
-
-	changed := make([]string, 0, 6)
-	if old.Name != norm.Name {
-		changed = append(changed, "name")
-	}
-	if old.APIURL != norm.APIURL {
-		changed = append(changed, "api_url")
-	}
-	if old.WebURL != norm.WebURL {
-		changed = append(changed, "web_url")
-	}
-	if old.SyncIntervalSeconds != norm.SyncIntervalSeconds {
-		changed = append(changed, "sync_interval_seconds")
-	}
-	if !metricKeysEqual(old.MetricKeys, norm.MetricKeys) {
-		changed = append(changed, "metric_keys")
-	}
-	if tokenChanged {
-		changed = append(changed, "token")
+	src := Source{
+		ID:                  id,
+		Name:                norm.Name,
+		APIURL:              norm.APIURL,
+		WebURL:              norm.WebURL,
+		TokenCiphertext:     cipher, // nil 表示保留事务内锁定的当前密文
+		SyncIntervalSeconds: norm.SyncIntervalSeconds,
+		MetricKeys:          norm.MetricKeys,
 	}
 
-	src := old
-	src.Name = norm.Name
-	src.APIURL = norm.APIURL
-	src.WebURL = norm.WebURL
-	src.TokenCiphertext = cipher
-	src.SyncIntervalSeconds = norm.SyncIntervalSeconds
-	src.MetricKeys = norm.MetricKeys
-
-	updated, err := s.store.UpdateSource(ctx, src, func(ctx context.Context, tx pgx.Tx, out Source) error {
+	updated, err := s.store.UpdateSource(ctx, src, func(ctx context.Context, tx pgx.Tx, old, out Source) error {
+		changed := make([]string, 0, 6)
+		if old.Name != out.Name {
+			changed = append(changed, "name")
+		}
+		if old.APIURL != out.APIURL {
+			changed = append(changed, "api_url")
+		}
+		if old.WebURL != out.WebURL {
+			changed = append(changed, "web_url")
+		}
+		if old.SyncIntervalSeconds != out.SyncIntervalSeconds {
+			changed = append(changed, "sync_interval_seconds")
+		}
+		if !metricKeysEqual(old.MetricKeys, out.MetricKeys) {
+			changed = append(changed, "metric_keys")
+		}
+		if tokenChanged {
+			changed = append(changed, "token")
+		}
 		return s.auditor.LogTx(ctx, tx, audit.Entry{
 			ActorID:    actor,
 			Action:     "monitor.source.update",
 			TargetType: "monitor_source",
 			TargetID:   out.ID.String(),
-			Detail: map[string]any{
-				"id":      out.ID.String(),
-				"name":    out.Name,
-				"api_url": out.APIURL,
-				"changed": changed,
-			},
+			Detail:     map[string]any{"changed": changed},
 		})
 	})
 	if err != nil {
@@ -285,8 +280,35 @@ func (s *Service) RequestSync(ctx context.Context, id uuid.UUID) error {
 	return s.store.RequestSync(ctx, id)
 }
 
-// ListSourceHosts 列出监控源下的 Zabbix 主机与映射信息
+// ListSourceOptions 列出告警页来源筛选选项；要求平台管理员或持有 monitor:view allow 授权
+func (s *Service) ListSourceOptions(ctx context.Context, user auth.User) ([]SourceOption, error) {
+	if !user.IsPlatformAdmin {
+		if s.inv == nil {
+			return nil, ErrForbidden
+		}
+		grants, err := s.inv.ListGrantsForUser(ctx, user.ID)
+		if err != nil {
+			return nil, fmt.Errorf("查询用户授权: %w", err)
+		}
+		if !rbac.HasGrantAction(grants, rbac.ActionMonitorView) {
+			return nil, ErrForbidden
+		}
+	}
+	opts, err := s.store.ListSourceOptions(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if opts == nil {
+		opts = make([]SourceOption, 0)
+	}
+	return opts, nil
+}
+
+// ListSourceHosts 列出监控源下的 Zabbix 主机与映射信息，q 长度不超过 200 字符
 func (s *Service) ListSourceHosts(ctx context.Context, sourceID uuid.UUID, f SourceHostFilter) (SourceHostPage, error) {
+	if utf8.RuneCountInString(f.Query) > 200 {
+		return SourceHostPage{}, fmt.Errorf("%w: q 不超过 200 个字符", ErrInvalid)
+	}
 	return s.store.ListSourceHosts(ctx, sourceID, f)
 }
 
@@ -430,6 +452,9 @@ func (s *Service) ListProblems(ctx context.Context, user auth.User, f ProblemFil
 	}
 	if f.Severity != nil && (*f.Severity < 0 || *f.Severity > 5) {
 		return ProblemPage{}, fmt.Errorf("%w: severity 必须在 0 到 5 之间", ErrInvalid)
+	}
+	if utf8.RuneCountInString(f.Query) > 200 {
+		return ProblemPage{}, fmt.Errorf("%w: q 不超过 200 个字符", ErrInvalid)
 	}
 	limit := f.Limit
 	if limit <= 0 {

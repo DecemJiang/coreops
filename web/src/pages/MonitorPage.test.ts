@@ -7,6 +7,13 @@ import ElementPlus, { ElMessage } from "element-plus"
 import { defineComponent, h } from "vue"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 
+// routeQuery 保存当前测试的路由查询参数，供页面初始化筛选用
+const routeQuery = vi.hoisted(() => ({} as Record<string, string>))
+
+vi.mock("vue-router", () => ({
+  useRoute: () => ({ query: routeQuery }),
+}))
+
 // RouterLinkStub 模拟 router-link 渲染为真实 <a>，便于断言主机链接
 const RouterLinkStub = defineComponent({
   props: { to: { type: [String, Object], required: true } },
@@ -77,6 +84,22 @@ const pageData = {
 // emptyPage 无数据空页响应
 const emptyPage = { items: [], total: 0, degraded_sources: [] }
 
+// 筛选下拉选项数据
+const sourceOptions = [{ id: "s-1", name: "机房 A Zabbix" }]
+const domainOptions = [{ id: "d-1", name: "核心业务" }]
+const hostOptions = [{ id: "h-1", name: "web-01", address: "10.0.0.1" }]
+
+// mockGet 按路径分发告警列表与筛选下拉所需的 GET 请求
+function mockGet(problemResponse: unknown = pageData) {
+  vi.mocked(api.get).mockImplementation((path: string) => {
+    if (path.startsWith("/api/monitor/problems")) return Promise.resolve(problemResponse)
+    if (path === "/api/monitor/sources/options") return Promise.resolve(sourceOptions)
+    if (path === "/api/domains") return Promise.resolve(domainOptions)
+    if (path.startsWith("/api/hosts")) return Promise.resolve(hostOptions)
+    return Promise.reject(new Error(`unexpected ${path}`))
+  })
+}
+
 // stubResizeObserver jsdom 缺失 ResizeObserver，Element Plus 表格依赖
 function stubResizeObserver() {
   vi.stubGlobal(
@@ -92,6 +115,9 @@ function stubResizeObserver() {
 beforeEach(() => {
   stubResizeObserver()
   vi.mocked(api.get).mockReset()
+  for (const key of Object.keys(routeQuery)) {
+    delete routeQuery[key]
+  }
 })
 
 afterEach(() => {
@@ -101,7 +127,7 @@ afterEach(() => {
 
 describe("MonitorPage", () => {
   it("renders problems and links", async () => {
-    vi.mocked(api.get).mockResolvedValue(pageData)
+    mockGet(pageData)
     const wrapper = mountPage()
     await flushPromises()
 
@@ -129,7 +155,7 @@ describe("MonitorPage", () => {
   })
 
   it("filters and pagination send query params", async () => {
-    vi.mocked(api.get).mockResolvedValue({ ...pageData, total: 120 })
+    mockGet({ ...pageData, total: 120 })
     const wrapper = mountPage()
     await flushPromises()
 
@@ -140,25 +166,52 @@ describe("MonitorPage", () => {
     await flushPromises()
     expect(api.get).toHaveBeenCalledWith("/api/monitor/problems?limit=50&offset=50")
 
-    // 修改状态、等级、关键词并点击查询，offset 重置为 0
+    // 修改状态、等级、来源、业务域、主机、关键词并点击查询，offset 重置为 0
     const selects = wrapper.findAllComponents({ name: "ElSelect" })
-    expect(selects.length).toBe(2)
+    expect(selects.length).toBe(5)
     await selects[0].vm.$emit("update:modelValue", "resolved")
     await selects[1].vm.$emit("update:modelValue", 4)
+    await selects[2].vm.$emit("update:modelValue", "s-1")
+    await selects[3].vm.$emit("update:modelValue", "d-1")
+    await selects[4].vm.$emit("update:modelValue", "h-1")
     await wrapper.find(".filter-keyword input").setValue("db")
     await flushPromises()
     await wrapper.find("button.query-button").trigger("click")
     await flushPromises()
 
     expect(api.get).toHaveBeenLastCalledWith(
-      "/api/monitor/problems?status=resolved&severity=4&q=db&limit=50&offset=0",
+      "/api/monitor/problems?status=resolved&severity=4&source_id=s-1&domain_id=d-1&host_id=h-1&q=db&limit=50&offset=0",
     )
     expect(wrapper.text()).toContain("共 120 条")
   })
 
+  it("initializes filters from route query", async () => {
+    Object.assign(routeQuery, {
+      status: "resolved",
+      severity: "3",
+      source_id: "s-1",
+      domain_id: "d-1",
+      host_id: "h-1",
+      q: "cpu",
+    })
+    mockGet(pageData)
+    mountPage()
+    await flushPromises()
+
+    expect(api.get).toHaveBeenCalledWith(
+      "/api/monitor/problems?status=resolved&severity=3&source_id=s-1&domain_id=d-1&host_id=h-1&q=cpu&limit=50&offset=0",
+    )
+  })
+
   it("handles error without crash", async () => {
     const errorSpy = vi.spyOn(ElMessage, "error").mockImplementation(() => ({ close: vi.fn() }) as never)
-    vi.mocked(api.get).mockRejectedValue(new Error("network down"))
+    vi.mocked(api.get).mockImplementation((path: string) => {
+      if (path.startsWith("/api/monitor/problems")) return Promise.reject(new Error("network down"))
+      if (path === "/api/monitor/sources/options") return Promise.resolve(sourceOptions)
+      if (path === "/api/domains") return Promise.resolve(domainOptions)
+      if (path.startsWith("/api/hosts")) return Promise.resolve(hostOptions)
+      return Promise.reject(new Error(`unexpected ${path}`))
+    })
     let wrapper: ReturnType<typeof mount> | undefined
     expect(() => {
       wrapper = mountPage()
@@ -170,7 +223,7 @@ describe("MonitorPage", () => {
   })
 
   it("renders empty state and disables paging", async () => {
-    vi.mocked(api.get).mockResolvedValue(emptyPage)
+    mockGet(emptyPage)
     const wrapper = mountPage()
     await flushPromises()
 

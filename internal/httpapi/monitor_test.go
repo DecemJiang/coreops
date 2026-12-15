@@ -148,7 +148,7 @@ func (f *monitorHTTPFixture) addGrant(t *testing.T, userID uuid.UUID, scopeType 
 // applySnapshot 通过监控存储层应用一次快照，驱动主机映射、指标与告警落库
 func (f *monitorHTTPFixture) applySnapshot(t *testing.T, sourceID uuid.UUID, snap monitor.RemoteSnapshot, now time.Time) {
 	t.Helper()
-	if err := f.store.ApplySnapshot(f.ctx, sourceID, snap, now, now.Add(time.Minute), 7); err != nil {
+	if err := f.store.ApplySnapshot(f.ctx, sourceID, snap, now, now, now.Add(time.Minute), 7); err != nil {
 		t.Fatalf("应用监控快照失败: %v", err)
 	}
 }
@@ -244,7 +244,7 @@ func TestHostMonitorEndpoint(t *testing.T) {
 
 	// 源降级后仍返回旧数据与 degraded 状态，响应不包含 last_error 或错误详情
 	failAt := t0.Add(time.Hour)
-	if err := f.store.MarkSyncFailure(f.ctx, srcID, "secret degraded detail", failAt, failAt.Add(time.Minute)); err != nil {
+	if err := f.store.MarkSyncFailure(f.ctx, srcID, "secret degraded detail", failAt, failAt, failAt.Add(time.Minute)); err != nil {
 		t.Fatal(err)
 	}
 	rec = doJSON(f.mux, http.MethodGet, "/api/hosts/"+h1.String()+"/monitor", f.adminCookie, "")
@@ -410,7 +410,7 @@ func TestMonitorProblemsEndpoint(t *testing.T) {
 		t.Fatalf("severity=0 筛选结果不符: %+v", page)
 	}
 
-	// 非法 severity、status、UUID、整数参数均返回 400
+	// 非法 severity、status、UUID、整数、超长 q 参数均返回 400
 	for _, query := range []string{
 		"severity=9",
 		"severity=abc",
@@ -420,6 +420,7 @@ func TestMonitorProblemsEndpoint(t *testing.T) {
 		"limit=abc",
 		"offset=abc",
 		"status=bogus",
+		"q=" + strings.Repeat("x", 201),
 	} {
 		rec = doJSON(f.mux, http.MethodGet, "/api/monitor/problems?"+query, f.adminCookie, "")
 		if rec.Code != http.StatusBadRequest {
@@ -458,7 +459,7 @@ func TestMonitorEndpointsTokenNeverInResponse(t *testing.T) {
 		},
 	}
 	f.applySnapshot(t, srcID, snap, t0.Add(time.Minute))
-	if err := f.store.MarkSyncFailure(f.ctx, srcID, "upstream unavailable", t0.Add(2*time.Minute), t0.Add(3*time.Minute)); err != nil {
+	if err := f.store.MarkSyncFailure(f.ctx, srcID, "upstream unavailable", t0.Add(2*time.Minute), t0.Add(2*time.Minute), t0.Add(3*time.Minute)); err != nil {
 		t.Fatal(err)
 	}
 
@@ -509,6 +510,58 @@ func TestMonitorAdminRequiresPlatformAdmin(t *testing.T) {
 		rec = doJSON(f.mux, rt.method, rt.path, regularCookie, rt.body)
 		if rec.Code != http.StatusForbidden {
 			t.Fatalf("普通用户 %s %s 状态码 = %d，期望 403，响应 %s", rt.method, rt.path, rec.Code, rec.Body.String())
+		}
+	}
+}
+
+// TestMonitorSourceOptionsHTTP 验证来源筛选选项接口：登录后才能访问、无 monitor:view 403、仅返回 id/name 不泄露 Token
+func TestMonitorSourceOptionsHTTP(t *testing.T) {
+	f := newMonitorHTTPFixture(t)
+	const token = "options-secret-token-xyz"
+	srcID := f.createSource(t, "options-src", "http://zabbix.test", token)
+
+	rec := doJSON(f.mux, http.MethodGet, "/api/monitor/sources/options", nil, "")
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("未登录状态码 = %d，期望 401", rec.Code)
+	}
+	regularID := insertTestUser(t, f.pool, false)
+	rec = doJSON(f.mux, http.MethodGet, "/api/monitor/sources/options", newTestSession(t, f.sessions, regularID), "")
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("无 monitor:view 用户状态码 = %d，期望 403，响应 %s", rec.Code, rec.Body.String())
+	}
+
+	for _, cookie := range []*http.Cookie{
+		f.adminCookie,
+		newTestSession(t, f.sessions, func() uuid.UUID {
+			id := insertTestUser(t, f.pool, false)
+			f.addGrant(t, id, "host", []uuid.UUID{uuid.New()}, "allow")
+			return id
+		}()),
+	} {
+		rec = doJSON(f.mux, http.MethodGet, "/api/monitor/sources/options", cookie, "")
+		if rec.Code != http.StatusOK {
+			t.Fatalf("有 monitor:view 用户状态码 = %d，期望 200，响应 %s", rec.Code, rec.Body.String())
+		}
+		body := rec.Body.String()
+		if strings.Contains(body, token) || strings.Contains(body, "api_url") ||
+			strings.Contains(body, "last_error") || strings.Contains(body, "token") {
+			t.Fatalf("来源选项响应泄露敏感字段: %s", body)
+		}
+		var opts []map[string]any
+		if err := json.Unmarshal(rec.Body.Bytes(), &opts); err != nil {
+			t.Fatalf("解析来源选项失败: %v (%s)", err, body)
+		}
+		var found bool
+		for _, o := range opts {
+			if len(o) != 2 || o["id"] == nil || o["name"] == nil {
+				t.Fatalf("选项应仅含 id/name: %+v", o)
+			}
+			if o["id"] == srcID.String() {
+				found = true
+			}
+		}
+		if !found {
+			t.Fatalf("来源选项缺少测试源 %s: %s", srcID, body)
 		}
 	}
 }
@@ -785,6 +838,7 @@ func TestMonitorSourcesSyncAndHostsHTTP(t *testing.T) {
 		"?limit=-1",
 		"?offset=-1",
 		"?offset=abc",
+		"?q=" + strings.Repeat("x", 201),
 	} {
 		rec = doJSON(f.mux, http.MethodGet, hostsURL+query, f.adminCookie, "")
 		if rec.Code != http.StatusBadRequest {
@@ -846,6 +900,20 @@ func TestMonitorMappingHTTP(t *testing.T) {
 	}
 	if !strings.Contains(detail, "201") || !strings.Contains(detail, h2.String()) {
 		t.Fatalf("映射审计 detail 缺少关键字段: %s", detail)
+	}
+
+	// 未知 mode、缺 host_id 键、空对象、非法 host_id 均返回 400
+	for _, body := range []string{
+		`{}`,
+		`{"mode":"bogus"}`,
+		`{"mode":"manual"}`,
+		`{"mode":"bogus","host_id":null}`,
+		`{"host_id":"not-a-uuid"}`,
+	} {
+		rec = doJSON(f.mux, http.MethodPut, mappingURL, f.adminCookie, body)
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("非法映射请求 %s 状态码 = %d，期望 400，响应 %s", body, rec.Code, rec.Body.String())
+		}
 	}
 
 	// 解绑返回 manual + host_id=null

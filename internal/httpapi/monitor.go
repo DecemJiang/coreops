@@ -5,6 +5,7 @@
 package httpapi
 
 import (
+	"encoding/json"
 	"errors"
 	"net/http"
 	"strconv"
@@ -33,6 +34,7 @@ func (h *Monitor) Register(mux *http.ServeMux, sessions *auth.Sessions) {
 	// 查看接口
 	mux.Handle("GET /api/hosts/{id}/monitor", require(h.hostMonitor))
 	mux.Handle("GET /api/monitor/problems", require(h.listProblems))
+	mux.Handle("GET /api/monitor/sources/options", require(h.sourceOptions))
 	// 管理接口（仅平台管理员）
 	mux.Handle("GET /api/monitor/sources", require(h.listSources))
 	mux.Handle("POST /api/monitor/sources", require(h.createSource))
@@ -53,10 +55,25 @@ type monitorSourceRequest struct {
 	MetricKeys          map[string]string `json:"metric_keys"`
 }
 
-// monitorMappingRequest 手工映射请求体：mode 为 auto 时走自动匹配，否则按 host_id 手工绑定/解绑
+// monitorMappingRequest 手工映射请求体：HostID 用 RawMessage 区分缺失与显式 null，mode 为 auto 或 manual
 type monitorMappingRequest struct {
-	HostID *uuid.UUID `json:"host_id"`
-	Mode   string     `json:"mode"`
+	HostID json.RawMessage `json:"host_id"`
+	Mode   string          `json:"mode"`
+}
+
+// sourceOptions 处理 GET /api/monitor/sources/options，返回告警页来源筛选选项（仅 id/name）
+func (h *Monitor) sourceOptions(w http.ResponseWriter, r *http.Request) {
+	user, ok := UserFrom(r.Context())
+	if !ok {
+		http.Error(w, "unauthorized", http.StatusUnauthorized)
+		return
+	}
+	opts, err := h.svc.ListSourceOptions(r.Context(), user)
+	if err != nil {
+		writeMonitorErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, opts)
 }
 
 // listSources 处理 GET /api/monitor/sources，返回不含 Token 的监控源列表
@@ -206,7 +223,8 @@ func (h *Monitor) listSourceHosts(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, page)
 }
 
-// setMapping 处理 PUT /api/monitor/sources/{id}/hosts/{zhostid}/mapping，mode=auto 恢复自动匹配，否则按 host_id 手工绑定/解绑
+// setMapping 处理 PUT /api/monitor/sources/{id}/hosts/{zhostid}/mapping：
+// mode=auto 恢复自动匹配；mode 为空或 manual 时必须显式提供 host_id（uuid 或 null），未知 mode 返回 400
 func (h *Monitor) setMapping(w http.ResponseWriter, r *http.Request) {
 	user, ok := requirePlatformAdmin(w, r)
 	if !ok {
@@ -220,9 +238,24 @@ func (h *Monitor) setMapping(w http.ResponseWriter, r *http.Request) {
 	if !decodeJSON(w, r, &req) {
 		return
 	}
-	mappingReq := monitor.MappingRequest{Mode: "manual", HostID: req.HostID}
-	if req.Mode == "auto" {
+	var mappingReq monitor.MappingRequest
+	switch req.Mode {
+	case "", "manual":
+		if req.HostID == nil {
+			http.Error(w, monitor.ErrInvalid.Error(), http.StatusBadRequest)
+			return
+		}
+		var hostID *uuid.UUID
+		if err := json.Unmarshal(req.HostID, &hostID); err != nil {
+			http.Error(w, "invalid host_id", http.StatusBadRequest)
+			return
+		}
+		mappingReq = monitor.MappingRequest{Mode: "manual", HostID: hostID}
+	case "auto":
 		mappingReq = monitor.MappingRequest{Mode: "auto"}
+	default:
+		http.Error(w, monitor.ErrInvalid.Error(), http.StatusBadRequest)
+		return
 	}
 	host, err := h.svc.SetMapping(r.Context(), &user.ID, id, r.PathValue("zhostid"), mappingReq)
 	if err != nil {

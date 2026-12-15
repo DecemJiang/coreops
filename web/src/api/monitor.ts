@@ -87,6 +87,12 @@ export interface ProblemQuery {
   offset?: number
 }
 
+/** 告警页来源筛选选项，仅含来源 id 与名称 */
+export interface MonitorSourceOption {
+  id: string
+  name: string
+}
+
 /** 监控源管理视图，不含 Token 密文 */
 export interface MonitorSource {
   id: string
@@ -174,6 +180,11 @@ export function listMonitorProblems(q: ProblemQuery = {}): Promise<ProblemPage> 
   }
   const query = params.toString()
   return api.get<ProblemPage>(`/api/monitor/problems${query ? `?${query}` : ""}`)
+}
+
+/** 列出告警页来源筛选选项（仅 id/name，不泄露 Token 与配置） */
+export function listMonitorSourceOptions(): Promise<MonitorSourceOption[]> {
+  return api.get<MonitorSourceOption[]>("/api/monitor/sources/options")
 }
 
 /** 列出全部监控源（不含 Token 密文） */
