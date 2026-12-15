@@ -183,12 +183,19 @@ func (s *Service) Rollback(ctx context.Context, user auth.User, taskID uuid.UUID
 	if err != nil {
 		return Task{}, err
 	}
-	if orig.Kind != "deploy" {
-		return Task{}, fmt.Errorf("%w: 仅文件分发任务支持回滚", ErrInvalid)
-	}
 	origTargets, err := s.store.Targets(ctx, taskID)
 	if err != nil {
 		return Task{}, fmt.Errorf("查询原任务目标: %w", err)
+	}
+	canView, err := s.CanView(ctx, user, orig, origTargets)
+	if err != nil {
+		return Task{}, fmt.Errorf("校验任务可见性: %w", err)
+	}
+	if !canView {
+		return Task{}, ErrForbidden
+	}
+	if orig.Kind != "deploy" {
+		return Task{}, fmt.Errorf("%w: 仅文件分发任务支持回滚", ErrInvalid)
 	}
 
 	// 仅保留备份清单非空的目标
@@ -239,6 +246,9 @@ func (s *Service) Rollback(ctx context.Context, user auth.User, taskID uuid.UUID
 		host, err := s.inv.GetHost(ctx, origTarget.TargetID)
 		if err != nil {
 			return Task{}, fmt.Errorf("查询目标主机: %w", err)
+		}
+		if host.ArchivedAt != nil {
+			return Task{}, fmt.Errorf("%w: 主机已归档: %s", ErrInvalid, host.ID)
 		}
 		target := Target{
 			TaskID:       newTaskID,

@@ -337,6 +337,55 @@ func TestRollbackMarksUnauthorizedTargets(t *testing.T) {
 	if got := byHost[deniedHost.ID]; got.Status != "unauthorized" || got.ErrorMessage != "unauthorized" {
 		t.Fatalf("无权限目标 = %+v，期望 unauthorized", got)
 	}
+
+	// 创建者但所有目标均无 deploy:run 时仍按 Create 语义落 unauthorized 目标行
+	allDenied := e.createOriginalTask(t, "deploy", []Target{
+		{TargetID: deniedHost.ID, NodeID: e.nodeID, AccountAlias: "root", Backup: manifest},
+	})
+	createdAllDenied, err := e.svc.Rollback(e.ctx, auth.User{ID: e.userID}, allDenied.ID)
+	if err != nil {
+		t.Fatalf("全部无权限时 Rollback 应创建任务: %v", err)
+	}
+	allDeniedTargets, err := e.store.Targets(e.ctx, createdAllDenied.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(allDeniedTargets) != 1 || allDeniedTargets[0].Status != "unauthorized" ||
+		allDeniedTargets[0].ErrorMessage != "unauthorized" {
+		t.Fatalf("全部无权限目标 = %+v，期望 unauthorized", allDeniedTargets)
+	}
+}
+
+// TestRollbackForbiddenForUnrelatedUser 验证不可见原任务的用户回滚返回 ErrForbidden 且不落新任务
+func TestRollbackForbiddenForUnrelatedUser(t *testing.T) {
+	e := newRollbackTestEnv(t)
+	host := e.addHost(t, true)
+	manifest := []byte(`[{"dest":"/etc/a","backup":"orig/h/0-a","sha256":"abc"}]`)
+	orig := e.createOriginalTask(t, "deploy", []Target{
+		{TargetID: host.ID, NodeID: e.nodeID, AccountAlias: "root", Backup: manifest},
+	})
+
+	otherID := uuid.New()
+	if _, err := e.pool.Exec(e.ctx,
+		`insert into users (id, username, display_name, source) values ($1, $2, '回滚测试', 'local')`,
+		otherID, "rb-other-"+otherID.String(),
+	); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		e.pool.Exec(context.Background(), `delete from users where id = $1`, otherID)
+	})
+
+	if _, err := e.svc.Rollback(e.ctx, auth.User{ID: otherID}, orig.ID); !errors.Is(err, ErrForbidden) {
+		t.Fatalf("无关用户回滚 err = %v，期望 ErrForbidden", err)
+	}
+	var count int
+	if err := e.pool.QueryRow(e.ctx, `select count(*) from tasks where parent_task_id = $1`, orig.ID).Scan(&count); err != nil {
+		t.Fatal(err)
+	}
+	if count != 0 {
+		t.Fatalf("无权回滚仍生成 %d 个子任务", count)
+	}
 }
 
 // TestRollbackRejectsInvalidAndExpired 验证非 deploy、无备份与备份过期均返回 ErrInvalid 且不落新任务
@@ -355,6 +404,13 @@ func TestRollbackRejectsInvalidAndExpired(t *testing.T) {
 	expired := e.createOriginalTask(t, "deploy", []Target{
 		{TargetID: h1.ID, NodeID: e.nodeID, AccountAlias: "root", Backup: manifest, FinishedAt: &old},
 	})
+	archivedHost := e.addHost(t, true)
+	if err := e.inv.ArchiveHost(e.ctx, archivedHost.ID); err != nil {
+		t.Fatalf("归档主机: %v", err)
+	}
+	archived := e.createOriginalTask(t, "deploy", []Target{
+		{TargetID: archivedHost.ID, NodeID: e.nodeID, AccountAlias: "root", Backup: manifest},
+	})
 
 	cases := []struct {
 		name   string
@@ -364,6 +420,7 @@ func TestRollbackRejectsInvalidAndExpired(t *testing.T) {
 		{"非 deploy 任务", commandTask.ID, "仅文件分发任务支持回滚"},
 		{"无备份", noBackup.ID, "没有可回滚的备份"},
 		{"备份过期", expired.ID, "备份已过期"},
+		{"主机已归档", archived.ID, "主机已归档"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

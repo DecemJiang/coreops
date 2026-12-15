@@ -112,6 +112,21 @@ func TestUpgradePayloadJSONKeys(t *testing.T) {
 	}
 }
 
+// TestCommandDispatchBackupsTag 验证 Backups 字段始终以 backups 键序列化且不带 omitempty
+func TestCommandDispatchBackupsTag(t *testing.T) {
+	raw, err := json.Marshal(CommandDispatch{Kind: "command"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var m map[string]any
+	if err := json.Unmarshal(raw, &m); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := m["backups"]; !ok {
+		t.Fatalf("CommandDispatch JSON 缺少 backups 键: %s", raw)
+	}
+}
+
 // TestCommandFrameConstants 验证新帧类型常量取值
 func TestCommandFrameConstants(t *testing.T) {
 	cases := map[string]string{

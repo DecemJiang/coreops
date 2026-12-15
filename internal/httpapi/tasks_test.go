@@ -594,6 +594,14 @@ func TestRollbackTaskEndpoint(t *testing.T) {
 		t.Fatalf("过期回滚状态码 = %d，期望 400，响应 %s", rec.Code, rec.Body.String())
 	}
 
+	// 不可见原任务的用户返回 403
+	otherID := insertTestUser(t, f.pool, false)
+	otherCookie := newTestSession(t, sessions, otherID)
+	rec = doJSON(mux, http.MethodPost, "/api/tasks/"+orig.ID.String()+"/rollback", otherCookie, "")
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("无关用户回滚状态码 = %d，期望 403，响应 %s", rec.Code, rec.Body.String())
+	}
+
 	// 不存在返回 404
 	rec = doJSON(mux, http.MethodPost, "/api/tasks/"+uuid.NewString()+"/rollback", cookie, "")
 	if rec.Code != http.StatusNotFound {

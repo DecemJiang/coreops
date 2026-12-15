@@ -158,7 +158,7 @@ type CommandDispatch struct {
 	Files         []FileSpec `json:"files,omitempty"`
 	Backup        bool       `json:"backup"`
 	// Backups 回滚任务的逐文件备份清单，仅 kind=rollback 使用
-	Backups    []BackupEntry `json:"backups,omitempty"`
+	Backups    []BackupEntry `json:"backups"`
 	TimeoutSec int           `json:"timeout_sec"`
 }
 
