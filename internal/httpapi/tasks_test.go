@@ -1,0 +1,315 @@
+// 文件名: tasks_test.go
+// 描述: 任务创建接口测试：逐台授权、账户解析、归档排除与审计 fail-closed
+// 作者: 江超欢
+// 创建日期: 2026-12-15
+package httpapi
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"os"
+	"testing"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/coreops/coreops/internal/audit"
+	"github.com/coreops/coreops/internal/auth"
+	"github.com/coreops/coreops/internal/db"
+	"github.com/coreops/coreops/internal/inventory"
+	"github.com/coreops/coreops/internal/rbac"
+	"github.com/coreops/coreops/internal/task"
+	"github.com/coreops/coreops/internal/tunnel"
+)
+
+// taskTestFixture 任务接口测试环境：资源与清理
+type taskTestFixture struct {
+	ctx    context.Context
+	pool   *pgxpool.Pool
+	inv    *inventory.PGStore
+	siteID uuid.UUID
+	nodeID uuid.UUID
+	hosts  []uuid.UUID
+}
+
+// newTaskTestFixture 创建站点、节点与主机，注册逆序清理
+func newTaskTestFixture(t *testing.T, hostCount int) *taskTestFixture {
+	t.Helper()
+	ctx, pool := integrationPool(t)
+	inv := inventory.NewPGStore(pool)
+	suffix := fmt.Sprintf("%d", time.Now().UnixNano())
+	site, err := inv.CreateSite(ctx, "task-site-"+suffix, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	node, err := inv.CreateNode(ctx, site.ID, "task-node-"+suffix)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f := &taskTestFixture{ctx: ctx, pool: pool, inv: inv, siteID: site.ID, nodeID: node.ID}
+	for i := 0; i < hostCount; i++ {
+		h, err := inv.CreateHost(ctx, inventory.Host{
+			NodeID:  node.ID,
+			Name:    fmt.Sprintf("task-host-%s-%d", suffix, i),
+			Address: fmt.Sprintf("10.77.%d.%d", i, time.Now().Nanosecond()%200+1),
+			Port:    22,
+			OS:      "linux",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		f.hosts = append(f.hosts, h.ID)
+	}
+	t.Cleanup(func() {
+		b := context.Background()
+		pool.Exec(b, `delete from hosts where node_id = $1`, node.ID)
+		pool.Exec(b, `delete from nodes where id = $1`, node.ID)
+		pool.Exec(b, `delete from sites where id = $1`, site.ID)
+	})
+	return f
+}
+
+// addAccount 为主机写入一个账户（仅元信息，测试凭据为任意字节）
+func (f *taskTestFixture) addAccount(t *testing.T, hostID uuid.UUID, alias string) {
+	t.Helper()
+	if err := f.inv.UpsertHostAccount(f.ctx, inventory.HostAccount{
+		HostID: hostID, Alias: alias, Username: "root", AuthType: "password",
+		CredentialCiphertext: []byte{0x01, 0x02, 0x03},
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// taskCreateResp 任务创建响应体
+type taskCreateResp struct {
+	ID      uuid.UUID `json:"id"`
+	Kind    string    `json:"kind"`
+	Status  string    `json:"status"`
+	Targets []struct {
+		TargetID     uuid.UUID `json:"target_id"`
+		Status       string    `json:"status"`
+		AccountAlias string    `json:"account_alias"`
+		ErrorMessage string    `json:"error_message"`
+	} `json:"targets"`
+}
+
+// TestTasksEndpointRequiresAuth 校验未登录提交任务返回 401（无需数据库）
+func TestTasksEndpointRequiresAuth(t *testing.T) {
+	mux := http.NewServeMux()
+	NewTasks(task.NewService(nil, nil, nil, nil)).Register(mux, nil)
+	rec := doJSON(mux, http.MethodPost, "/api/tasks", nil, `{}`)
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("状态码 = %d, 期望 401", rec.Code)
+	}
+}
+
+// TestCreateTaskRejectsUnauthorizedHosts 集成：目标 [H1,H2] 中仅 H1 有授权
+// 任务仍成功创建，H1 为 pending，H2 落 unauthorized 行，审计仅一条 task.create
+func TestCreateTaskRejectsUnauthorizedHosts(t *testing.T) {
+	f := newTaskTestFixture(t, 2)
+	h1, h2 := f.hosts[0], f.hosts[1]
+	f.addAccount(t, h1, "root")
+	f.addAccount(t, h2, "root")
+
+	userID := insertTestUser(t, f.pool, false)
+	t.Cleanup(func() {
+		f.pool.Exec(context.Background(), `update tasks set parent_task_id = null where created_by = $1`, userID)
+		f.pool.Exec(context.Background(), `delete from tasks where created_by = $1`, userID)
+	})
+	insertTestGrant(t, f.pool, userID, []rbac.Action{rbac.ActionHostExec}, "host", []uuid.UUID{h1})
+
+	sessions := auth.NewSessions(f.pool, time.Hour)
+	cookie := newTestSession(t, sessions, userID)
+	mux := http.NewServeMux()
+	NewTasks(task.NewService(task.NewStore(f.pool), f.inv, &tunnel.Hub{}, audit.New(f.pool))).Register(mux, sessions)
+
+	body := fmt.Sprintf(`{"kind":"command","target":{"host_ids":[%q,%q]},"command":"echo hi","strategy":{"batch_size":10,"concurrency":5,"on_failure":"continue","timeout_seconds":300}}`, h1, h2)
+	rec := doJSON(mux, http.MethodPost, "/api/tasks", cookie, body)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("状态码 = %d, 期望 201，响应 %s", rec.Code, rec.Body.String())
+	}
+	var resp taskCreateResp
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("解析响应: %v (%s)", err, rec.Body.String())
+	}
+	if len(resp.Targets) != 2 {
+		t.Fatalf("目标数 = %d, 期望 2", len(resp.Targets))
+	}
+	byHost := map[uuid.UUID]int{}
+	for i, target := range resp.Targets {
+		byHost[target.TargetID] = i
+	}
+	t1 := resp.Targets[byHost[h1]]
+	if t1.Status != "pending" || t1.AccountAlias != "root" || t1.ErrorMessage != "" {
+		t.Fatalf("H1 目标 = %+v", t1)
+	}
+	t2 := resp.Targets[byHost[h2]]
+	if t2.Status != "unauthorized" || t2.ErrorMessage != "unauthorized" || t2.AccountAlias != "root" {
+		t.Fatalf("H2 目标 = %+v", t2)
+	}
+
+	// 审计只有一条 task.create，detail 记录聚合值与账户别名
+	rows, err := f.pool.Query(f.ctx,
+		`select detail from audit_logs where action = 'task.create' and target_id = $1`, resp.ID.String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	count := 0
+	for rows.Next() {
+		count++
+		var detail map[string]any
+		if err := rows.Scan(&detail); err != nil {
+			t.Fatal(err)
+		}
+		if detail["kind"] != "command" || detail["targets"] != float64(2) || detail["authorized"] != float64(1) {
+			t.Fatalf("审计 detail = %v", detail)
+		}
+		if detail["command_summary"] != "echo hi" {
+			t.Fatalf("审计 command_summary = %v", detail["command_summary"])
+		}
+		accounts, _ := detail["accounts"].([]any)
+		if len(accounts) != 1 || accounts[0] != "root" {
+			t.Fatalf("审计 accounts = %v", detail["accounts"])
+		}
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
+	if count != 1 {
+		t.Fatalf("task.create 审计条数 = %d, 期望 1", count)
+	}
+}
+
+// TestCreateTaskRequiresSingleCredentialOrAlias 集成：主机多账户未指定别名返回 400，指定后成功
+func TestCreateTaskRequiresSingleCredentialOrAlias(t *testing.T) {
+	f := newTaskTestFixture(t, 1)
+	h1 := f.hosts[0]
+	f.addAccount(t, h1, "app")
+	f.addAccount(t, h1, "ops")
+
+	adminID := insertTestUser(t, f.pool, true)
+	t.Cleanup(func() {
+		f.pool.Exec(context.Background(), `update tasks set parent_task_id = null where created_by = $1`, adminID)
+		f.pool.Exec(context.Background(), `delete from tasks where created_by = $1`, adminID)
+	})
+
+	sessions := auth.NewSessions(f.pool, time.Hour)
+	cookie := newTestSession(t, sessions, adminID)
+	mux := http.NewServeMux()
+	NewTasks(task.NewService(task.NewStore(f.pool), f.inv, &tunnel.Hub{}, audit.New(f.pool))).Register(mux, sessions)
+
+	noAlias := fmt.Sprintf(`{"kind":"command","target":{"host_ids":[%q]},"command":"echo hi","strategy":{"on_failure":"continue"}}`, h1)
+	rec := doJSON(mux, http.MethodPost, "/api/tasks", cookie, noAlias)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("多账户未指定别名状态码 = %d, 期望 400，响应 %s", rec.Code, rec.Body.String())
+	}
+	var taskCount int
+	if err := f.pool.QueryRow(f.ctx, `select count(*) from tasks where created_by = $1`, adminID).Scan(&taskCount); err != nil {
+		t.Fatal(err)
+	}
+	if taskCount != 0 {
+		t.Fatalf("校验失败仍落任务 %d 条", taskCount)
+	}
+
+	unknown := fmt.Sprintf(`{"kind":"command","target":{"host_ids":[%q]},"command":"echo hi","account_alias":"missing","strategy":{"on_failure":"continue"}}`, h1)
+	rec = doJSON(mux, http.MethodPost, "/api/tasks", cookie, unknown)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("未知别名状态码 = %d, 期望 400，响应 %s", rec.Code, rec.Body.String())
+	}
+
+	withAlias := fmt.Sprintf(`{"kind":"command","target":{"host_ids":[%q]},"command":"echo hi","account_alias":"ops","strategy":{"on_failure":"continue"}}`, h1)
+	rec = doJSON(mux, http.MethodPost, "/api/tasks", cookie, withAlias)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("指定别名状态码 = %d, 期望 201，响应 %s", rec.Code, rec.Body.String())
+	}
+	var resp taskCreateResp
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("解析响应: %v", err)
+	}
+	if len(resp.Targets) != 1 || resp.Targets[0].AccountAlias != "ops" || resp.Targets[0].Status != "pending" {
+		t.Fatalf("目标 = %+v", resp.Targets)
+	}
+}
+
+// TestCreateTaskExpansionExcludesArchivedHost 集成：按标签展开排除归档主机，显式指定归档主机返回 400
+func TestCreateTaskExpansionExcludesArchivedHost(t *testing.T) {
+	f := newTaskTestFixture(t, 2)
+	h1, h2 := f.hosts[0], f.hosts[1]
+	f.addAccount(t, h1, "root")
+	f.addAccount(t, h2, "root")
+	// 使用唯一标签，避免共享测试库中其他主机的 env=prod 混入展开结果
+	tag := fmt.Sprintf("tasktest=%d", time.Now().UnixNano())
+	if _, err := f.pool.Exec(f.ctx,
+		`update hosts set tags = jsonb_build_object(split_part($3, '=', 1), split_part($3, '=', 2)) where id in ($1,$2)`,
+		h1, h2, tag); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.inv.ArchiveHost(f.ctx, h2); err != nil {
+		t.Fatal(err)
+	}
+
+	adminID := insertTestUser(t, f.pool, true)
+	t.Cleanup(func() {
+		f.pool.Exec(context.Background(), `update tasks set parent_task_id = null where created_by = $1`, adminID)
+		f.pool.Exec(context.Background(), `delete from tasks where created_by = $1`, adminID)
+	})
+	sessions := auth.NewSessions(f.pool, time.Hour)
+	cookie := newTestSession(t, sessions, adminID)
+	mux := http.NewServeMux()
+	NewTasks(task.NewService(task.NewStore(f.pool), f.inv, &tunnel.Hub{}, audit.New(f.pool))).Register(mux, sessions)
+
+	byTag := fmt.Sprintf(`{"kind":"command","target":{"tag":%q},"command":"echo hi","strategy":{"on_failure":"continue"}}`, tag)
+	rec := doJSON(mux, http.MethodPost, "/api/tasks", cookie, byTag)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("按标签创建状态码 = %d, 期望 201，响应 %s", rec.Code, rec.Body.String())
+	}
+	var resp taskCreateResp
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("解析响应: %v", err)
+	}
+	if len(resp.Targets) != 1 || resp.Targets[0].TargetID != h1 {
+		t.Fatalf("按标签展开目标 = %+v, 期望只含 %s", resp.Targets, h1)
+	}
+
+	explicit := fmt.Sprintf(`{"kind":"command","target":{"host_ids":[%q]},"command":"echo hi","strategy":{"on_failure":"continue"}}`, h2)
+	rec = doJSON(mux, http.MethodPost, "/api/tasks", cookie, explicit)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("显式归档主机状态码 = %d, 期望 400，响应 %s", rec.Code, rec.Body.String())
+	}
+}
+
+// TestCreateTaskAuditFailureAbortsCreate 集成：审计写库失败返回 500 且不创建任务
+func TestCreateTaskAuditFailureAbortsCreate(t *testing.T) {
+	f := newTaskTestFixture(t, 1)
+	h1 := f.hosts[0]
+	f.addAccount(t, h1, "root")
+
+	adminID := insertTestUser(t, f.pool, true)
+	dead, err := db.Connect(f.ctx, os.Getenv("TEST_DATABASE_URL"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	dead.Close()
+
+	sessions := auth.NewSessions(f.pool, time.Hour)
+	cookie := newTestSession(t, sessions, adminID)
+	mux := http.NewServeMux()
+	NewTasks(task.NewService(task.NewStore(f.pool), f.inv, &tunnel.Hub{}, audit.New(dead))).Register(mux, sessions)
+
+	body := fmt.Sprintf(`{"kind":"command","target":{"host_ids":[%q]},"command":"echo hi","strategy":{"on_failure":"continue"}}`, h1)
+	rec := doJSON(mux, http.MethodPost, "/api/tasks", cookie, body)
+	if rec.Code != http.StatusInternalServerError {
+		t.Fatalf("状态码 = %d, 期望 500，响应 %s", rec.Code, rec.Body.String())
+	}
+	var taskCount int
+	if err := f.pool.QueryRow(f.ctx, `select count(*) from tasks where created_by = $1`, adminID).Scan(&taskCount); err != nil {
+		t.Fatal(err)
+	}
+	if taskCount != 0 {
+		t.Fatalf("审计失败仍落任务 %d 条", taskCount)
+	}
+}

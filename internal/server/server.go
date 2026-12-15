@@ -24,6 +24,7 @@ import (
 	"github.com/coreops/coreops/internal/nodes"
 	"github.com/coreops/coreops/internal/recording"
 	"github.com/coreops/coreops/internal/sftp"
+	"github.com/coreops/coreops/internal/task"
 	"github.com/coreops/coreops/internal/terminal"
 	"github.com/coreops/coreops/internal/tunnel"
 )
@@ -117,6 +118,9 @@ func New(cfg config.Config, deps Deps) (*http.Server, error) {
 		httpapi.NewSFTP(sftpSvc).Register(mux, sessions)
 		// 会话列表与录像回放：属主或 audit:view 可见
 		httpapi.NewRecordings(deps.Pool, invStore, recStorage).Register(mux, sessions)
+		// 批量任务：创建时展开目标并逐台授权，审计与任务落库 fail-closed
+		taskSvc := task.NewService(task.NewStore(deps.Pool), invStore, hub, auditor)
+		httpapi.NewTasks(taskSvc).Register(mux, sessions)
 	}
 
 	return srv, nil
