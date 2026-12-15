@@ -57,6 +57,18 @@ describe("api client", () => {
     expect((err as ApiError).status).toBe(403)
   })
 
+  it("DELETE 携带 credentials include 且 204 返回 undefined", async () => {
+    stubLocation()
+    const fetchMock = vi.fn().mockResolvedValue(new Response(null, { status: 204 }))
+    vi.stubGlobal("fetch", fetchMock)
+
+    await expect(api.del<void>("/api/monitor/sources/s-1")).resolves.toBeUndefined()
+    expect(fetchMock).toHaveBeenCalledWith(
+      "/api/monitor/sources/s-1",
+      expect.objectContaining({ method: "DELETE", credentials: "include" }),
+    )
+  })
+
   it("HEAD 携带 credentials include 并返回状态码", async () => {
     stubLocation()
     const fetchMock = vi.fn().mockResolvedValue(new Response(null, { status: 204 }))

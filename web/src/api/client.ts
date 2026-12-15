@@ -67,6 +67,9 @@ export const api = {
   put<T>(path: string, body?: unknown): Promise<T> {
     return request<T>("PUT", path, body)
   },
+  del<T>(path: string): Promise<T> {
+    return request<T>("DELETE", path)
+  },
   // head 探测资源可读性，只返回状态码，不解析正文
   async head(path: string): Promise<number> {
     const res = await send("HEAD", path)

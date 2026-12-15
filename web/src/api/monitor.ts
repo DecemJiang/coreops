@@ -104,6 +104,16 @@ export interface MonitorSource {
   mapped_count: number
 }
 
+/** 监控源创建/更新输入；更新时 token 留空表示保持原密文 */
+export interface MonitorSourceInput {
+  name: string
+  api_url: string
+  web_url: string
+  token: string
+  sync_interval_seconds: number
+  metric_keys: Record<string, string>
+}
+
 /** 监控源下 Zabbix 主机与映射信息视图 */
 export interface SourceHost {
   source_id: string
@@ -112,7 +122,7 @@ export interface SourceHost {
   technical_name: string
   ip: string
   monitored: boolean
-  mapping: string
+  mapping: "auto" | "manual"
   host_id?: string | null
   host_name: string
   host_address: string
@@ -124,6 +134,17 @@ export interface SourceHostPage {
   items: SourceHost[]
   total: number
 }
+
+/** 监控源主机列表查询条件 */
+export interface SourceHostQuery {
+  mapping?: string
+  q?: string
+  limit?: number
+  offset?: number
+}
+
+/** 手工映射请求体：传 host_id 绑定/解绑，或传 mode=auto 恢复自动匹配 */
+export type MappingUpdateBody = { host_id?: string | null; mode?: "auto" }
 
 /** 查询单台主机在各监控源上的状态、指标与最近告警 */
 export function getHostMonitor(hostId: string): Promise<HostMonitor> {
@@ -153,4 +174,62 @@ export function listMonitorProblems(q: ProblemQuery = {}): Promise<ProblemPage> 
   }
   const query = params.toString()
   return api.get<ProblemPage>(`/api/monitor/problems${query ? `?${query}` : ""}`)
+}
+
+/** 列出全部监控源（不含 Token 密文） */
+export function listMonitorSources(): Promise<MonitorSource[]> {
+  return api.get<MonitorSource[]>("/api/monitor/sources")
+}
+
+/** 创建监控源 */
+export function createMonitorSource(input: MonitorSourceInput): Promise<MonitorSource> {
+  return api.post<MonitorSource>("/api/monitor/sources", input)
+}
+
+/** 更新监控源；input.token 为空串时后端保留原密文 */
+export function updateMonitorSource(id: string, input: MonitorSourceInput): Promise<MonitorSource> {
+  return api.put<MonitorSource>(`/api/monitor/sources/${encodeURIComponent(id)}`, input)
+}
+
+/** 删除监控源及其快照 */
+export function deleteMonitorSource(id: string): Promise<void> {
+  return api.del<void>(`/api/monitor/sources/${encodeURIComponent(id)}`)
+}
+
+/** 请求立即同步监控源 */
+export function syncMonitorSource(id: string): Promise<void> {
+  return api.post<void>(`/api/monitor/sources/${encodeURIComponent(id)}/sync`)
+}
+
+/** 查询监控源下的 Zabbix 主机与映射列表，按 mapping/q/limit/offset 固定顺序拼参数 */
+export function listMonitorSourceHosts(id: string, params: SourceHostQuery = {}): Promise<SourceHostPage> {
+  const query = new URLSearchParams()
+  if (params.mapping) {
+    query.set("mapping", params.mapping)
+  }
+  if (params.q) {
+    query.set("q", params.q)
+  }
+  if (params.limit !== undefined) {
+    query.set("limit", String(params.limit))
+  }
+  if (params.offset !== undefined) {
+    query.set("offset", String(params.offset))
+  }
+  const qs = query.toString()
+  return api.get<SourceHostPage>(
+    `/api/monitor/sources/${encodeURIComponent(id)}/hosts${qs ? `?${qs}` : ""}`,
+  )
+}
+
+/** 更新单台 Zabbix 主机的手工映射（绑定/解绑/恢复自动） */
+export function setMonitorMapping(
+  id: string,
+  zhostid: string,
+  body: MappingUpdateBody,
+): Promise<SourceHost> {
+  return api.put<SourceHost>(
+    `/api/monitor/sources/${encodeURIComponent(id)}/hosts/${encodeURIComponent(zhostid)}/mapping`,
+    body,
+  )
 }
