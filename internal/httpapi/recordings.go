@@ -1,11 +1,12 @@
 // 文件名: recordings.go
-// 描述: 会话与录像回放 HTTP 接口：列表按属主过滤，录像仅属主或 audit:view 可见
+// 描述: 会话与录像回放 HTTP 接口：属主可见自己的会话，audit:view 按主机/域/标签范围放行
 // 作者: 江超欢
 // 创建日期: 2026-12-11
 package httpapi
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
@@ -63,29 +64,32 @@ type sessionView struct {
 	DurationMS   *int64     `json:"duration_ms"`
 }
 
-// list 处理 GET /api/sessions；有 audit:view 的用户看全部，其余只看自己的会话
+// list 处理 GET /api/sessions；属主可见自己的会话，其余按覆盖该主机的 audit:view 过滤
 func (h *Recordings) list(w http.ResponseWriter, r *http.Request) {
 	user, ok := UserFrom(r.Context())
 	if !ok {
 		http.Error(w, "unauthorized", http.StatusUnauthorized)
 		return
 	}
-	all, err := h.canViewAll(r.Context(), user)
-	if err != nil {
-		http.Error(w, "internal server error", http.StatusInternalServerError)
-		return
+	var grants []rbac.Grant
+	if !user.IsPlatformAdmin {
+		var err error
+		grants, err = h.grants.ListGrantsForUser(r.Context(), user.ID)
+		if err != nil {
+			http.Error(w, "internal server error", http.StatusInternalServerError)
+			return
+		}
 	}
-	// shortcut: 列表固定上限 200 条，前端分页时再加 offset 参数
+	// shortcut: 逐行授权判定在内存完成后再截断 200 条，会话量变大后改为 SQL 预过滤主机集合
 	rows, err := h.pool.Query(r.Context(),
 		`select ts.id, ts.user_id, ts.host_id, ts.node_id, ts.account_alias, ts.cols, ts.rows,
 		        ts.started_at, ts.ended_at, ts.status,
-		        r.object_key, r.size_bytes, r.duration_ms
+		        r.object_key, r.size_bytes, r.duration_ms,
+		        h.domain_id, h.tags
 		 from terminal_sessions ts
+		 join hosts h on h.id = ts.host_id
 		 left join recordings r on r.terminal_session_id = ts.id
-		 where $1 or ts.user_id = $2
-		 order by ts.started_at desc
-		 limit 200`,
-		all, user.ID,
+		 order by ts.started_at desc`,
 	)
 	if err != nil {
 		http.Error(w, "internal server error", http.StatusInternalServerError)
@@ -95,13 +99,35 @@ func (h *Recordings) list(w http.ResponseWriter, r *http.Request) {
 
 	views := make([]sessionView, 0)
 	for rows.Next() {
-		var v sessionView
+		var (
+			v        sessionView
+			domainID *uuid.UUID
+			rawTags  []byte
+		)
 		if err := rows.Scan(&v.ID, &v.UserID, &v.HostID, &v.NodeID, &v.AccountAlias, &v.Cols, &v.Rows,
-			&v.StartedAt, &v.EndedAt, &v.Status, &v.ObjectKey, &v.SizeBytes, &v.DurationMS); err != nil {
+			&v.StartedAt, &v.EndedAt, &v.Status, &v.ObjectKey, &v.SizeBytes, &v.DurationMS,
+			&domainID, &rawTags); err != nil {
 			http.Error(w, "internal server error", http.StatusInternalServerError)
 			return
 		}
+		if v.UserID != user.ID {
+			var domain uuid.UUID
+			if domainID != nil {
+				domain = *domainID
+			}
+			tags := map[string]string{}
+			if err := json.Unmarshal(rawTags, &tags); err != nil {
+				http.Error(w, "internal server error", http.StatusInternalServerError)
+				return
+			}
+			if !auditAllowed(grants, user, v.HostID, domain, tags) {
+				continue
+			}
+		}
 		views = append(views, v)
+		if len(views) >= 200 {
+			break
+		}
 	}
 	if err := rows.Err(); err != nil {
 		http.Error(w, "internal server error", http.StatusInternalServerError)
@@ -125,14 +151,18 @@ func (h *Recordings) getRecording(w http.ResponseWriter, r *http.Request) {
 
 	var (
 		ownerID   uuid.UUID
+		hostID    uuid.UUID
 		objectKey *string
+		domainID  *uuid.UUID
+		rawTags   []byte
 	)
 	err = h.pool.QueryRow(r.Context(),
-		`select ts.user_id, r.object_key
+		`select ts.user_id, ts.host_id, r.object_key, h.domain_id, h.tags
 		 from terminal_sessions ts
+		 join hosts h on h.id = ts.host_id
 		 left join recordings r on r.terminal_session_id = ts.id
 		 where ts.id = $1`, id,
-	).Scan(&ownerID, &objectKey)
+	).Scan(&ownerID, &hostID, &objectKey, &domainID, &rawTags)
 	if errors.Is(err, pgx.ErrNoRows) {
 		http.Error(w, "not found", http.StatusNotFound)
 		return
@@ -144,7 +174,16 @@ func (h *Recordings) getRecording(w http.ResponseWriter, r *http.Request) {
 
 	allowed := user.ID == ownerID
 	if !allowed {
-		allowed, err = h.canViewAll(r.Context(), user)
+		var domain uuid.UUID
+		if domainID != nil {
+			domain = *domainID
+		}
+		tags := map[string]string{}
+		if err := json.Unmarshal(rawTags, &tags); err != nil {
+			http.Error(w, "internal server error", http.StatusInternalServerError)
+			return
+		}
+		allowed, err = h.canView(r.Context(), user, hostID, domain, tags)
 		if err != nil {
 			http.Error(w, "internal server error", http.StatusInternalServerError)
 			return
@@ -172,8 +211,8 @@ func (h *Recordings) getRecording(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-// canViewAll 判断用户是否有全局 audit:view；平台管理员短路放行
-func (h *Recordings) canViewAll(ctx context.Context, user auth.User) (bool, error) {
+// canView 判断用户能否查看指定主机的会话；平台管理员或覆盖该主机的 audit:view 放行
+func (h *Recordings) canView(ctx context.Context, user auth.User, hostID, domainID uuid.UUID, tags map[string]string) (bool, error) {
 	if user.IsPlatformAdmin {
 		return true, nil
 	}
@@ -181,5 +220,19 @@ func (h *Recordings) canViewAll(ctx context.Context, user auth.User) (bool, erro
 	if err != nil {
 		return false, err
 	}
-	return rbac.Decide(grants, rbac.Request{UserID: user.ID, Action: rbac.ActionAuditView}).Allowed, nil
+	return auditAllowed(grants, user, hostID, domainID, tags), nil
+}
+
+// auditAllowed 对已加载的授权集合判定 audit:view 是否覆盖目标主机
+func auditAllowed(grants []rbac.Grant, user auth.User, hostID, domainID uuid.UUID, tags map[string]string) bool {
+	if user.IsPlatformAdmin {
+		return true
+	}
+	return rbac.Decide(grants, rbac.Request{
+		UserID:   user.ID,
+		Action:   rbac.ActionAuditView,
+		HostID:   hostID,
+		DomainID: domainID,
+		Tags:     tags,
+	}).Allowed
 }
