@@ -232,6 +232,11 @@ func (a *Agent) session(ctx context.Context) (registered bool, err error) {
 			a.handleSFTP(func(env tunnel.Envelope) error { return a.send(conn, env) }, env)
 			continue
 		}
+		if env.Type == tunnel.TypeCommandDispatch {
+			// 命令可能执行数分钟，放独立协程避免阻塞心跳与其他帧处理
+			go a.handleCommand(func(env tunnel.Envelope) error { return a.send(conn, env) }, env)
+			continue
+		}
 		if env.Type == tunnel.TypeRecordingAck {
 			a.handleRecordingAck(env.ID)
 			continue
