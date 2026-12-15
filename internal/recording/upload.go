@@ -94,5 +94,6 @@ func (s *UploadSink) ownedSession(ctx context.Context, id, nodeID uuid.UUID) (ti
 
 // objectKey 生成录像对象 key：recordings/<yyyy>/<mm>/<session_id>.cast
 func objectKey(id uuid.UUID, at time.Time) string {
+	at = at.UTC()
 	return fmt.Sprintf("recordings/%04d/%02d/%s.cast", at.Year(), int(at.Month()), id)
 }

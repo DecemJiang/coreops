@@ -122,6 +122,18 @@ func TestUploadSinkAssemblesAndStores(t *testing.T) {
 	}
 }
 
+// TestObjectKeyUsesUTC 校验对象 key 按 UTC 年月生成，不受传入时区影响
+func TestObjectKeyUsesUTC(t *testing.T) {
+	id := uuid.New()
+	shanghai := time.FixedZone("UTC+8", 8*3600)
+	// 2026-01-01 00:30 +08:00 对应 UTC 2025-12-31 16:30
+	at := time.Date(2026, 1, 1, 0, 30, 0, 0, shanghai)
+	want := fmt.Sprintf("recordings/2025/12/%s.cast", id)
+	if got := objectKey(id, at); got != want {
+		t.Fatalf("objectKey = %q, 期望 %q", got, want)
+	}
+}
+
 // TestUploadIsIdempotentPerSession 校验同一会话重复上传只保留一行，且对象 key 使用会话开始时间
 func TestUploadIsIdempotentPerSession(t *testing.T) {
 	url := os.Getenv("TEST_DATABASE_URL")

@@ -396,6 +396,9 @@ func cleanupRecordings(dataDir string, now time.Time) {
 		path := filepath.Join(dir, entry.Name())
 		if err := os.Remove(path); err != nil {
 			log.Printf("节点启动清理旧录像 %s 失败: %v", path, err)
+		} else {
+			// 设计 §6.1 要求过期未上传录像清理不静默，只记录路径不记录内容
+			log.Printf("节点启动清理过期未上传录像 %s", path)
 		}
 		if strings.HasSuffix(entry.Name(), ".cast") {
 			metaPath := filepath.Join(dir, strings.TrimSuffix(entry.Name(), ".cast")+".json")

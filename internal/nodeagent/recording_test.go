@@ -12,9 +12,11 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"log"
 	"net"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -130,6 +132,11 @@ func TestCleanupRecordingsOnlyRemovesExpired(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	var logs strings.Builder
+	prevOut := log.Writer()
+	log.SetOutput(&logs)
+	t.Cleanup(func() { log.SetOutput(prevOut) })
+
 	cleanupRecordings(dataDir, now)
 
 	if _, err := os.Stat(oldPath); !os.IsNotExist(err) {
@@ -137,6 +144,10 @@ func TestCleanupRecordingsOnlyRemovesExpired(t *testing.T) {
 	}
 	if _, err := os.Stat(recentPath); err != nil {
 		t.Fatalf("近期录像不应被删除: %v", err)
+	}
+	// 过期未上传录像的清理不能静默
+	if !strings.Contains(logs.String(), oldPath) {
+		t.Fatalf("清理过期录像应记录日志，实际日志: %q", logs.String())
 	}
 }
 
