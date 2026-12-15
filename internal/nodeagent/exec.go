@@ -124,6 +124,11 @@ func (a *Agent) executeCommand(req *tunnel.CommandDispatch, start time.Time) (re
 		// 脚本经 stdin 直传 bash -s，不落临时文件
 		runCmd = "bash -s"
 		stdin = script
+	case "deploy":
+		if len(req.Files) == 0 {
+			res.Error = "文件列表不能为空"
+			return
+		}
 	default:
 		res.Error = fmt.Sprintf("不支持的任务类型: %s", req.Kind)
 		return
@@ -164,6 +169,25 @@ func (a *Agent) executeCommand(req *tunnel.CommandDispatch, start time.Time) (re
 		return
 	}
 	defer client.Close()
+
+	if req.Kind == "deploy" {
+		// 超时同样关闭 SSH 连接以中断 SFTP 操作
+		stop := context.AfterFunc(ctx, func() { _ = client.Close() })
+		entries, err := a.deployFiles(client, req.TaskID, req.HostID, req.Files, req.Backup)
+		stop()
+		res.Backup = entries
+		if err != nil {
+			log.Printf("节点命令 %s/%s 文件分发失败: %v", req.TaskID, req.HostID, err)
+			if ctx.Err() != nil {
+				res.Error = "命令执行超时"
+			} else {
+				res.Error = "文件分发失败"
+			}
+			return
+		}
+		res.Status = "succeeded"
+		return
+	}
 
 	session, err := client.NewSession()
 	if err != nil {

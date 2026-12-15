@@ -247,7 +247,7 @@ func TestExecUnknownKindFails(t *testing.T) {
 	}
 	agent := &Agent{encPriv: key}
 
-	res := runCommand(t, agent, &key.PublicKey, encodeCommandDispatch(t, &key.PublicKey, "req-deploy", "deploy", host, port, password, wantFP, "", "", 10))
+	res := runCommand(t, agent, &key.PublicKey, encodeCommandDispatch(t, &key.PublicKey, "req-rollback", "rollback", host, port, password, wantFP, "", "", 10))
 	if res.Status != "failed" {
 		t.Fatalf("status = %q，期望 failed", res.Status)
 	}
