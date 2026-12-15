@@ -166,6 +166,7 @@ func (c *apiClient) createCommandTask(t *testing.T, hostID uuid.UUID, command st
 		"target":        map[string]any{"host_ids": []uuid.UUID{hostID}},
 		"command":       command,
 		"account_alias": sshUser,
+		"strategy":      map[string]any{"on_failure": "continue"},
 	}, http.StatusCreated)
 	var view taskDetailView
 	if err := json.Unmarshal(body, &view); err != nil {
