@@ -55,7 +55,7 @@ type RuleInput struct {
 	Description string
 }
 
-// CompiledRule 已编译正则的启用规则；Task 3 在 EnabledCompiled 中填充 RE
+// CompiledRule 已编译正则的启用规则，由 CompileRules 构造
 type CompiledRule struct {
 	// Rule 原始规则元数据
 	Rule Rule

@@ -506,3 +506,51 @@ func TestRuleEnabledOrdered(t *testing.T) {
 		t.Fatalf("EnabledCompiled 结果不符: %v，期望 [%s %s]", compiledIDs, second.ID, first.ID)
 	}
 }
+
+// TestServiceEnabledCompiled 验证 EnabledCompiled 编译启用规则，且库中存在非法正则时返回错误
+func TestServiceEnabledCompiled(t *testing.T) {
+	env := newDangerTestEnv(t)
+	svc := NewService(env.store, env.auditor)
+
+	created, err := svc.Create(env.ctx, &env.userID, RuleInput{
+		Name:    env.name("compiled-rm"),
+		Pattern: `rm\s+-rf\s+/`,
+		Action:  ActionBlock,
+		Enabled: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	compiled, err := svc.EnabledCompiled(env.ctx)
+	if err != nil {
+		t.Fatalf("EnabledCompiled 失败: %v", err)
+	}
+	var matched *CompiledRule
+	for i := range compiled {
+		if compiled[i].Rule.ID == created.ID {
+			matched = &compiled[i]
+		}
+	}
+	if matched == nil {
+		t.Fatalf("EnabledCompiled 未包含启用规则 %s", created.ID)
+	}
+	if matched.RE == nil {
+		t.Fatalf("EnabledCompiled 未编译正则: %+v", *matched)
+	}
+	if !matched.RE.MatchString("rm -rf /") {
+		t.Fatalf("编译后正则未匹配测试命令: %q", matched.RE.String())
+	}
+
+	// 绕过服务校验直接写入非法正则，验证编译失败被返回
+	badName := env.name("compiled-invalid")
+	if _, err := env.pool.Exec(env.ctx,
+		`insert into danger_rules (name, pattern, action, enabled, description) values ($1, '(', 'block', true, '')`,
+		badName,
+	); err != nil {
+		t.Fatalf("写入非法正则规则失败: %v", err)
+	}
+	if _, err := svc.EnabledCompiled(env.ctx); err == nil {
+		t.Fatalf("库中存在非法正则时 EnabledCompiled 应返回错误")
+	}
+}

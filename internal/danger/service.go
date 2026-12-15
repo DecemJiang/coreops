@@ -144,15 +144,11 @@ func (s *Service) Delete(ctx context.Context, actor *uuid.UUID, id uuid.UUID) er
 	})
 }
 
-// EnabledCompiled 返回启用规则供终端网关匹配；Task 1 暂不编译正则，Task 3 接入 CompileRules
+// EnabledCompiled 返回启用规则并按 CompileRules 编译正则，供终端网关匹配
 func (s *Service) EnabledCompiled(ctx context.Context) ([]CompiledRule, error) {
 	rules, err := s.store.Enabled(ctx)
 	if err != nil {
 		return nil, err
 	}
-	out := make([]CompiledRule, 0, len(rules))
-	for _, r := range rules {
-		out = append(out, CompiledRule{Rule: r})
-	}
-	return out, nil
+	return CompileRules(rules)
 }
