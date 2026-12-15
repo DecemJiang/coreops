@@ -313,6 +313,20 @@ func (s *Store) MarkInterrupted(ctx context.Context) (int64, error) {
 	return taskTag.RowsAffected(), nil
 }
 
+// DeleteExpired 删除已终态且过期的任务（task_targets 随外键级联删除），返回删除的任务数
+func (s *Store) DeleteExpired(ctx context.Context, olderThan time.Time) (int64, error) {
+	tag, err := s.pool.Exec(ctx,
+		`delete from tasks
+		 where status in ('succeeded','failed','partial','interrupted','canceled')
+		   and coalesce(finished_at, created_at) < $1`,
+		olderThan,
+	)
+	if err != nil {
+		return 0, fmt.Errorf("清理过期任务: %w", err)
+	}
+	return tag.RowsAffected(), nil
+}
+
 // PendingTasks 列出待调度的 pending 任务，按创建时间升序
 func (s *Store) PendingTasks(ctx context.Context) ([]Task, error) {
 	rows, err := s.pool.Query(ctx,

@@ -44,6 +44,8 @@ type Config struct {
 	WebDir string
 	// BackupRetentionDays 文件分发备份保留天数，默认 7
 	BackupRetentionDays int
+	// TaskRetentionDays 任务与输出保留天数，默认 180
+	TaskRetentionDays int
 }
 
 // Load 从环境变量加载配置，必填项缺失或格式非法时返回错误
@@ -94,6 +96,12 @@ func Load() (Config, error) {
 		return Config{}, fmt.Errorf("COREOPS_BACKUP_RETENTION_DAYS 必须为正整数")
 	}
 	cfg.BackupRetentionDays = retentionDays
+
+	taskRetentionDays, err := strconv.Atoi(getenv("COREOPS_TASK_RETENTION_DAYS", "180"))
+	if err != nil || taskRetentionDays < 1 {
+		return Config{}, fmt.Errorf("COREOPS_TASK_RETENTION_DAYS 必须为正整数")
+	}
+	cfg.TaskRetentionDays = taskRetentionDays
 
 	return cfg, nil
 }

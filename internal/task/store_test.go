@@ -352,6 +352,72 @@ func TestMarkInterrupted(t *testing.T) {
 	}
 }
 
+// TestDeleteExpiredRemovesOnlyTerminalOldTasks 验证只删除过期终态任务并级联删除目标
+func TestDeleteExpiredRemovesOnlyTerminalOldTasks(t *testing.T) {
+	e := newTaskTestEnv(t)
+	now := time.Now().UTC()
+	oldFinished := now.AddDate(0, 0, -200)
+
+	oldDone := e.newTestTask("command", "succeeded")
+	oldDone.CreatedAt = oldFinished
+	if err := e.store.Create(e.ctx, oldDone, []Target{e.newTestTarget(oldDone.ID, "succeeded")}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.pool.Exec(e.ctx, `update tasks set finished_at = $2 where id = $1`, oldDone.ID, oldFinished); err != nil {
+		t.Fatal(err)
+	}
+
+	newDone := e.newTestTask("command", "failed")
+	if err := e.store.Create(e.ctx, newDone, []Target{e.newTestTarget(newDone.ID, "failed")}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.pool.Exec(e.ctx, `update tasks set finished_at = $2 where id = $1`, newDone.ID, now); err != nil {
+		t.Fatal(err)
+	}
+
+	oldPending := e.newTestTask("command", "pending")
+	oldPending.CreatedAt = oldFinished
+	if err := e.store.Create(e.ctx, oldPending, []Target{e.newTestTarget(oldPending.ID, "pending")}); err != nil {
+		t.Fatal(err)
+	}
+	oldRunning := e.newTestTask("command", "running")
+	oldRunning.CreatedAt = oldFinished
+	if err := e.store.Create(e.ctx, oldRunning, []Target{e.newTestTarget(oldRunning.ID, "running")}); err != nil {
+		t.Fatal(err)
+	}
+	// 兜底 finished_at 为空时按 created_at 判断：旧终态任务也应清理
+	oldCanceledNoFinish := e.newTestTask("command", "canceled")
+	oldCanceledNoFinish.CreatedAt = oldFinished
+	if err := e.store.Create(e.ctx, oldCanceledNoFinish, nil); err != nil {
+		t.Fatal(err)
+	}
+
+	n, err := e.store.DeleteExpired(e.ctx, now.AddDate(0, 0, -180))
+	if err != nil {
+		t.Fatalf("DeleteExpired 失败: %v", err)
+	}
+	if n != 2 {
+		t.Fatalf("DeleteExpired 返回 %d, 期望 2", n)
+	}
+	for _, id := range []uuid.UUID{oldDone.ID, oldCanceledNoFinish.ID} {
+		if _, err := e.store.Get(e.ctx, id); err == nil {
+			t.Fatalf("过期终态任务 %s 应被删除", id)
+		}
+	}
+	for _, id := range []uuid.UUID{newDone.ID, oldPending.ID, oldRunning.ID} {
+		if _, err := e.store.Get(e.ctx, id); err != nil {
+			t.Fatalf("任务 %s 不应被删除: %v", id, err)
+		}
+	}
+	targets, err := e.store.Targets(e.ctx, oldDone.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(targets) != 0 {
+		t.Fatalf("过期任务目标应级联删除，剩余 %d", len(targets))
+	}
+}
+
 // TestPendingTasksListAndFailedTargets 验证 PendingTasks、List 与 FailedTargets 过滤
 func TestPendingTasksListAndFailedTargets(t *testing.T) {
 	e := newTaskTestEnv(t)

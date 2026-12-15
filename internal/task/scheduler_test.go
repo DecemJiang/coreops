@@ -672,6 +672,28 @@ func TestUpgradeTaskFailsWhenNodeNeverReturns(t *testing.T) {
 	}
 }
 
+// TestSchedulerPurgesExpiredTasksOnStart 验证调度器启动时清理过期终态任务，零值保留天数按 180 天
+func TestSchedulerPurgesExpiredTasksOnStart(t *testing.T) {
+	e := newSchedulerTestEnv(t)
+	hub := tunnel.NewHub()
+
+	old := e.newTestTask("command", "succeeded")
+	old.CreatedAt = time.Now().UTC().AddDate(0, 0, -200)
+	if err := e.store.Create(e.ctx, old, []Target{e.newTestTarget(old.ID, "succeeded")}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.pool.Exec(e.ctx,
+		`update tasks set finished_at = $2 where id = $1`, old.ID, old.CreatedAt); err != nil {
+		t.Fatal(err)
+	}
+
+	startScheduler(t, e, hub)
+	waitForScheduler(t, "过期任务被清理", func() bool {
+		_, err := e.store.Get(e.ctx, old.ID)
+		return err == ErrNotFound
+	})
+}
+
 // TestComputeFinalStatus 无数据库单元测试：终态汇总规则
 func TestComputeFinalStatus(t *testing.T) {
 	cases := []struct {

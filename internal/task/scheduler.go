@@ -31,6 +31,8 @@ const (
 	defaultUpgradePoll     = 2 * time.Second
 	defaultUpgradeTimeout  = 120 * time.Second
 	upgradeDispatchTimeout = 120 * time.Second
+	defaultTaskRetention   = 180
+	taskCleanupInterval    = 24 * time.Hour
 )
 
 // upgradeTimeoutMessage 升级轮询超时错误文案
@@ -43,6 +45,8 @@ type SchedulerConfig struct {
 	DispatchSlack  time.Duration // 加在单台超时上的等待余量，默认 10s
 	UpgradePoll    time.Duration // 升级后轮询节点版本的间隔，默认 2s
 	UpgradeTimeout time.Duration // 升级后等待节点以新版本上线的总超时，默认 120s
+	// TaskRetentionDays 任务与输出保留天数，<=0 时按 180 处理
+	TaskRetentionDays int
 }
 
 // NodeVersionSource 节点版本与状态查询接口，*nodes.Registry 满足
@@ -94,6 +98,9 @@ func NewScheduler(store *Store, inv SchedulerInventory, peers PeerSource, versio
 	if cfg.UpgradeTimeout <= 0 {
 		cfg.UpgradeTimeout = defaultUpgradeTimeout
 	}
+	if cfg.TaskRetentionDays <= 0 {
+		cfg.TaskRetentionDays = defaultTaskRetention
+	}
 	return &Scheduler{
 		store:    store,
 		inv:      inv,
@@ -114,17 +121,35 @@ func (s *Scheduler) Run(ctx context.Context) {
 	} else if n > 0 {
 		log.Printf("调度器启动中断恢复: %d 个运行中任务置为 interrupted", n)
 	}
+	s.cleanupExpired(ctx)
 	s.scan(ctx)
 
 	ticker := time.NewTicker(s.cfg.Poll)
 	defer ticker.Stop()
+	cleanupTicker := time.NewTicker(taskCleanupInterval)
+	defer cleanupTicker.Stop()
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
 			s.scan(ctx)
+		case <-cleanupTicker.C:
+			s.cleanupExpired(ctx)
 		}
+	}
+}
+
+// cleanupExpired 删除超过保留期的终态任务；属于系统维护不写审计，失败只记日志
+func (s *Scheduler) cleanupExpired(ctx context.Context) {
+	olderThan := time.Now().AddDate(0, 0, -s.cfg.TaskRetentionDays)
+	n, err := s.store.DeleteExpired(ctx, olderThan)
+	if err != nil {
+		log.Printf("调度器清理过期任务失败: %v", err)
+		return
+	}
+	if n > 0 {
+		log.Printf("调度器清理过期任务: %d 个", n)
 	}
 }
 

@@ -26,13 +26,15 @@ func TestLoadDefaults(t *testing.T) {
 	t.Setenv("COREOPS_DATA_DIR", "")
 	t.Setenv("COREOPS_SESSION_TTL", "")
 	t.Setenv("COREOPS_BACKUP_RETENTION_DAYS", "")
+	t.Setenv("COREOPS_TASK_RETENTION_DAYS", "")
 	t.Setenv("COREOPS_NODE_PACKAGE_DIR", "")
 
 	cfg, err := Load()
 	if err != nil {
 		t.Fatalf("Load: %v", err)
 	}
-	if cfg.Listen != ":8080" || cfg.DataDir != "./data" || cfg.SessionTTL != 8*time.Hour || cfg.BackupRetentionDays != 7 {
+	if cfg.Listen != ":8080" || cfg.DataDir != "./data" || cfg.SessionTTL != 8*time.Hour ||
+		cfg.BackupRetentionDays != 7 || cfg.TaskRetentionDays != 180 {
 		t.Fatalf("unexpected defaults: %+v", cfg)
 	}
 	wantPkgDir := filepath.Join("./data", "node-packages")
@@ -84,6 +86,35 @@ func TestLoadRejectsHalfTLSConfig(t *testing.T) {
 				t.Fatal("半配置 TLS 应返回错误")
 			}
 		})
+	}
+}
+
+// TestConfigTaskRetentionDays 校验任务保留天数默认 180、可覆盖且拒绝非法取值
+func TestConfigTaskRetentionDays(t *testing.T) {
+	t.Setenv("COREOPS_DATABASE_URL", "postgres://localhost/coreops")
+	t.Setenv("COREOPS_TASK_RETENTION_DAYS", "")
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.TaskRetentionDays != 180 {
+		t.Fatalf("TaskRetentionDays = %d, 期望 180", cfg.TaskRetentionDays)
+	}
+
+	t.Setenv("COREOPS_TASK_RETENTION_DAYS", "30")
+	cfg, err = Load()
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.TaskRetentionDays != 30 {
+		t.Fatalf("TaskRetentionDays = %d, 期望 30", cfg.TaskRetentionDays)
+	}
+
+	for _, bad := range []string{"0", "-1", "abc"} {
+		t.Setenv("COREOPS_TASK_RETENTION_DAYS", bad)
+		if _, err := Load(); err == nil {
+			t.Fatalf("非法 TaskRetentionDays %q 应返回错误", bad)
+		}
 	}
 }
 

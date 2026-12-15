@@ -138,7 +138,9 @@ func New(cfg config.Config, deps Deps) (*http.Server, error) {
 		if schedCtx == nil {
 			schedCtx = context.Background()
 		}
-		scheduler := task.NewScheduler(taskStore, invStore, hub, registry, auditor, task.SchedulerConfig{})
+		scheduler := task.NewScheduler(taskStore, invStore, hub, registry, auditor, task.SchedulerConfig{
+			TaskRetentionDays: cfg.TaskRetentionDays,
+		})
 		go scheduler.Run(schedCtx)
 	}
 
