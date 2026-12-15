@@ -196,6 +196,10 @@ func (s *Store) Delete(ctx context.Context, id uuid.UUID, after func(context.Con
 	}
 	defer tx.Rollback(ctx) // 已提交时为空操作
 
+	// 与 Create/Update 保持相同锁顺序，避免与并发 Update 发生锁升级死锁
+	if _, err := tx.Exec(ctx, `LOCK TABLE danger_rules IN SHARE ROW EXCLUSIVE MODE`); err != nil {
+		return fmt.Errorf("锁定危险规则表: %w", err)
+	}
 	row := tx.QueryRow(ctx,
 		`SELECT `+ruleColumns+` FROM danger_rules WHERE id = $1 FOR UPDATE`, id)
 	old, err := scanRule(row)

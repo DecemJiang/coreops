@@ -20,6 +20,30 @@ import (
 	"github.com/coreops/coreops/internal/db"
 )
 
+// dangerRulesTestLockKey 跨包/跨进程串行化危险规则测试的 advisory lock 常量键
+const dangerRulesTestLockKey int64 = 842026122
+
+// lockDangerRulesTest 获取危险规则测试 advisory lock，清理阶段在所有数据清理之后释放
+func lockDangerRulesTest(t *testing.T, ctx context.Context, pool *pgxpool.Pool) {
+	t.Helper()
+	conn, err := pool.Acquire(ctx)
+	if err != nil {
+		t.Fatalf("获取危险规则测试锁连接失败: %v", err)
+	}
+	if _, err := conn.Exec(ctx, `select pg_advisory_lock($1)`, dangerRulesTestLockKey); err != nil {
+		conn.Release()
+		t.Fatalf("获取危险规则测试 advisory lock 失败: %v", err)
+	}
+	// t.Cleanup 按后进先出执行：本清理先注册，晚于后续注册的数据清理执行
+	t.Cleanup(func() {
+		b := context.Background()
+		defer conn.Release()
+		if _, err := conn.Exec(b, `select pg_advisory_unlock($1)`, dangerRulesTestLockKey); err != nil {
+			t.Errorf("释放危险规则测试 advisory lock 失败: %v", err)
+		}
+	})
+}
+
 // dangerTestEnv 测试环境：连接池、迁移后的库、存储、审计与测试用户
 type dangerTestEnv struct {
 	ctx     context.Context
@@ -46,6 +70,8 @@ func newDangerTestEnv(t *testing.T) *dangerTestEnv {
 	if err := db.Migrate(ctx, pool); err != nil {
 		t.Fatal(err)
 	}
+	// 与 httpapi 危险规则测试共享同一 advisory lock，避免 200 条上限测试与其他 CRUD 测试交错
+	lockDangerRulesTest(t, ctx, pool)
 
 	env := &dangerTestEnv{
 		ctx:     ctx,

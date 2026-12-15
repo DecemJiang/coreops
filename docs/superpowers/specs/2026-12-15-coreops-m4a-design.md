@@ -136,7 +136,7 @@ danger_rules (
 - 新增动作（detail 只含 `session_id`、`host_id`、`account_alias`、`rule_id`、`rule_name`、`action`，可选 `reason`，**不含命令文本**）：
   - `terminal.command_blocked`：命中阻断规则时；目标 `terminal_session`。
   - `terminal.command_confirmed`：用户确认放行前 fail-closed 写入；目标 `terminal_session`。
-  - `terminal.command_rejected`：用户取消或超时（`reason: canceled|timeout`）；目标 `terminal_session`。
+  - `terminal.command_rejected`：用户取消或超时（`reason: canceled|timeout`），或确认放行时审计写入失败按拒绝处理（`reason: audit_failed`）；目标 `terminal_session`。
 - 阻断/拒绝本身的审计写失败只记日志，不改变已阻断/拒绝的结果；确认放行的审计写失败必须转为拒绝。
 - 审计写入使用中心已有 `audit.Service.Log`。
 

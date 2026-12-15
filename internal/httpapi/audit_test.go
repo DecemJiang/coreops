@@ -19,6 +19,8 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/coreops/coreops/internal/audit"
 	"github.com/coreops/coreops/internal/auth"
@@ -30,6 +32,33 @@ import (
 
 // auditTamperLockKey 跨包/跨进程串行化审计链篡改测试用的 advisory lock 常量键
 const auditTamperLockKey int64 = 842026121
+
+// readOnlyAuditHTTPPool 创建只读事务连接池：快照查询可成功，但审计写入失败用于验证导出返回 500
+func readOnlyAuditHTTPPool(t *testing.T) *pgxpool.Pool {
+	t.Helper()
+	url := os.Getenv("TEST_DATABASE_URL")
+	if url == "" {
+		t.Skip("TEST_DATABASE_URL not set")
+	}
+	cfg, err := pgxpool.ParseConfig(url)
+	if err != nil {
+		t.Fatalf("解析测试数据库连接串失败: %v", err)
+	}
+	cfg.AfterConnect = func(ctx context.Context, conn *pgx.Conn) error {
+		_, err := conn.Exec(ctx, `SET default_transaction_read_only = on`)
+		return err
+	}
+	ctx := context.Background()
+	pool, err := pgxpool.NewWithConfig(ctx, cfg)
+	if err != nil {
+		t.Fatalf("创建只读连接池失败: %v", err)
+	}
+	t.Cleanup(pool.Close)
+	if err := pool.Ping(ctx); err != nil {
+		t.Fatalf("ping 只读连接池失败: %v", err)
+	}
+	return pool
+}
 
 // failingGrants 模拟授权查询失败，用于验证审计接口按 500 处理
 type failingGrants struct{}
@@ -650,6 +679,37 @@ func TestAuditHTTPExport(t *testing.T) {
 	}
 	if strings.Contains(failed.Body.String(), marker) {
 		t.Fatalf("审计失败时导出不应输出数据: %s", failed.Body.String())
+	}
+
+	// 只读连接池让快照查询成功但审计写入失败：仍应返回 500、无附件头、无导出数据且不落 audit.export
+	var exportBefore int
+	if err := pool.QueryRow(ctx,
+		`select count(*) from audit_logs where action = 'audit.export' and detail->>'action' = $1`,
+		action).Scan(&exportBefore); err != nil {
+		t.Fatal(err)
+	}
+	roPool := readOnlyAuditHTTPPool(t)
+	roMux := http.NewServeMux()
+	NewAudit(audit.New(roPool), inv).Register(roMux, sessions)
+	roFailed := doJSON(roMux, http.MethodGet,
+		"/api/audit/export?format=jsonl&action="+url.QueryEscape(action), cookie, "")
+	if roFailed.Code != http.StatusInternalServerError {
+		t.Fatalf("只读审计池导出状态码 = %d, 期望 500，响应 %s", roFailed.Code, roFailed.Body.String())
+	}
+	if cd := roFailed.Header().Get("Content-Disposition"); strings.Contains(cd, "attachment") {
+		t.Fatalf("只读审计池导出失败时不应设置附件头: %q", cd)
+	}
+	if body := roFailed.Body.String(); strings.Contains(body, marker) || strings.Contains(body, action) {
+		t.Fatalf("只读审计池导出失败时不应输出审计数据: %s", body)
+	}
+	var exportAfter int
+	if err := pool.QueryRow(ctx,
+		`select count(*) from audit_logs where action = 'audit.export' and detail->>'action' = $1`,
+		action).Scan(&exportAfter); err != nil {
+		t.Fatal(err)
+	}
+	if exportAfter != exportBefore {
+		t.Fatalf("只读审计池导出失败仍写入 audit.export: before=%d after=%d", exportBefore, exportAfter)
 	}
 }
 

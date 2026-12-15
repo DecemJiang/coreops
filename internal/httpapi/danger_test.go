@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"strings"
 	"testing"
 	"time"
 
@@ -19,6 +20,30 @@ import (
 	"github.com/coreops/coreops/internal/auth"
 	"github.com/coreops/coreops/internal/danger"
 )
+
+// dangerRulesTestLockKey 跨包/跨进程串行化危险规则测试的 advisory lock 常量键
+const dangerRulesTestLockKey int64 = 842026122
+
+// lockDangerRulesTest 获取危险规则测试 advisory lock，清理阶段在所有数据清理之后释放
+func lockDangerRulesTest(t *testing.T, ctx context.Context, pool *pgxpool.Pool) {
+	t.Helper()
+	conn, err := pool.Acquire(ctx)
+	if err != nil {
+		t.Fatalf("获取危险规则测试锁连接失败: %v", err)
+	}
+	if _, err := conn.Exec(ctx, `select pg_advisory_lock($1)`, dangerRulesTestLockKey); err != nil {
+		conn.Release()
+		t.Fatalf("获取危险规则测试 advisory lock 失败: %v", err)
+	}
+	// t.Cleanup 按后进先出执行：本清理先注册，晚于后续注册的数据清理执行
+	t.Cleanup(func() {
+		b := context.Background()
+		defer conn.Release()
+		if _, err := conn.Exec(b, `select pg_advisory_unlock($1)`, dangerRulesTestLockKey); err != nil {
+			t.Errorf("释放危险规则测试 advisory lock 失败: %v", err)
+		}
+	})
+}
 
 // dangerHTTPFixture 危险规则 HTTP 接口测试环境，负责路由注册与按唯一后缀清理规则
 type dangerHTTPFixture struct {
@@ -35,6 +60,8 @@ type dangerHTTPFixture struct {
 func newDangerHTTPFixture(t *testing.T) *dangerHTTPFixture {
 	t.Helper()
 	ctx, pool := integrationPool(t)
+	// 与 danger 包测试共享同一 advisory lock，避免与 200 条启用上限测试交错
+	lockDangerRulesTest(t, ctx, pool)
 	suffix := uuid.NewString()
 	store := danger.NewStore(pool)
 	svc := danger.NewService(store, audit.New(pool))
@@ -223,6 +250,9 @@ func TestDangerRuleHTTPValidation(t *testing.T) {
 		rec = doJSON(f.mux, http.MethodPost, "/api/danger-rules", f.adminCookie, tc.body)
 		if rec.Code != http.StatusBadRequest {
 			t.Fatalf("创建用例 %s 状态码 = %d，期望 400，响应 %s", tc.label, rec.Code, rec.Body.String())
+		}
+		if body := strings.TrimSpace(rec.Body.String()); body != "invalid rule" {
+			t.Fatalf("创建用例 %s 响应体应返回固定安全文案，实际 %q", tc.label, body)
 		}
 	}
 

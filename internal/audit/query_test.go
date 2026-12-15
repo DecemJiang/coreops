@@ -10,14 +10,43 @@ import (
 	"encoding/csv"
 	"encoding/hex"
 	"encoding/json"
+	"os"
 	"strconv"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
+
+// readOnlyAuditPool 创建只读事务连接池：SELECT 快照查询可成功，但审计写入会被数据库拒绝
+func readOnlyAuditPool(t *testing.T) *pgxpool.Pool {
+	t.Helper()
+	url := os.Getenv("TEST_DATABASE_URL")
+	if url == "" {
+		t.Skip("TEST_DATABASE_URL not set")
+	}
+	cfg, err := pgxpool.ParseConfig(url)
+	if err != nil {
+		t.Fatalf("解析测试数据库连接串失败: %v", err)
+	}
+	cfg.AfterConnect = func(ctx context.Context, conn *pgx.Conn) error {
+		_, err := conn.Exec(ctx, `SET default_transaction_read_only = on`)
+		return err
+	}
+	ctx := context.Background()
+	pool, err := pgxpool.NewWithConfig(ctx, cfg)
+	if err != nil {
+		t.Fatalf("创建只读连接池失败: %v", err)
+	}
+	t.Cleanup(pool.Close)
+	if err := pool.Ping(ctx); err != nil {
+		t.Fatalf("ping 只读连接池失败: %v", err)
+	}
+	return pool
+}
 
 // insertTestUser 插入唯一用户名的测试用户，并在测试结束时清理该用户（审计行不删除）
 func insertTestUser(t *testing.T, pool *pgxpool.Pool, username string) uuid.UUID {
@@ -408,6 +437,65 @@ func TestAuditStartExportAuditFailureWritesNothing(t *testing.T) {
 	}
 	if buf.Len() != 0 {
 		t.Fatalf("nil 接收者失败时不应写入任何数据: %q", buf.String())
+	}
+}
+
+// TestAuditStartExportReadOnlyPoolFailsAtWrite 校验快照查询成功后审计写入失败返回错误、upToID=0 且不输出数据
+func TestAuditStartExportReadOnlyPoolFailsAtWrite(t *testing.T) {
+	pool := testPool(t)
+	roPool := readOnlyAuditPool(t)
+	ctx := context.Background()
+
+	marker := "audit-ro-" + uuid.NewString()
+	action := "test.query.ro." + marker
+	svc := New(pool)
+	if err := svc.Log(ctx, Entry{
+		Action:     action,
+		TargetType: "test",
+		TargetID:   marker,
+		Detail:     map[string]any{"marker": marker},
+	}); err != nil {
+		t.Fatalf("写入标记审计失败: %v", err)
+	}
+
+	roSvc := New(roPool)
+	// 只读连接池可以完成 StartExport 内部的 SELECT MAX(id) 快照查询
+	if _, err := roSvc.Query(ctx, QueryFilter{Action: action}); err != nil {
+		t.Fatalf("只读连接池查询失败: %v", err)
+	}
+
+	upToID, err := roSvc.StartExport(ctx, nil, QueryFilter{Action: action}, "jsonl")
+	if err == nil {
+		t.Fatal("只读连接池下 StartExport 应因审计写入失败返回错误")
+	}
+	if upToID != 0 {
+		t.Fatalf("StartExport 失败时 upToID 应为 0: %d", upToID)
+	}
+	if strings.Contains(err.Error(), "审计服务不可用") || strings.Contains(err.Error(), "查询审计快照上界") {
+		t.Fatalf("StartExport 应失败在快照查询之后的审计写入路径: %v", err)
+	}
+	if msg := strings.ToLower(err.Error()); !strings.Contains(err.Error(), "只读") && !strings.Contains(msg, "read-only") {
+		t.Fatalf("StartExport 错误应来自只读事务写入失败: %v", err)
+	}
+
+	// 失败后调用方若继续使用返回的 upToID=0 导出，也不应写出任何数据
+	var buf bytes.Buffer
+	if err := roSvc.WriteExport(ctx, QueryFilter{Action: action}, "jsonl", upToID, &buf); err != nil {
+		t.Fatalf("upToID=0 只读导出失败: %v", err)
+	}
+	if buf.Len() != 0 {
+		t.Fatalf("审计写入失败时不应写出数据: %q", buf.String())
+	}
+
+	// 审计写入失败不得产生 audit.export 记录
+	var exports int
+	if err := pool.QueryRow(ctx,
+		`select count(*) from audit_logs where action = 'audit.export' and detail->>'action' = $1`, action,
+	).Scan(&exports); err != nil {
+		t.Fatal(err)
+	}
+	if exports != 0 {
+		t.Fatalf("审计写入失败仍产生 %d 条 audit.export 记录", exports)
 	}
 }
 

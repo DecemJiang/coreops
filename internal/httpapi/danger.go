@@ -136,7 +136,8 @@ func (h *Danger) delete(w http.ResponseWriter, r *http.Request) {
 func writeDangerErr(w http.ResponseWriter, err error) {
 	switch {
 	case errors.Is(err, danger.ErrInvalid):
-		http.Error(w, err.Error(), http.StatusBadRequest)
+		// 返回固定文案，避免回显内部校验前缀或正则解析细节
+		http.Error(w, "invalid rule", http.StatusBadRequest)
 	case errors.Is(err, danger.ErrNotFound):
 		http.Error(w, "not found", http.StatusNotFound)
 	default:
