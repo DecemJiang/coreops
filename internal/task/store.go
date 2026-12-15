@@ -315,14 +315,28 @@ func (s *Store) MarkInterrupted(ctx context.Context) (int64, error) {
 
 // DeleteExpired 删除已终态且过期的任务（task_targets 随外键级联删除），返回删除的任务数
 func (s *Store) DeleteExpired(ctx context.Context, olderThan time.Time) (int64, error) {
-	tag, err := s.pool.Exec(ctx,
-		`delete from tasks
-		 where status in ('succeeded','failed','partial','interrupted','canceled')
-		   and coalesce(finished_at, created_at) < $1`,
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return 0, fmt.Errorf("开启清理过期任务事务: %w", err)
+	}
+	defer tx.Rollback(ctx) // 已提交时回滚为空操作
+
+	// 先解除新任务对过期父任务的引用，避免 parent_task_id 外键阻断删除
+	const expiredFilter = `status in ('succeeded','failed','partial','interrupted','canceled')
+		and coalesce(finished_at, created_at) < $1`
+	if _, err := tx.Exec(ctx,
+		`update tasks set parent_task_id = null
+		 where parent_task_id in (select id from tasks where `+expiredFilter+`)`,
 		olderThan,
-	)
+	); err != nil {
+		return 0, fmt.Errorf("解除过期任务父引用: %w", err)
+	}
+	tag, err := tx.Exec(ctx, `delete from tasks where `+expiredFilter, olderThan)
 	if err != nil {
 		return 0, fmt.Errorf("清理过期任务: %w", err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return 0, fmt.Errorf("提交清理过期任务事务: %w", err)
 	}
 	return tag.RowsAffected(), nil
 }

@@ -418,6 +418,45 @@ func TestDeleteExpiredRemovesOnlyTerminalOldTasks(t *testing.T) {
 	}
 }
 
+// TestDeleteExpiredNullsParentRefOfFreshChild 验证过期父任务被引用时仍可清理，子任务保留且父引用置空
+func TestDeleteExpiredNullsParentRefOfFreshChild(t *testing.T) {
+	e := newTaskTestEnv(t)
+	now := time.Now().UTC()
+	oldFinished := now.AddDate(0, 0, -200)
+
+	parent := e.newTestTask("command", "succeeded")
+	parent.CreatedAt = oldFinished
+	if err := e.store.Create(e.ctx, parent, nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.pool.Exec(e.ctx, `update tasks set finished_at = $2 where id = $1`, parent.ID, oldFinished); err != nil {
+		t.Fatal(err)
+	}
+	child := e.newTestTask("command", "pending")
+	child.ParentID = &parent.ID
+	if err := e.store.Create(e.ctx, child, []Target{e.newTestTarget(child.ID, "pending")}); err != nil {
+		t.Fatal(err)
+	}
+
+	n, err := e.store.DeleteExpired(e.ctx, now.AddDate(0, 0, -180))
+	if err != nil {
+		t.Fatalf("DeleteExpired 失败: %v", err)
+	}
+	if n != 1 {
+		t.Fatalf("DeleteExpired 返回 %d, 期望 1", n)
+	}
+	if _, err := e.store.Get(e.ctx, parent.ID); err == nil {
+		t.Fatal("过期父任务应被删除")
+	}
+	gotChild, err := e.store.Get(e.ctx, child.ID)
+	if err != nil {
+		t.Fatalf("子任务不应被删除: %v", err)
+	}
+	if gotChild.ParentID != nil {
+		t.Fatalf("子任务 parent_task_id 应置空: %v", gotChild.ParentID)
+	}
+}
+
 // TestPendingTasksListAndFailedTargets 验证 PendingTasks、List 与 FailedTargets 过滤
 func TestPendingTasksListAndFailedTargets(t *testing.T) {
 	e := newTaskTestEnv(t)
