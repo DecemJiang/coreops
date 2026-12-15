@@ -10,6 +10,8 @@ import (
 	"path/filepath"
 	"strconv"
 	"time"
+
+	"github.com/coreops/coreops/internal/monitor"
 )
 
 // Config 汇总服务端启动所需的配置项
@@ -46,6 +48,10 @@ type Config struct {
 	BackupRetentionDays int
 	// TaskRetentionDays 任务与输出保留天数，默认 180
 	TaskRetentionDays int
+	// SecretKey 监控源 Token 加密密钥（32 字节）；未配置时为 nil
+	SecretKey []byte
+	// MonitorRetentionDays 已恢复监控告警保留天数，默认 7
+	MonitorRetentionDays int
 }
 
 // Load 从环境变量加载配置，必填项缺失或格式非法时返回错误
@@ -102,6 +108,18 @@ func Load() (Config, error) {
 		return Config{}, fmt.Errorf("COREOPS_TASK_RETENTION_DAYS 必须为正整数")
 	}
 	cfg.TaskRetentionDays = taskRetentionDays
+
+	secretKey, err := monitor.ParseSecretKey(os.Getenv("COREOPS_SECRET_KEY"))
+	if err != nil {
+		return Config{}, fmt.Errorf("解析 COREOPS_SECRET_KEY: %w", err)
+	}
+	cfg.SecretKey = secretKey
+
+	monitorRetentionDays, err := strconv.Atoi(getenv("COREOPS_MONITOR_RETENTION_DAYS", "7"))
+	if err != nil || monitorRetentionDays < 1 {
+		return Config{}, fmt.Errorf("COREOPS_MONITOR_RETENTION_DAYS 必须为正整数")
+	}
+	cfg.MonitorRetentionDays = monitorRetentionDays
 
 	return cfg, nil
 }

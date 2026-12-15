@@ -44,4 +44,23 @@ func TestMigrateIsIdempotent(t *testing.T) {
 	if applied != 1 {
 		t.Fatalf("schema_migrations 记录数 = %d, 期望 1", applied)
 	}
+
+	// 监控聚合 5 张表应已创建
+	for _, table := range []string{
+		"monitor_sources",
+		"monitor_hosts",
+		"monitor_metrics",
+		"monitor_problems",
+		"monitor_problem_hosts",
+	} {
+		var exists bool
+		if err := pool.QueryRow(ctx,
+			"select exists(select 1 from information_schema.tables where table_schema = 'public' and table_name = $1)",
+			table).Scan(&exists); err != nil {
+			t.Fatal(err)
+		}
+		if !exists {
+			t.Fatalf("表 %s 不存在", table)
+		}
+	}
 }

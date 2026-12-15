@@ -5,6 +5,9 @@
 package config
 
 import (
+	"bytes"
+	"encoding/base64"
+	"encoding/hex"
 	"path/filepath"
 	"testing"
 	"time"
@@ -28,6 +31,8 @@ func TestLoadDefaults(t *testing.T) {
 	t.Setenv("COREOPS_BACKUP_RETENTION_DAYS", "")
 	t.Setenv("COREOPS_TASK_RETENTION_DAYS", "")
 	t.Setenv("COREOPS_NODE_PACKAGE_DIR", "")
+	t.Setenv("COREOPS_SECRET_KEY", "")
+	t.Setenv("COREOPS_MONITOR_RETENTION_DAYS", "")
 
 	cfg, err := Load()
 	if err != nil {
@@ -36,6 +41,9 @@ func TestLoadDefaults(t *testing.T) {
 	if cfg.Listen != ":8080" || cfg.DataDir != "./data" || cfg.SessionTTL != 8*time.Hour ||
 		cfg.BackupRetentionDays != 7 || cfg.TaskRetentionDays != 180 {
 		t.Fatalf("unexpected defaults: %+v", cfg)
+	}
+	if cfg.SecretKey != nil || cfg.MonitorRetentionDays != 7 {
+		t.Fatalf("SecretKey/MonitorRetentionDays 默认值错误: %+v", cfg)
 	}
 	wantPkgDir := filepath.Join("./data", "node-packages")
 	if cfg.NodePackageDir != wantPkgDir {
@@ -114,6 +122,64 @@ func TestConfigTaskRetentionDays(t *testing.T) {
 		t.Setenv("COREOPS_TASK_RETENTION_DAYS", bad)
 		if _, err := Load(); err == nil {
 			t.Fatalf("非法 TaskRetentionDays %q 应返回错误", bad)
+		}
+	}
+}
+
+// TestConfigSecretKeyAndMonitorRetention 校验密钥解析与监控告警保留天数配置
+func TestConfigSecretKeyAndMonitorRetention(t *testing.T) {
+	key := make([]byte, 32)
+	for i := range key {
+		key[i] = byte(i + 1)
+	}
+
+	t.Setenv("COREOPS_DATABASE_URL", "postgres://localhost/coreops")
+	t.Setenv("COREOPS_SECRET_KEY", "")
+	t.Setenv("COREOPS_MONITOR_RETENTION_DAYS", "")
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.SecretKey != nil || cfg.MonitorRetentionDays != 7 {
+		t.Fatalf("默认值错误: SecretKey=%x days=%d", cfg.SecretKey, cfg.MonitorRetentionDays)
+	}
+
+	t.Setenv("COREOPS_SECRET_KEY", base64.StdEncoding.EncodeToString(key))
+	cfg, err = Load()
+	if err != nil {
+		t.Fatalf("Load(base64): %v", err)
+	}
+	if !bytes.Equal(cfg.SecretKey, key) {
+		t.Fatalf("base64 解析结果错误: %x", cfg.SecretKey)
+	}
+
+	t.Setenv("COREOPS_SECRET_KEY", hex.EncodeToString(key))
+	cfg, err = Load()
+	if err != nil {
+		t.Fatalf("Load(hex): %v", err)
+	}
+	if !bytes.Equal(cfg.SecretKey, key) {
+		t.Fatalf("hex 解析结果错误: %x", cfg.SecretKey)
+	}
+
+	t.Setenv("COREOPS_SECRET_KEY", "bad-secret-key")
+	if _, err := Load(); err == nil {
+		t.Fatal("非法 COREOPS_SECRET_KEY 应返回错误")
+	}
+
+	t.Setenv("COREOPS_SECRET_KEY", "")
+	t.Setenv("COREOPS_MONITOR_RETENTION_DAYS", "14")
+	cfg, err = Load()
+	if err != nil {
+		t.Fatalf("Load(retention): %v", err)
+	}
+	if cfg.MonitorRetentionDays != 14 {
+		t.Fatalf("MonitorRetentionDays = %d, 期望 14", cfg.MonitorRetentionDays)
+	}
+	for _, bad := range []string{"0", "-1", "abc"} {
+		t.Setenv("COREOPS_MONITOR_RETENTION_DAYS", bad)
+		if _, err := Load(); err == nil {
+			t.Fatalf("非法 MonitorRetentionDays %q 应返回错误", bad)
 		}
 	}
 }
