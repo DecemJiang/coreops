@@ -6,8 +6,9 @@ CoreOps 是内部使用的云端运维平台（PaaS 形态），用于管理散�
 - **控制节点**：部署在站点内，主动出向连接中心，执行终端、文件传输与批量操作。
 - **M1 能力**：浏览器内开终端、传文件、看录像，配套登录认证、RBAC 授权与审计哈希链。
 - **M2 能力**：批量命令/脚本/文件分发（分批、重试、备份回滚）、CMDB 资产与检索、控制节点升级；并补齐录像掉线重传、节点证书指纹校验、按范围 `audit:view`、主机归档与 SSH 主机密钥固定。
+- **M3 能力**：多套 Zabbix 只读聚合、主机自动/手工映射、主机详情监控区块与全局告警列表。
 
-更完整的设计见 `docs/superpowers/specs/2026-12-11-coreops-design.md`，M2 细化见 `docs/superpowers/specs/2026-12-14-coreops-m2-design.md`。
+更完整的设计见 `docs/superpowers/specs/2026-12-11-coreops-design.md`，M2 细化见 `docs/superpowers/specs/2026-12-14-coreops-m2-design.md`，M3 细化见 `docs/superpowers/specs/2026-12-15-coreops-m3-design.md`。
 
 ## 前置条件
 
@@ -156,6 +157,31 @@ go build -ldflags "-X github.com/coreops/coreops/internal/nodeagent.Version=1.2.
 4. 节点侧前置条件：**仅支持 systemd 托管的二进制安装**，unit 需 `Restart=always`；节点进程用户必须对二进制所在目录可写，否则升级会先自检失败且不改动当前二进制。节点下载包后校验 sha256、运行 `--version` 自检，成功才替换并把旧文件保留为 `coreops-node.prev`，随后退出由 systemd 拉起。
 5. 人工回滚：升级后运行期崩溃不会自动回退；上传上一版本的升级包，再对问题节点发起一次 `node_upgrade` 任务即可。每次逐节点写 `node.upgrade` 审计（含旧版本、新版本、状态）。
 
+## M3 使用说明
+
+### Zabbix 接入（只读聚合）
+
+- **版本前提**：按 Zabbix **5.4+/6.0/7.0** 标准 JSON-RPC API + API Token（`Authorization: Bearer`）接入；只调用只读方法 `host.get`、`problem.get`、`trigger.get`、`item.get`。单次请求超时 10 秒且不跟随 HTTP 重定向；HTTPS 使用系统根证书校验（内网自签证书需将 CA 加入操作系统信任，M3 不支持跳过校验或每源自定义 CA）。
+- **配置密钥**：中心需设置 `COREOPS_SECRET_KEY`（32 字节密钥：base64，可用 `openssl rand -base64 32` 生成；或 64 位 hex）。格式非法时启动失败；留空时服务仍可启动、监控查看可用，但创建/更新带 Token 的监控源返回 503，已有源拉取失败降级（不退回明文）。更换密钥会导致既有 Token 无法解密，需在「监控源」页面重新录入 Token。
+- **监控源管理**（页面「监控源」，仅平台管理员）：填写名称、API 地址（JSON-RPC 完整地址，如 `http://zabbix/api_jsonrpc.php`）、Web 地址（可选，用于跳转原始页面）、Token、同步间隔（默认 60 秒，范围 15–3600 秒），可选择覆盖 4 项指标 item key。Token 加密落库且只写不回显，接口仅返回 `token_set`；新增/修改/删除与手工映射均写 fail-closed 审计。
+- **默认指标 key**（留空即用默认，可按源逐项覆盖）：
+
+| 指标 | 默认 item key |
+|---|---|
+| `cpu` | `system.cpu.load[percpu,avg1]` |
+| `memory` | `vm.memory.size[pused]` |
+| `disk` | `vfs.fs.size[/,pused]` |
+| `uptime` | `system.uptime` |
+
+- **主机映射**：每次成功同步自动重算——先按 Zabbix 主接口 IP 与 CoreOps 主机地址精确匹配，无命中再按 Zabbix 技术名/可见名与主机名精确匹配（大小写不敏感）；多个候选命中视为歧义、保持未映射。管理员可在「监控源」页面手工绑定、解绑（`host_id: null` 表示手工禁止自动映射）或恢复自动；手工映射在同步中不被覆盖。未映射主机的告警仅对拥有全局 `monitor:view` 且无任何 `monitor:view` deny 的用户可见。
+- **页面与接口**：
+  - `/monitor`（监控告警）：全局告警列表，支持状态/等级/来源/业务域/主机/关键字筛选与分页，降级源提示条，Zabbix 原始链接（`<web_url>/tr_events.php?triggerid=<triggerid>&eventid=<eventid>`，未配置 `web_url` 时不生成链接）。对应 `GET /api/monitor/problems`。
+  - `/monitor/sources`（监控源）：平台管理员维护监控源与手工映射，对应 `GET/POST /api/monitor/sources`、`PUT/DELETE /api/monitor/sources/{id}`、`POST /api/monitor/sources/{id}/sync`、`GET /api/monitor/sources/{id}/hosts`、`PUT /api/monitor/sources/{id}/hosts/{zhostid}/mapping`（均要求 `users.is_platform_admin`）。
+  - 主机详情页监控区块：展示各映射源状态、4 项最新指标与最近 50 条告警，对应 `GET /api/hosts/{id}/monitor`。
+- **权限**：查看接口要求对目标主机 `monitor:view`（按主机范围判定，deny 优先；平台管理员放行）；管理接口仅平台管理员。
+- **降级语义**：拉取失败时保留上次成功快照并将该源标记为“监控暂不可用”（degraded），下次成功自动恢复；其他监控源与平台其他功能不受影响。
+- **保留与清理**：已恢复告警保留 `COREOPS_MONITOR_RETENTION_DAYS` 天（默认 7），启动与每日清理，维护操作不写审计。
+
 ## 环境变量
 
 ### 中心（coreops-server）
@@ -173,6 +199,8 @@ go build -ldflags "-X github.com/coreops/coreops/internal/nodeagent.Version=1.2.
 | `COREOPS_BOOTSTRAP_ADMIN_USER` / `COREOPS_BOOTSTRAP_ADMIN_PASSWORD` | 空 | `users` 表为空时创建的初始管理员 |
 | `COREOPS_TASK_RETENTION_DAYS` | `180` | 任务与输出保留天数（正整数） |
 | `COREOPS_BACKUP_RETENTION_DAYS` | `7` | 文件分发备份保留天数（正整数），中心据此拒绝过期回滚 |
+| `COREOPS_SECRET_KEY` | 空 | 监控源 Token 加密密钥：32 字节的 base64（如 `openssl rand -base64 32`）或 64 位 hex；格式非法启动失败，为空时允许启动但监控源写接口 503、已有源降级；更换后需重录 Token |
+| `COREOPS_MONITOR_RETENTION_DAYS` | `7` | 已恢复告警保留天数（正整数） |
 | `COREOPS_LDAP_URL` | 空 | LDAP 地址，为空时不启用 LDAP 登录 |
 | `COREOPS_LDAP_BASE_DN` / `COREOPS_LDAP_BIND_DN` / `COREOPS_LDAP_BIND_PASSWORD` | 空 | LDAP 搜索起点与绑定账号 |
 | `COREOPS_LDAP_USER_FILTER` | `(uid=%s)` | LDAP 用户过滤条件 |
@@ -219,6 +247,11 @@ docker run --rm --entrypoint /usr/local/bin/coreops-node `
 - **任务输出可能含敏感数据**：输出不做内容脱敏，仅创建者、平台管理员及对目标主机有 `audit:view` 的用户可见；输出单流超过 1 MiB 会截断。
 - **SSH 主机密钥默认为 TOFU**：任务成功时固定节点观察到的主机指纹，首次连接前若已被劫持会固定攻击者指纹；管理员可通过 `PUT /api/hosts/{id}/host-key` 设置或清除指纹（重装主机后使用），或在 CSV 导入时预置 `ssh_host_key` 列，变更写 `host.host_key` 审计。
 - **CMDB 自定义字段不参与检索**：字段只存储与展示，`GET /api/cmdb/fields` 及字段维护接口要求全局授权（范围授权会收到 403）；主机列表默认 100 条、上限 500，界面分页总数为近似值。
+- **监控聚合不含静默/通知/回写/自动发现**：不做告警静默、邮件/IM 通知、回写 Zabbix（确认/关闭/维护窗口）、时序指标与趋势图（仅 4 项最新值快照）、自动发现主机或 tag/inventory 字段映射；不做多副本同步去重（仅单中心进程拉取）。
+- **Zabbix 自签证书**：仅用系统根证书校验，不支持跳过校验或每源自定义 CA；需把内网 CA 加入系统信任。
+- **Zabbix 跳转链接与 API 版本差异**：链接按标准 `<web_url>/tr_events.php?triggerid=...&eventid=...` 生成，不同 Zabbix 版本页面路径可能有差异，需按实际版本核对；`problem.get` 的 `recent`、`item.get` 的 `lastvalue` 亦按标准 API 实现。当前仅用内置假 Zabbix 服务自动化测试，尚未与真实 Zabbix 环境联调验收。
+- **告警恢复时间**：源故障期间发生的告警恢复，会在恢复后的下一轮同步才对账为 `resolved`；若 API 未返回 `r_clock`，`resolved_at` 取该轮对账轮询时间而非真实恢复时间。已恢复告警默认保留 7 天（`COREOPS_MONITOR_RETENTION_DAYS`）。
+- **监控源密钥轮换**：更换 `COREOPS_SECRET_KEY` 会使已有 Token 无法解密，需在「监控源」页面重新录入 Token；未实现多密钥轮换。
 - 录像与节点备份落本地磁盘；录像在隧道断开后保留在节点本地并在重连注册后整段重传；长期对象存储不在当前范围内。
 - 冒烟测试每次运行会创建新节点与主机，重复运行会在数据库中累积资源；端到端测试需要本地 PostgreSQL + sshd 或 Docker（或通过环境变量指向可用环境）。
 
