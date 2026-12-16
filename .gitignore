@@ -1,4 +1,4 @@
-# 构建产物与本地运行时数据（录像等）
+# 构建产物与本地运行时数据（录像、证书、节点包等）
 bin/
 data/
 
@@ -6,5 +6,45 @@ data/
 web/node_modules/
 web/dist/
 
+# 开发环境文档（含内部地址与凭据）
+docs/dev-environment.md
+
 # Superpowers 工作目录
 .superpowers/
+
+# 本地配置与环境变量
+.env
+.env.*
+*.local
+config.yaml
+config.yml
+config.json
+config.toml
+/config/
+configs/
+
+# 凭据、证书与密钥
+*.pem
+*.key
+*.crt
+*.p12
+*.pfx
+id_rsa*
+.ssh/
+
+# 数据库与日志
+*.db
+*.sqlite
+*.sqlite3
+*.log
+logs/
+
+# 编辑器与系统文件
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
+
+# 测试与覆盖率产物
+*.out
+coverage/
