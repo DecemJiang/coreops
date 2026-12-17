@@ -14,6 +14,7 @@ import { encryptCredential } from "../crypto/credential"
 import {
   addHostAccount,
   archiveHost,
+  batchCollectHostInfo,
   batchCreateHosts,
   collectHostInfo,
   createHost,
@@ -198,5 +199,43 @@ describe("hosts api", () => {
     expect(fetchMock.mock.calls[0][0]).toBe("/api/hosts/h-1/collect-info?account=root%20ops")
     expect(fetchMock.mock.calls[0][1].method).toBe("POST")
     expect(fetchMock.mock.calls[0][1].body).toBeUndefined()
+  })
+
+  it("batch collects host info with trimmed account", async () => {
+    const response = {
+      updated: 1,
+      failed: 1,
+      results: [
+        { host_id: "h-1", status: "updated", fields: ["os", "cpu_cores"] },
+        { host_id: "h-2", status: "failed", error: "unreachable" },
+      ],
+    }
+    const fetchMock = vi.fn().mockResolvedValue(jsonResponse(response))
+    vi.stubGlobal("fetch", fetchMock)
+
+    const result = await batchCollectHostInfo(["h-1", "h-2"], " root ")
+
+    expect(result).toEqual(response)
+    expect(fetchMock.mock.calls[0][0]).toBe("/api/hosts/batch-collect-info")
+    expect(fetchMock.mock.calls[0][1].method).toBe("POST")
+    expect(JSON.parse(String(fetchMock.mock.calls[0][1].body))).toEqual({
+      host_ids: ["h-1", "h-2"],
+      account: "root",
+    })
+  })
+
+  it("batch collects host info without account key when omitted or blank", async () => {
+    const response = { updated: 1, failed: 0, results: [{ host_id: "h-1", status: "updated" }] }
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(jsonResponse(response))
+      .mockResolvedValueOnce(jsonResponse(response))
+    vi.stubGlobal("fetch", fetchMock)
+
+    await batchCollectHostInfo(["h-1"])
+    await batchCollectHostInfo(["h-1"], "   ")
+
+    expect(JSON.parse(String(fetchMock.mock.calls[0][1].body))).toEqual({ host_ids: ["h-1"] })
+    expect(JSON.parse(String(fetchMock.mock.calls[1][1].body))).toEqual({ host_ids: ["h-1"] })
   })
 })
