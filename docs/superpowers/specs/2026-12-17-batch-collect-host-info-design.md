@@ -70,7 +70,7 @@
 2. 权限：无该主机范围 `cmdb:manage` →“无权限”。
 3. 已归档 →“主机已归档”。
 4. `ssh_host_key` 为空 →“主机尚未固定 SSH 指纹，请先保存指纹或通过扫描创建主机”。
-5. 账户解析：请求带 `account` 时按该别名 `GetHostAccount`（不存在 →“账户不存在”）；未带时 `ListHostAccounts`，恰一个账户则使用，0 个 →“主机未配置账户”，多个 →“存在多个账户，请指定账户别名”。
+5. 账户解析：请求带 `account` 时按该别名 `GetHostAccount`（不存在 →“账户不存在”）；未带时 `ListHostAccounts`（仅元信息、不含密文），0 个 →“主机未配置账户”，多个 →“存在多个账户，请指定账户别名”，恰一个时取其别名并再次 `GetHostAccount` 获取含凭据密文的完整账户（失败 →“读取账户失败”）。
 6. 节点隧道不在线 →“节点不在线”。
 7. 写审计 `cmdb.collect`（TargetType `host`、TargetID 主机 ID、detail `{host_id, account_alias}`，不含密文/输出），失败则该台“审计失败”且不发帧。
 8. 发 `host_collect` 帧（复用单机采集载荷与 20 秒等待；`CiphertextB64` 取账户密文，`HostKeyFP` 取主机指纹）；超时 →“采集超时”，节点失败按现有安全文案白名单映射（命中不到则“采集主机信息失败”）。
