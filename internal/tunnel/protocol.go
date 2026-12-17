@@ -39,6 +39,11 @@ const (
 	TypeNodeUpgrade       = "node_upgrade"
 	TypeNodeUpgradeResult = "node_upgrade_result"
 
+	TypeHostScan          = "host_scan"
+	TypeHostScanResult    = "host_scan_result"
+	TypeHostCollect       = "host_collect"
+	TypeHostCollectResult = "host_collect_result"
+
 	TypeError = "error"
 )
 
@@ -48,6 +53,18 @@ const (
 	SFTPChunkSize = 64 * 1024
 	// SFTPMaxFileSize 单文件大小上限，超过按 413 拒绝
 	SFTPMaxFileSize int64 = 200 << 20
+)
+
+// 主机扫描与信息采集的协议上限；中心与节点共用
+const (
+	// HostScanMaxTargets 单次扫描的目标 IP 数量上限
+	HostScanMaxTargets = 1024
+	// HostScanDefaultTimeoutMS 单目标扫描默认超时（毫秒），由中心固定填充
+	HostScanDefaultTimeoutMS = 3000
+	// HostScanMaxTimeoutMS 单目标扫描超时上限（毫秒）
+	HostScanMaxTimeoutMS = 10000
+	// HostCollectTimeoutMS 主机信息采集超时（毫秒）
+	HostCollectTimeoutMS = 15000
 )
 
 // TerminalOpenPayload terminal_open 载荷；凭据只以密文下发
@@ -195,6 +212,51 @@ type UpgradeResult struct {
 	Status        string `json:"status"`
 	VersionBefore string `json:"version_before"`
 	Error         string `json:"error"`
+}
+
+// HostScanRequest host_scan 载荷：中心 -> 节点，对目标 IP 逐个 SSH 试登录；凭据只以密文下发
+type HostScanRequest struct {
+	Targets       []string `json:"targets"`
+	Port          int      `json:"port"`
+	Username      string   `json:"username"`
+	CiphertextB64 string   `json:"ciphertext_b64"`
+	TimeoutMS     int      `json:"timeout_ms"`
+}
+
+// HostScanItem 单个 IP 的扫描结果；成功时带 SSH 指纹
+type HostScanItem struct {
+	Address    string `json:"address"`
+	OK         bool   `json:"ok"`
+	SSHHostKey string `json:"ssh_host_key,omitempty"`
+	Error      string `json:"error,omitempty"`
+}
+
+// HostScanResult host_scan_result 载荷：节点 -> 中心，逐 IP 结果；顶层 Error 表示整体失败（载荷非法/解密失败）
+type HostScanResult struct {
+	Error string `json:"error,omitempty"`
+	// Results 成功响应由中心保证输出数组，此处按设计文档使用 omitempty
+	Results []HostScanItem `json:"results,omitempty"`
+}
+
+// HostCollectRequest host_collect 载荷：中心 -> 节点，用已存凭据与固定指纹登录采集主机信息；凭据只以密文下发
+type HostCollectRequest struct {
+	Address       string `json:"address"`
+	Port          int    `json:"port"`
+	Username      string `json:"username"`
+	CiphertextB64 string `json:"ciphertext_b64"`
+	HostKeyFP     string `json:"host_key_fp"`
+	TimeoutMS     int    `json:"timeout_ms"`
+}
+
+// HostCollectResult host_collect_result 载荷：结构化主机信息；Hostname/OS 仅用于前端提示
+type HostCollectResult struct {
+	Status   string `json:"status"` // ok / failed
+	Error    string `json:"error,omitempty"`
+	Hostname string `json:"hostname,omitempty"`
+	OS       string `json:"os,omitempty"`
+	CPUCores *int   `json:"cpu_cores,omitempty"`
+	MemMB    *int   `json:"mem_mb,omitempty"`
+	DiskGB   *int   `json:"disk_gb,omitempty"`
 }
 
 // Envelope 隧道帧；ID 用于请求/响应关联，SessionID 用于把终端帧路由到会话订阅者
