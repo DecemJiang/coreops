@@ -13,7 +13,9 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"sort"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -22,6 +24,7 @@ import (
 
 	"github.com/coreops/coreops/internal/audit"
 	"github.com/coreops/coreops/internal/auth"
+	"github.com/coreops/coreops/internal/cmdb"
 	"github.com/coreops/coreops/internal/inventory"
 	"github.com/coreops/coreops/internal/rbac"
 	"github.com/coreops/coreops/internal/tunnel"
@@ -33,6 +36,8 @@ type stubHostOpsStore struct {
 	publicKeys      map[uuid.UUID]string
 	hosts           map[uuid.UUID]inventory.Host
 	accounts        map[string]inventory.HostAccount
+	accountErrs     map[string]error
+	hostAccounts    map[uuid.UUID][]inventory.HostAccount
 	grants          map[uuid.UUID][]rbac.Grant
 	created         []inventory.Host
 	createdAccounts []inventory.HostAccount
@@ -76,11 +81,23 @@ func (s *stubHostOpsStore) GetHost(_ context.Context, id uuid.UUID) (inventory.H
 
 // GetHostAccount 按主机与别名返回预置账户，不存在时返回未找到
 func (s *stubHostOpsStore) GetHostAccount(_ context.Context, hostID uuid.UUID, alias string) (inventory.HostAccount, error) {
+	if err := s.accountErrs[hostID.String()+"/"+alias]; err != nil {
+		return inventory.HostAccount{}, err
+	}
 	a, ok := s.accounts[hostID.String()+"/"+alias]
 	if !ok {
 		return inventory.HostAccount{}, inventory.ErrNotFound
 	}
 	return a, nil
+}
+
+// ListHostAccounts 返回预置账户元信息列表，未配置时返回空切片
+func (s *stubHostOpsStore) ListHostAccounts(_ context.Context, hostID uuid.UUID) ([]inventory.HostAccount, error) {
+	accounts := s.hostAccounts[hostID]
+	if accounts == nil {
+		return []inventory.HostAccount{}, nil
+	}
+	return accounts, nil
 }
 
 // ListGrantsForUser 返回预置授权
@@ -105,6 +122,7 @@ func (s *stubHostOpsStore) CreateHostWithAccount(ctx context.Context, h inventor
 
 // stubHostOpsPeer 记录收到的帧并返回预置响应或错误
 type stubHostOpsPeer struct {
+	mu          sync.Mutex
 	calls       int
 	gotEnv      tunnel.Envelope
 	lastTimeout time.Duration
@@ -114,6 +132,8 @@ type stubHostOpsPeer struct {
 
 // Request 记录请求帧、超时并返回预置结果
 func (p *stubHostOpsPeer) Request(_ context.Context, env tunnel.Envelope, timeout time.Duration) (tunnel.Envelope, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
 	p.calls++
 	p.gotEnv = env
 	p.lastTimeout = timeout
@@ -136,13 +156,17 @@ func (s *stubHostOpsPeers) Peer(nodeID uuid.UUID) (HostOpsPeer, bool) {
 
 // fakeHostOpsAuditor 内存版审计器，记录条目并可设置失败
 type fakeHostOpsAuditor struct {
-	entries []audit.Entry
-	fail    error
+	mu         sync.Mutex
+	entries    []audit.Entry
+	fail       error
+	failAction string
 }
 
-// Log 记录审计条目；设置了失败错误时直接返回
+// Log 记录审计条目；failAction 为空或匹配动作时按预置错误失败
 func (a *fakeHostOpsAuditor) Log(_ context.Context, e audit.Entry) error {
-	if a.fail != nil {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.fail != nil && (a.failAction == "" || a.failAction == e.Action) {
 		return a.fail
 	}
 	a.entries = append(a.entries, e)
@@ -197,7 +221,7 @@ func newHostOpsFixture() (uuid.UUID, *stubHostOpsStore, *stubHostOpsPeer, *fakeH
 	}
 	peers := &stubHostOpsPeers{peers: map[uuid.UUID]*stubHostOpsPeer{nodeID: peer}}
 	auditor := &fakeHostOpsAuditor{}
-	return nodeID, store, peer, auditor, NewHostOps(store, peers, auditor)
+	return nodeID, store, peer, auditor, NewHostOps(store, &stubHostOpsAssetStore{}, peers, auditor)
 }
 
 // TestHostScanRequiresGlobalInventoryManage 验证仅平台管理员或全局 inventory:manage 可通过，范围授权返回 403
@@ -776,7 +800,7 @@ func TestBatchCreateHostsIntegration(t *testing.T) {
 	adminID := insertTestUser(t, pool, true)
 	cookie := newTestSession(t, sessions, adminID)
 	mux := http.NewServeMux()
-	NewHostOps(store, HostOpsHubPeers(nil), audit.New(pool)).Register(mux, sessions)
+	NewHostOps(store, cmdb.NewStore(pool), HostOpsHubPeers(nil), audit.New(pool)).Register(mux, sessions)
 
 	key := batchTestFingerprint()
 	ciphertext := []byte{0x00, 0x01, 0xfe, 0xff, 'c', 't'}
@@ -1132,4 +1156,715 @@ func TestCollectHostInfoNodeFailure(t *testing.T) {
 	if peer.calls != callsBefore {
 		t.Fatalf("审计失败不应发帧，发帧次数从 %d 变为 %d", callsBefore, peer.calls)
 	}
+}
+
+// appliedAssetPatch 记录一次资产补丁写入
+type appliedAssetPatch struct {
+	hostID uuid.UUID
+	patch  cmdb.AssetPatch
+	actor  *uuid.UUID
+}
+
+// stubHostOpsAssetStore 内存版资产写入桩，模拟事务内审计回调与失败回滚
+type stubHostOpsAssetStore struct {
+	mu      sync.Mutex
+	applied []appliedAssetPatch
+	changed []string
+	err     error
+}
+
+// ApplyAssetPatch 模拟资产补丁与事务内审计；审计回调失败或预置错误时不记录 applied
+func (s *stubHostOpsAssetStore) ApplyAssetPatch(ctx context.Context, hostID uuid.UUID, patch cmdb.AssetPatch, actor *uuid.UUID, auditFn cmdb.AssetAuditFunc) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.err != nil {
+		return s.err
+	}
+	changed := s.changed
+	if changed == nil {
+		changed = make([]string, 0, len(patch.Int))
+		for k := range patch.Int {
+			changed = append(changed, k)
+		}
+		sort.Strings(changed)
+	}
+	if auditFn != nil {
+		if err := auditFn(ctx, nil, changed); err != nil {
+			return err
+		}
+	}
+	s.applied = append(s.applied, appliedAssetPatch{hostID: hostID, patch: patch, actor: actor})
+	return nil
+}
+
+// newBatchCollectFixture 构造含一个在线节点与默认成功采集响应的批量采集测试环境
+func newBatchCollectFixture() (uuid.UUID, *stubHostOpsStore, *stubHostOpsAssetStore, *stubHostOpsPeer, *fakeHostOpsAuditor, *HostOps) {
+	nodeID := uuid.New()
+	store := &stubHostOpsStore{
+		nodes:        []inventory.Node{{ID: nodeID, Name: "node-1"}},
+		hosts:        map[uuid.UUID]inventory.Host{},
+		accounts:     map[string]inventory.HostAccount{},
+		accountErrs:  map[string]error{},
+		hostAccounts: map[uuid.UUID][]inventory.HostAccount{},
+		grants:       map[uuid.UUID][]rbac.Grant{},
+	}
+	eight, mem, disk := 8, 8192, 100
+	peer := &stubHostOpsPeer{resp: collectOKResponse("h", "linux", &eight, &mem, &disk)}
+	peers := &stubHostOpsPeers{peers: map[uuid.UUID]*stubHostOpsPeer{nodeID: peer}}
+	assetStore := &stubHostOpsAssetStore{}
+	auditor := &fakeHostOpsAuditor{}
+	return nodeID, store, assetStore, peer, auditor, NewHostOps(store, assetStore, peers, auditor)
+}
+
+// addBatchCollectHost 预置一台已固定指纹并配置指定别名的完整主机与账户
+func addBatchCollectHost(store *stubHostOpsStore, nodeID uuid.UUID, alias, username string, ciphertext []byte) (inventory.Host, inventory.HostAccount) {
+	hostID := uuid.New()
+	host := inventory.Host{
+		ID:         hostID,
+		NodeID:     nodeID,
+		Name:       "host-" + hostID.String()[:8],
+		Address:    "192.168.80.10",
+		Port:       22,
+		OS:         "linux",
+		SSHHostKey: batchTestFingerprint(),
+	}
+	account := inventory.HostAccount{
+		HostID:               hostID,
+		Alias:                alias,
+		Username:             username,
+		AuthType:             "password",
+		CredentialCiphertext: ciphertext,
+	}
+	store.hosts[hostID] = host
+	store.accounts[hostID.String()+"/"+alias] = account
+	return host, account
+}
+
+// doBatchCollect 直接调用批量采集 handler 并注入用户，绕过需数据库的会话中间件
+func doBatchCollect(h http.HandlerFunc, user auth.User, body string) *httptest.ResponseRecorder {
+	req := httptest.NewRequest(http.MethodPost, "/api/hosts/batch-collect-info", strings.NewReader(body))
+	if user.ID != uuid.Nil {
+		req = req.WithContext(withUser(req.Context(), user))
+	}
+	rec := httptest.NewRecorder()
+	h(rec, req)
+	return rec
+}
+
+// batchCollectBody 构造批量采集请求体，account 为空时不提交该字段
+func batchCollectBody(hostIDs []string, account string) string {
+	payload := map[string]any{"host_ids": hostIDs}
+	if account != "" {
+		payload["account"] = account
+	}
+	b, _ := json.Marshal(payload)
+	return string(b)
+}
+
+// batchCollectResponseOf 断言 200 并解析批量采集响应
+func batchCollectResponseOf(t *testing.T, rec *httptest.ResponseRecorder) hostBatchCollectResponse {
+	t.Helper()
+	if rec.Code != http.StatusOK {
+		t.Fatalf("批量采集状态码 = %d, 期望 200，响应 %s", rec.Code, rec.Body.String())
+	}
+	var resp hostBatchCollectResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("解析批量采集响应失败: %v，响应 %s", err, rec.Body.String())
+	}
+	return resp
+}
+
+// TestBatchCollectHostInfoRequiresAuth 验证未登录请求返回 401 且无任何副作用
+func TestBatchCollectHostInfoRequiresAuth(t *testing.T) {
+	_, _, assetStore, peer, auditor, h := newBatchCollectFixture()
+	rec := doBatchCollect(h.batchCollectHostInfo, auth.User{}, batchCollectBody([]string{uuid.New().String()}, "root"))
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("未登录状态码 = %d, 期望 401，响应 %s", rec.Code, rec.Body.String())
+	}
+	if peer.calls != 0 {
+		t.Fatalf("未登录不应发帧，实际发帧 %d 次", peer.calls)
+	}
+	if len(auditor.entries) != 0 {
+		t.Fatalf("未登录不应写审计，实际 %d 条", len(auditor.entries))
+	}
+	if len(assetStore.applied) != 0 {
+		t.Fatalf("未登录不应写资产，实际 %d 条", len(assetStore.applied))
+	}
+}
+
+// TestBatchCollectHostInfoValidatesInput 验证空列表、超上限、非法 UUID 与重复 ID 均整体返回 400
+func TestBatchCollectHostInfoValidatesInput(t *testing.T) {
+	_, _, assetStore, peer, auditor, h := newBatchCollectFixture()
+	admin := auth.User{ID: uuid.New(), IsPlatformAdmin: true}
+	tooMany := make([]string, hostBatchCollectMaxHosts+1)
+	for i := range tooMany {
+		tooMany[i] = uuid.New().String()
+	}
+	dupID := uuid.New().String()
+	badBodies := map[string]string{
+		"空 host_ids": batchCollectBody([]string{}, ""),
+		"缺 host_ids": `{}`,
+		"超过上限":       batchCollectBody(tooMany, ""),
+		"非法 UUID":    batchCollectBody([]string{"not-a-uuid"}, ""),
+		"重复 ID":      batchCollectBody([]string{dupID, dupID}, ""),
+	}
+	for name, body := range badBodies {
+		rec := doBatchCollect(h.batchCollectHostInfo, admin, body)
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("%s 状态码 = %d, 期望 400，响应 %s", name, rec.Code, rec.Body.String())
+		}
+	}
+	if peer.calls != 0 {
+		t.Fatalf("非法请求不应发帧，实际发帧 %d 次", peer.calls)
+	}
+	if len(auditor.entries) != 0 {
+		t.Fatalf("非法请求不应写审计，实际 %d 条", len(auditor.entries))
+	}
+	if len(assetStore.applied) != 0 {
+		t.Fatalf("非法请求不应写资产，实际 %d 条", len(assetStore.applied))
+	}
+}
+
+// TestBatchCollectHostInfoPermissionPerHost 验证逐台按主机范围判定权限，越权主机不发帧不写审计
+func TestBatchCollectHostInfoPermissionPerHost(t *testing.T) {
+	nodeID, store, assetStore, peer, auditor, h := newBatchCollectFixture()
+	hostA, _ := addBatchCollectHost(store, nodeID, "root", "root", []byte("cipher-a"))
+	hostB, _ := addBatchCollectHost(store, nodeID, "root", "root", []byte("cipher-b"))
+	userID := uuid.New()
+	store.grants[userID] = []rbac.Grant{
+		newStubGrant(userID, []rbac.Action{rbac.ActionCMDBManage}, "host", []uuid.UUID{hostA.ID}),
+	}
+
+	rec := doBatchCollect(h.batchCollectHostInfo, auth.User{ID: userID},
+		batchCollectBody([]string{hostA.ID.String(), hostB.ID.String()}, "root"))
+	resp := batchCollectResponseOf(t, rec)
+	if resp.Updated != 1 || resp.Failed != 1 || len(resp.Results) != 2 {
+		t.Fatalf("汇总不符合预期: %+v，响应 %s", resp, rec.Body.String())
+	}
+	if resp.Results[0].HostID != hostA.ID.String() || resp.Results[0].Status != "updated" {
+		t.Fatalf("hostA 结果不符合预期: %+v", resp.Results[0])
+	}
+	if resp.Results[1].HostID != hostB.ID.String() || resp.Results[1].Status != "failed" ||
+		resp.Results[1].Error != "无权限" {
+		t.Fatalf("hostB 结果不符合预期: %+v", resp.Results[1])
+	}
+	if peer.calls != 1 {
+		t.Fatalf("无权限主机不应发帧，发帧次数 = %d, 期望 1", peer.calls)
+	}
+	if len(assetStore.applied) != 1 || assetStore.applied[0].hostID != hostA.ID {
+		t.Fatalf("仅 hostA 应写资产，实际 %+v", assetStore.applied)
+	}
+	if len(auditor.entries) != 2 {
+		t.Fatalf("审计条数 = %d, 期望 2", len(auditor.entries))
+	}
+	for _, entry := range auditor.entries {
+		if entry.TargetID != hostA.ID.String() {
+			t.Fatalf("越权主机不应写审计: %+v", entry)
+		}
+		if entry.Action != "cmdb.collect" && entry.Action != "cmdb.update" {
+			t.Fatalf("审计动作不符合预期: %+v", entry)
+		}
+	}
+}
+
+// TestBatchCollectHostInfoAccountResolution 验证默认单账户二次读取完整账户、多账户/无账户/显式别名与读取失败映射
+func TestBatchCollectHostInfoAccountResolution(t *testing.T) {
+	nodeID, store, assetStore, peer, auditor, h := newBatchCollectFixture()
+	admin := auth.User{ID: uuid.New(), IsPlatformAdmin: true}
+	reset := func() {
+		peer.calls = 0
+		peer.gotEnv = tunnel.Envelope{}
+		auditor.entries = nil
+		assetStore.applied = nil
+	}
+
+	// 单账户未带 account：列表仅返回元信息，必须再调用 GetHostAccount 取完整账户
+	hostSingle, fullSingle := addBatchCollectHost(store, nodeID, "ops", "deploy", []byte("cipher-ops"))
+	store.hostAccounts[hostSingle.ID] = []inventory.HostAccount{{HostID: hostSingle.ID, Alias: "ops"}}
+	resp := batchCollectResponseOf(t, doBatchCollect(h.batchCollectHostInfo, admin,
+		batchCollectBody([]string{hostSingle.ID.String()}, "")))
+	if resp.Updated != 1 || resp.Results[0].Status != "updated" {
+		t.Fatalf("单账户解析结果不符合预期: %+v", resp)
+	}
+	if peer.calls != 1 || peer.gotEnv.Type != tunnel.TypeHostCollect {
+		t.Fatalf("单账户解析应发 1 次 host_collect 帧，实际调用 %d 次类型 %q", peer.calls, peer.gotEnv.Type)
+	}
+	var payload tunnel.HostCollectRequest
+	if err := json.Unmarshal(peer.gotEnv.Payload, &payload); err != nil {
+		t.Fatalf("解析采集帧载荷失败: %v", err)
+	}
+	if payload.Username != "deploy" ||
+		payload.CiphertextB64 != base64.StdEncoding.EncodeToString(fullSingle.CredentialCiphertext) {
+		t.Fatalf("采集帧应使用 GetHostAccount 返回的完整账户: %+v", payload)
+	}
+	if len(auditor.entries) != 2 {
+		t.Fatalf("成功采集审计条数 = %d, 期望 2", len(auditor.entries))
+	}
+	var collectDetail map[string]any
+	detailJSON, _ := json.Marshal(auditor.entries[0].Detail)
+	json.Unmarshal(detailJSON, &collectDetail)
+	if auditor.entries[0].Action != "cmdb.collect" || collectDetail["account_alias"] != "ops" {
+		t.Fatalf("采集审计 detail 不符合预期: %s", detailJSON)
+	}
+
+	// GetHostAccount 读取失败映射为 读取账户失败，且不发帧、不写审计、不写资产
+	store.accountErrs[hostSingle.ID.String()+"/ops"] = errors.New("db down")
+	reset()
+	resp = batchCollectResponseOf(t, doBatchCollect(h.batchCollectHostInfo, admin,
+		batchCollectBody([]string{hostSingle.ID.String()}, "")))
+	if resp.Failed != 1 || resp.Results[0].Status != "failed" || resp.Results[0].Error != "读取账户失败" {
+		t.Fatalf("读取账户失败结果不符合预期: %+v", resp)
+	}
+	if peer.calls != 0 || len(auditor.entries) != 0 || len(assetStore.applied) != 0 {
+		t.Fatalf("读取账户失败不应发帧/写审计/写资产: peer=%d audit=%d asset=%d",
+			peer.calls, len(auditor.entries), len(assetStore.applied))
+	}
+	delete(store.accountErrs, hostSingle.ID.String()+"/ops")
+
+	// 多账户未带 account → 指定别名提示
+	hostMulti, _ := addBatchCollectHost(store, nodeID, "root", "root", []byte("cipher-multi"))
+	store.accounts[hostMulti.ID.String()+"/ops"] = inventory.HostAccount{
+		HostID: hostMulti.ID, Alias: "ops", Username: "ops", AuthType: "password",
+	}
+	store.hostAccounts[hostMulti.ID] = []inventory.HostAccount{
+		{HostID: hostMulti.ID, Alias: "root"},
+		{HostID: hostMulti.ID, Alias: "ops"},
+	}
+	reset()
+	resp = batchCollectResponseOf(t, doBatchCollect(h.batchCollectHostInfo, admin,
+		batchCollectBody([]string{hostMulti.ID.String()}, "")))
+	if resp.Failed != 1 || resp.Results[0].Error != "存在多个账户，请指定账户别名" {
+		t.Fatalf("多账户结果不符合预期: %+v", resp)
+	}
+	if peer.calls != 0 || len(auditor.entries) != 0 || len(assetStore.applied) != 0 {
+		t.Fatalf("多账户未指定不应发帧/写审计/写资产: peer=%d audit=%d asset=%d",
+			peer.calls, len(auditor.entries), len(assetStore.applied))
+	}
+
+	// 无账户 → 主机未配置账户
+	hostNoneID := uuid.New()
+	store.hosts[hostNoneID] = inventory.Host{
+		ID: hostNoneID, NodeID: nodeID, Name: "host-none", Address: "192.168.80.20",
+		Port: 22, OS: "linux", SSHHostKey: batchTestFingerprint(),
+	}
+	store.hostAccounts[hostNoneID] = []inventory.HostAccount{}
+	reset()
+	resp = batchCollectResponseOf(t, doBatchCollect(h.batchCollectHostInfo, admin,
+		batchCollectBody([]string{hostNoneID.String()}, "")))
+	if resp.Failed != 1 || resp.Results[0].Error != "主机未配置账户" {
+		t.Fatalf("无账户结果不符合预期: %+v", resp)
+	}
+	if peer.calls != 0 || len(auditor.entries) != 0 || len(assetStore.applied) != 0 {
+		t.Fatalf("无账户不应发帧/写审计/写资产: peer=%d audit=%d asset=%d",
+			peer.calls, len(auditor.entries), len(assetStore.applied))
+	}
+
+	// 显式指定存在别名 → 成功
+	hostReq, acctReq := addBatchCollectHost(store, nodeID, "ops", "deploy2", []byte("cipher-req"))
+	reset()
+	resp = batchCollectResponseOf(t, doBatchCollect(h.batchCollectHostInfo, admin,
+		batchCollectBody([]string{hostReq.ID.String()}, "ops")))
+	if resp.Updated != 1 || resp.Results[0].Status != "updated" {
+		t.Fatalf("显式别名结果不符合预期: %+v", resp)
+	}
+	if peer.calls != 1 {
+		t.Fatalf("显式别名发帧次数 = %d, 期望 1", peer.calls)
+	}
+	payload = tunnel.HostCollectRequest{}
+	if err := json.Unmarshal(peer.gotEnv.Payload, &payload); err != nil {
+		t.Fatalf("解析采集帧载荷失败: %v", err)
+	}
+	if payload.Username != acctReq.Username ||
+		payload.CiphertextB64 != base64.StdEncoding.EncodeToString(acctReq.CredentialCiphertext) {
+		t.Fatalf("显式别名帧载荷不符合预期: %+v", payload)
+	}
+
+	// 显式指定不存在别名 → 账户不存在
+	reset()
+	resp = batchCollectResponseOf(t, doBatchCollect(h.batchCollectHostInfo, admin,
+		batchCollectBody([]string{hostReq.ID.String()}, "missing")))
+	if resp.Failed != 1 || resp.Results[0].Error != "账户不存在" {
+		t.Fatalf("不存在别名结果不符合预期: %+v", resp)
+	}
+	if peer.calls != 0 || len(auditor.entries) != 0 || len(assetStore.applied) != 0 {
+		t.Fatalf("不存在别名不应发帧/写审计/写资产: peer=%d audit=%d asset=%d",
+			peer.calls, len(auditor.entries), len(assetStore.applied))
+	}
+}
+
+// TestBatchCollectHostInfoSkipsInvalidHosts 验证归档、缺指纹、节点离线与不存在主机均逐台失败且不影响正常主机
+func TestBatchCollectHostInfoSkipsInvalidHosts(t *testing.T) {
+	nodeID, store, assetStore, peer, auditor, h := newBatchCollectFixture()
+	admin := auth.User{ID: uuid.New(), IsPlatformAdmin: true}
+	archivedHost, _ := addBatchCollectHost(store, nodeID, "root", "root", []byte("cipher-archived"))
+	now := time.Now()
+	archivedHost.ArchivedAt = &now
+	store.hosts[archivedHost.ID] = archivedHost
+	noKeyHost, _ := addBatchCollectHost(store, nodeID, "root", "root", []byte("cipher-nokey"))
+	noKeyHost.SSHHostKey = ""
+	store.hosts[noKeyHost.ID] = noKeyHost
+	offlineHost, _ := addBatchCollectHost(store, uuid.New(), "root", "root", []byte("cipher-offline"))
+	goodHost, _ := addBatchCollectHost(store, nodeID, "root", "root", []byte("cipher-good"))
+	missingID := uuid.New()
+
+	ids := []string{
+		archivedHost.ID.String(),
+		noKeyHost.ID.String(),
+		offlineHost.ID.String(),
+		missingID.String(),
+		goodHost.ID.String(),
+	}
+	resp := batchCollectResponseOf(t, doBatchCollect(h.batchCollectHostInfo, admin,
+		batchCollectBody(ids, "root")))
+	if resp.Updated != 1 || resp.Failed != 4 || len(resp.Results) != len(ids) {
+		t.Fatalf("汇总不符合预期: %+v", resp)
+	}
+	wantErrs := []string{
+		"主机已归档",
+		"主机尚未固定 SSH 指纹，请先保存指纹或通过扫描创建主机",
+		"节点不在线",
+		"主机不存在",
+		"",
+	}
+	for i, id := range ids {
+		if resp.Results[i].HostID != id {
+			t.Fatalf("results[%d] host_id = %q, 期望 %q", i, resp.Results[i].HostID, id)
+		}
+		if wantErrs[i] == "" {
+			if resp.Results[i].Status != "updated" {
+				t.Fatalf("正常主机结果不符合预期: %+v", resp.Results[i])
+			}
+			continue
+		}
+		if resp.Results[i].Status != "failed" || resp.Results[i].Error != wantErrs[i] {
+			t.Fatalf("results[%d] 期望 failed/%q, 实际 %+v", i, wantErrs[i], resp.Results[i])
+		}
+	}
+	if peer.calls != 1 {
+		t.Fatalf("仅正常主机应发帧，发帧次数 = %d, 期望 1", peer.calls)
+	}
+	if len(assetStore.applied) != 1 || assetStore.applied[0].hostID != goodHost.ID {
+		t.Fatalf("仅正常主机应写资产，实际 %+v", assetStore.applied)
+	}
+	if len(auditor.entries) != 2 {
+		t.Fatalf("仅正常主机应写 2 条审计，实际 %d 条", len(auditor.entries))
+	}
+	for _, entry := range auditor.entries {
+		if entry.TargetID != goodHost.ID.String() {
+			t.Fatalf("异常主机不应写审计: %+v", entry)
+		}
+	}
+}
+
+// TestBatchCollectHostInfoSuccessWritesAssetsAndAudit 验证成功采集仅写非空数值字段、结果顺序、帧载荷与审计内容
+func TestBatchCollectHostInfoSuccessWritesAssetsAndAudit(t *testing.T) {
+	nodeID, store, assetStore, peer, auditor, h := newBatchCollectFixture()
+	admin := auth.User{ID: uuid.New(), IsPlatformAdmin: true}
+	host1, acct1 := addBatchCollectHost(store, nodeID, "root", "root", []byte("cipher-one"))
+	host1.Address = "192.168.81.1"
+	store.hosts[host1.ID] = host1
+	host2, acct2 := addBatchCollectHost(store, nodeID, "root", "root", []byte("cipher-two"))
+	host2.Address = "192.168.81.2"
+	store.hosts[host2.ID] = host2
+
+	eight, disk := 8, 200
+	peer.resp = collectOKResponse("h", "linux", &eight, nil, &disk)
+	ids := []string{host2.ID.String(), host1.ID.String()}
+	rec := doBatchCollect(h.batchCollectHostInfo, admin, batchCollectBody(ids, "root"))
+	resp := batchCollectResponseOf(t, rec)
+	if resp.Updated != 2 || resp.Failed != 0 || resp.Results == nil || len(resp.Results) != 2 {
+		t.Fatalf("汇总不符合预期: %+v", resp)
+	}
+	wantFields := []string{"cpu_cores", "disk_gb"}
+	for i, id := range ids {
+		item := resp.Results[i]
+		if item.HostID != id || item.Status != "updated" || item.Error != "" {
+			t.Fatalf("results[%d] 不符合预期: %+v", i, item)
+		}
+		if strings.Join(item.Fields, ",") != strings.Join(wantFields, ",") {
+			t.Fatalf("results[%d] fields = %v, 期望 %v", i, item.Fields, wantFields)
+		}
+	}
+	for _, forbidden := range []string{
+		base64.StdEncoding.EncodeToString(acct1.CredentialCiphertext),
+		base64.StdEncoding.EncodeToString(acct2.CredentialCiphertext),
+		"cipher-one", "cipher-two",
+	} {
+		if strings.Contains(rec.Body.String(), forbidden) {
+			t.Fatalf("响应不应包含密文 %q: %s", forbidden, rec.Body.String())
+		}
+	}
+
+	if len(assetStore.applied) != 2 {
+		t.Fatalf("资产写入次数 = %d, 期望 2", len(assetStore.applied))
+	}
+	byHost := map[uuid.UUID]appliedAssetPatch{}
+	for _, ap := range assetStore.applied {
+		byHost[ap.hostID] = ap
+		if ap.actor == nil || *ap.actor != admin.ID {
+			t.Fatalf("资产补丁 actor 不符合预期: %+v", ap.actor)
+		}
+		if ap.patch.Int["cpu_cores"] == nil || *ap.patch.Int["cpu_cores"] != 8 ||
+			ap.patch.Int["disk_gb"] == nil || *ap.patch.Int["disk_gb"] != 200 {
+			t.Fatalf("主机 %s 补丁数值不符合预期: %+v", ap.hostID, ap.patch.Int)
+		}
+		if _, ok := ap.patch.Int["mem_mb"]; ok || len(ap.patch.Int) != 2 {
+			t.Fatalf("补丁应仅含 cpu_cores 与 disk_gb: %+v", ap.patch.Int)
+		}
+		if ap.patch.Text == nil || len(ap.patch.Text) != 0 {
+			t.Fatalf("Text 应为空 map: %#v", ap.patch.Text)
+		}
+		if ap.patch.Custom == nil || len(ap.patch.Custom) != 0 {
+			t.Fatalf("Custom 应为空 map: %#v", ap.patch.Custom)
+		}
+	}
+	for _, id := range []uuid.UUID{host1.ID, host2.ID} {
+		if _, ok := byHost[id]; !ok {
+			t.Fatalf("缺少主机 %s 的资产写入", id)
+		}
+	}
+
+	// 审计：每台 cmdb.collect 与 cmdb.update 各一条，detail 不含密文
+	if len(auditor.entries) != 4 {
+		t.Fatalf("审计条数 = %d, 期望 4", len(auditor.entries))
+	}
+	auditByKey := map[string]audit.Entry{}
+	for _, entry := range auditor.entries {
+		if entry.ActorID == nil || *entry.ActorID != admin.ID {
+			t.Fatalf("审计 actor 不符合预期: %+v", entry.ActorID)
+		}
+		auditByKey[entry.TargetID+"|"+entry.Action] = entry
+		detailJSON, err := json.Marshal(entry.Detail)
+		if err != nil {
+			t.Fatalf("序列化审计 detail 失败: %v", err)
+		}
+		detailText := string(detailJSON)
+		for _, forbidden := range []string{
+			"cipher-one", "cipher-two",
+			base64.StdEncoding.EncodeToString(acct1.CredentialCiphertext),
+			base64.StdEncoding.EncodeToString(acct2.CredentialCiphertext),
+		} {
+			if strings.Contains(detailText, forbidden) {
+				t.Fatalf("审计 detail 不应包含 %q: %s", forbidden, detailText)
+			}
+		}
+	}
+	for _, id := range []string{host1.ID.String(), host2.ID.String()} {
+		collectEntry, ok := auditByKey[id+"|cmdb.collect"]
+		if !ok {
+			t.Fatalf("缺少主机 %s 的 cmdb.collect 审计", id)
+		}
+		collectJSON, _ := json.Marshal(collectEntry.Detail)
+		var collectDetail map[string]any
+		json.Unmarshal(collectJSON, &collectDetail)
+		if collectDetail["host_id"] != id || collectDetail["account_alias"] != "root" {
+			t.Fatalf("cmdb.collect detail 不符合预期: %s", collectJSON)
+		}
+		updateEntry, ok := auditByKey[id+"|cmdb.update"]
+		if !ok {
+			t.Fatalf("缺少主机 %s 的 cmdb.update 审计", id)
+		}
+		updateJSON, _ := json.Marshal(updateEntry.Detail)
+		var updateDetail struct {
+			HostID string   `json:"host_id"`
+			Fields []string `json:"fields"`
+		}
+		if err := json.Unmarshal(updateJSON, &updateDetail); err != nil {
+			t.Fatalf("解析 cmdb.update detail 失败: %v", err)
+		}
+		if updateDetail.HostID != id || strings.Join(updateDetail.Fields, ",") != "cpu_cores,disk_gb" {
+			t.Fatalf("cmdb.update detail 不符合预期: %s", updateJSON)
+		}
+	}
+
+	// 帧类型、载荷与等待超时
+	if peer.gotEnv.Type != tunnel.TypeHostCollect {
+		t.Fatalf("帧类型 = %q, 期望 %q", peer.gotEnv.Type, tunnel.TypeHostCollect)
+	}
+	var payload tunnel.HostCollectRequest
+	if err := json.Unmarshal(peer.gotEnv.Payload, &payload); err != nil {
+		t.Fatalf("解析采集帧载荷失败: %v", err)
+	}
+	var matchedHost inventory.Host
+	var matchedAcct inventory.HostAccount
+	switch payload.Address {
+	case host1.Address:
+		matchedHost, matchedAcct = host1, acct1
+	case host2.Address:
+		matchedHost, matchedAcct = host2, acct2
+	default:
+		t.Fatalf("采集帧 Address 不符合预期: %+v", payload)
+	}
+	if payload.Username != matchedAcct.Username ||
+		payload.CiphertextB64 != base64.StdEncoding.EncodeToString(matchedAcct.CredentialCiphertext) ||
+		payload.HostKeyFP != matchedHost.SSHHostKey ||
+		payload.TimeoutMS != tunnel.HostCollectTimeoutMS {
+		t.Fatalf("采集帧载荷不符合预期: %+v", payload)
+	}
+	if peer.lastTimeout != hostCollectWaitTimeout {
+		t.Fatalf("等待超时 = %v, 期望 %v", peer.lastTimeout, hostCollectWaitTimeout)
+	}
+}
+
+// TestBatchCollectHostInfoPartialFailureAndTimeout 验证部分失败保序、超时映射以及未知节点错误不透传
+func TestBatchCollectHostInfoPartialFailureAndTimeout(t *testing.T) {
+	admin := auth.User{ID: uuid.New(), IsPlatformAdmin: true}
+
+	t.Run("部分失败", func(t *testing.T) {
+		nodeA, nodeB := uuid.New(), uuid.New()
+		store := &stubHostOpsStore{
+			nodes:        []inventory.Node{{ID: nodeA, Name: "nodeA"}, {ID: nodeB, Name: "nodeB"}},
+			hosts:        map[uuid.UUID]inventory.Host{},
+			accounts:     map[string]inventory.HostAccount{},
+			accountErrs:  map[string]error{},
+			hostAccounts: map[uuid.UUID][]inventory.HostAccount{},
+			grants:       map[uuid.UUID][]rbac.Grant{},
+		}
+		eight, mem, disk := 8, 8192, 100
+		peerA := &stubHostOpsPeer{resp: tunnel.Envelope{
+			Type:    tunnel.TypeHostCollectResult,
+			Payload: json.RawMessage(`{"status":"failed","error":"主机密钥指纹不匹配"}`),
+		}}
+		peerB := &stubHostOpsPeer{resp: collectOKResponse("h", "linux", &eight, &mem, &disk)}
+		peers := &stubHostOpsPeers{peers: map[uuid.UUID]*stubHostOpsPeer{nodeA: peerA, nodeB: peerB}}
+		assetStore := &stubHostOpsAssetStore{}
+		auditor := &fakeHostOpsAuditor{}
+		h := NewHostOps(store, assetStore, peers, auditor)
+		hostA, _ := addBatchCollectHost(store, nodeA, "root", "root", []byte("cipher-a"))
+		hostB, _ := addBatchCollectHost(store, nodeB, "root", "root", []byte("cipher-b"))
+
+		resp := batchCollectResponseOf(t, doBatchCollect(h.batchCollectHostInfo, admin,
+			batchCollectBody([]string{hostA.ID.String(), hostB.ID.String()}, "root")))
+		if resp.Updated != 1 || resp.Failed != 1 || len(resp.Results) != 2 {
+			t.Fatalf("汇总不符合预期: %+v", resp)
+		}
+		if resp.Results[0].HostID != hostA.ID.String() || resp.Results[0].Status != "failed" ||
+			resp.Results[0].Error != "主机密钥指纹不匹配" {
+			t.Fatalf("results[0] 不符合预期: %+v", resp.Results[0])
+		}
+		if resp.Results[1].HostID != hostB.ID.String() || resp.Results[1].Status != "updated" {
+			t.Fatalf("results[1] 不符合预期: %+v", resp.Results[1])
+		}
+		if peerA.calls != 1 || peerB.calls != 1 {
+			t.Fatalf("节点调用次数不符合预期: peerA=%d peerB=%d", peerA.calls, peerB.calls)
+		}
+		if len(assetStore.applied) != 1 || assetStore.applied[0].hostID != hostB.ID {
+			t.Fatalf("仅 hostB 应写资产，实际 %+v", assetStore.applied)
+		}
+	})
+
+	t.Run("超时", func(t *testing.T) {
+		nodeID, store, assetStore, peer, _, h := newBatchCollectFixture()
+		host, _ := addBatchCollectHost(store, nodeID, "root", "root", []byte("cipher-timeout"))
+		peer.resp = tunnel.Envelope{}
+		peer.err = context.DeadlineExceeded
+		resp := batchCollectResponseOf(t, doBatchCollect(h.batchCollectHostInfo, admin,
+			batchCollectBody([]string{host.ID.String()}, "root")))
+		if resp.Failed != 1 || resp.Results[0].Status != "failed" || resp.Results[0].Error != "采集超时" {
+			t.Fatalf("超时结果不符合预期: %+v", resp)
+		}
+		if len(assetStore.applied) != 0 {
+			t.Fatalf("超时不应写资产，实际 %+v", assetStore.applied)
+		}
+	})
+
+	t.Run("未知节点错误不透传", func(t *testing.T) {
+		nodeID, store, assetStore, peer, auditor, h := newBatchCollectFixture()
+		host, _ := addBatchCollectHost(store, nodeID, "root", "root", []byte("cipher-unknown"))
+		peer.resp = tunnel.Envelope{
+			Type:    tunnel.TypeHostCollectResult,
+			Payload: json.RawMessage(`{"status":"failed","error":"secret-internal-detail"}`),
+		}
+		rec := doBatchCollect(h.batchCollectHostInfo, admin, batchCollectBody([]string{host.ID.String()}, "root"))
+		resp := batchCollectResponseOf(t, rec)
+		if resp.Failed != 1 || resp.Results[0].Status != "failed" || resp.Results[0].Error != "采集主机信息失败" {
+			t.Fatalf("未知错误结果不符合预期: %+v", resp)
+		}
+		if strings.Contains(rec.Body.String(), "secret-internal-detail") {
+			t.Fatalf("响应不应透传未知节点错误: %s", rec.Body.String())
+		}
+		for _, entry := range auditor.entries {
+			detailJSON, _ := json.Marshal(entry.Detail)
+			if strings.Contains(string(detailJSON), "secret-internal-detail") {
+				t.Fatalf("审计 detail 不应包含未知节点错误: %s", detailJSON)
+			}
+		}
+		if len(assetStore.applied) != 0 {
+			t.Fatalf("失败不应写资产，实际 %+v", assetStore.applied)
+		}
+	})
+}
+
+// TestBatchCollectHostInfoAuditFailClosed 验证采集审计失败中止发帧、资产事务内审计失败整笔回滚
+func TestBatchCollectHostInfoAuditFailClosed(t *testing.T) {
+	nodeID, store, assetStore, peer, _, _ := newBatchCollectFixture()
+	admin := auth.User{ID: uuid.New(), IsPlatformAdmin: true}
+	host, _ := addBatchCollectHost(store, nodeID, "root", "root", []byte("cipher-audit"))
+	peers := &stubHostOpsPeers{peers: map[uuid.UUID]*stubHostOpsPeer{nodeID: peer}}
+
+	// cmdb.collect 审计失败 → 审计失败且不发帧不写资产
+	auditorAllFail := &fakeHostOpsAuditor{fail: errors.New("down")}
+	h := NewHostOps(store, assetStore, peers, auditorAllFail)
+	resp := batchCollectResponseOf(t, doBatchCollect(h.batchCollectHostInfo, admin,
+		batchCollectBody([]string{host.ID.String()}, "root")))
+	if resp.Failed != 1 || resp.Results[0].Status != "failed" || resp.Results[0].Error != "审计失败" {
+		t.Fatalf("采集审计失败结果不符合预期: %+v", resp)
+	}
+	if peer.calls != 0 {
+		t.Fatalf("审计失败不应发帧，实际发帧 %d 次", peer.calls)
+	}
+	if len(assetStore.applied) != 0 {
+		t.Fatalf("审计失败不应写资产，实际 %d 条", len(assetStore.applied))
+	}
+
+	// cmdb.update 审计失败 → 写入资产失败且桩按事务回滚不记录 applied
+	auditorUpdateFail := &fakeHostOpsAuditor{fail: errors.New("down"), failAction: "cmdb.update"}
+	h2 := NewHostOps(store, assetStore, peers, auditorUpdateFail)
+	resp = batchCollectResponseOf(t, doBatchCollect(h2.batchCollectHostInfo, admin,
+		batchCollectBody([]string{host.ID.String()}, "root")))
+	if resp.Failed != 1 || resp.Results[0].Status != "failed" || resp.Results[0].Error != "写入资产失败" {
+		t.Fatalf("资产审计失败结果不符合预期: %+v", resp)
+	}
+	if len(assetStore.applied) != 0 {
+		t.Fatalf("资产审计失败应回滚，applied = %+v", assetStore.applied)
+	}
+	if peer.calls != 1 {
+		t.Fatalf("资产审计失败前应完成 1 次采集，实际发帧 %d 次", peer.calls)
+	}
+	if len(auditorUpdateFail.entries) != 1 || auditorUpdateFail.entries[0].Action != "cmdb.collect" {
+		t.Fatalf("应仅记录 cmdb.collect 审计: %+v", auditorUpdateFail.entries)
+	}
+}
+
+// TestBatchCollectHostInfoNoFieldsOrStoreError 验证无可写字段与资产存储报错的失败映射
+func TestBatchCollectHostInfoNoFieldsOrStoreError(t *testing.T) {
+	admin := auth.User{ID: uuid.New(), IsPlatformAdmin: true}
+
+	t.Run("无可写入字段", func(t *testing.T) {
+		nodeID, store, assetStore, peer, _, h := newBatchCollectFixture()
+		host, _ := addBatchCollectHost(store, nodeID, "root", "root", []byte("cipher-empty"))
+		peer.resp = collectOKResponse("h", "linux", nil, nil, nil)
+		resp := batchCollectResponseOf(t, doBatchCollect(h.batchCollectHostInfo, admin,
+			batchCollectBody([]string{host.ID.String()}, "root")))
+		if resp.Failed != 1 || resp.Results[0].Status != "failed" || resp.Results[0].Error != "未采集到可写入字段" {
+			t.Fatalf("无可写字段结果不符合预期: %+v", resp)
+		}
+		if len(assetStore.applied) != 0 {
+			t.Fatalf("无可写字段不应调用资产写入，实际 %+v", assetStore.applied)
+		}
+	})
+
+	t.Run("资产存储报错", func(t *testing.T) {
+		nodeID, store, assetStore, _, _, h := newBatchCollectFixture()
+		host, _ := addBatchCollectHost(store, nodeID, "root", "root", []byte("cipher-store-err"))
+		assetStore.err = errors.New("db down")
+		resp := batchCollectResponseOf(t, doBatchCollect(h.batchCollectHostInfo, admin,
+			batchCollectBody([]string{host.ID.String()}, "root")))
+		if resp.Failed != 1 || resp.Results[0].Status != "failed" || resp.Results[0].Error != "写入资产失败" {
+			t.Fatalf("资产存储报错结果不符合预期: %+v", resp)
+		}
+		if len(assetStore.applied) != 0 {
+			t.Fatalf("资产存储报错不应记录 applied，实际 %+v", assetStore.applied)
+		}
+	})
 }

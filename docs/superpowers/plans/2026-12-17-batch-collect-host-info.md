@@ -102,7 +102,7 @@
 - `TestBatchCollectHostInfoValidatesInput`：空 `host_ids`、超 100 个、非法 UUID、重复 ID → 400；断言 peer 未调用、auditor 无记录、assetStore 无 applied。
 - `TestBatchCollectHostInfoPermissionPerHost`：两主机 hostA/hostB；用户仅持 hostA 范围 `cmdb:manage`；请求两台 → 200，hostA `updated` 且 assetStore.applied 有 hostA，hostB `failed` error `无权限`，peer 只调用 1 次（仅 hostA），审计只有 hostA 的 `cmdb.collect` 与 `cmdb.update`。
 - `TestBatchCollectHostInfoAccountResolution`：构造不同主机场景：
-  - 主机单账户（`hostAccounts` 恰 1 个，别名 `ops`）且请求未带 account → 使用该账户，帧载荷 `Username` 为该账户用户名、`CiphertextB64` 等于其密文字节 base64；
+  - 主机单账户且请求未带 account → `ListHostAccounts` 仅返回元信息（`hostAccounts` 中的条目故意不带密文/用户名可只设别名 `ops`），handler 再调 `GetHostAccount(host, "ops")` 取完整账户（`accounts["hostID/ops"]` 含用户名与密文字节）；帧载荷 `Username` 为该完整账户用户名、`CiphertextB64` 等于其密文字节 base64；若 `GetHostAccount` 失败 → failed `读取账户失败`；
   - 主机多账户未带 account → failed `存在多个账户，请指定账户别名`，不发帧、无审计；
   - 主机无账户 → failed `主机未配置账户`；
   - 请求带 `account:"ops"` 且主机存在该别名（存在别名表 `accounts[host/id]`）→ 成功；带不存在的别名 → failed `账户不存在`。
@@ -129,7 +129,7 @@ Expected: FAIL（`HostOpsAssetStore`/路由/handler 未定义或 404）
   1. `GetHost`：`ErrNotFound` → failed `主机不存在`；其他错误 → `读取主机失败`。
   2. 权限：平台管理员跳过；否则 `rbac.Decide(grants, rbac.Request{UserID:user.ID, Action:rbac.ActionCMDBManage, HostID:host.ID, DomainID:*host.DomainID(若), Tags:host.Tags})`，不允许 → `无权限`。
   3. 归档 → `主机已归档`；`strings.TrimSpace(host.SSHHostKey)==""` → `主机尚未固定 SSH 指纹，请先保存指纹或通过扫描创建主机`。
-  4. 账户解析：`requestedAccount != ""` 时 `GetHostAccount`（`ErrNotFound` → `账户不存在`，其他 → `读取账户失败`），alias = requestedAccount；否则 `ListHostAccounts`（错误 → `读取账户失败`；len==0 → `主机未配置账户`；len>1 → `存在多个账户，请指定账户别名`；len==1 取之，alias=account.Alias）。
+  4. 账户解析：`requestedAccount != ""` 时 `GetHostAccount`（`ErrNotFound` → `账户不存在`，其他 → `读取账户失败`），alias = requestedAccount；否则 `ListHostAccounts`（错误 → `读取账户失败`；len==0 → `主机未配置账户`；len>1 → `存在多个账户，请指定账户别名`；len==1 取 `alias = list[0].Alias` 并再次 `GetHostAccount(ctx, host.ID, alias)` 获取含凭据密文的完整账户，`ErrNotFound` → `账户不存在`、其他错误 → `读取账户失败`）。
   5. `peers.Peer(host.NodeID)` 不在线 → `节点不在线`。
   6. 先写 `cmdb.collect` 审计（ActorID `&user.ID`、TargetType host、TargetID host.ID、detail host_id/account_alias），失败 → `审计失败`。
   7. 构造并发 `HostCollectRequest`（CiphertextB64 base64(account.CredentialCiphertext)、HostKeyFP host.SSHHostKey、TimeoutMS tunnel.HostCollectTimeoutMS），`peer.Request(ctx, env, hostCollectWaitTimeout)`：deadline/ctx deadline → `采集超时`；其他错误/反序列化失败/top-level status!=ok 按 Interfaces 文案规则；成功取 result。

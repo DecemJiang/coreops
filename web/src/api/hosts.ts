@@ -105,6 +105,21 @@ export interface CollectHostInfo {
   disk_gb?: number | null
 }
 
+/** BatchCollectHostInfoResult 单台主机批量采集结果 */
+export interface BatchCollectHostInfoResult {
+  host_id: string
+  status: "updated" | "failed"
+  error?: string
+  fields?: string[]
+}
+
+/** BatchCollectHostInfoResponse 批量采集主机信息响应，汇总成功与失败数量 */
+export interface BatchCollectHostInfoResponse {
+  updated: number
+  failed: number
+  results: BatchCollectHostInfoResult[]
+}
+
 /** 新增主机 */
 export function createHost(input: HostInput): Promise<Host> {
   return api.post<Host>("/api/hosts", input)
@@ -225,4 +240,17 @@ export function collectHostInfo(hostId: string, account: string): Promise<Collec
   return api.post<CollectHostInfo>(
     `/api/hosts/${hostId}/collect-info?account=${encodeURIComponent(account)}`,
   )
+}
+
+/** 批量采集主机信息，account 为账户别名，空白时不传该键 */
+export function batchCollectHostInfo(
+  hostIds: string[],
+  account?: string,
+): Promise<BatchCollectHostInfoResponse> {
+  const body: { host_ids: string[]; account?: string } = { host_ids: hostIds }
+  const trimmed = account?.trim()
+  if (trimmed) {
+    body.account = trimmed
+  }
+  return api.post<BatchCollectHostInfoResponse>("/api/hosts/batch-collect-info", body)
 }

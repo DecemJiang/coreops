@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"net/netip"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/google/uuid"
@@ -19,6 +20,7 @@ import (
 
 	"github.com/coreops/coreops/internal/audit"
 	"github.com/coreops/coreops/internal/auth"
+	"github.com/coreops/coreops/internal/cmdb"
 	"github.com/coreops/coreops/internal/inventory"
 	"github.com/coreops/coreops/internal/rbac"
 	"github.com/coreops/coreops/internal/tunnel"
@@ -35,6 +37,15 @@ const hostBatchRequestMaxBytes = 128 << 10
 
 // hostCollectWaitTimeout 中心等待节点采集结果的时长上限
 const hostCollectWaitTimeout = 20 * time.Second
+
+// hostBatchCollectMaxHosts 批量采集单次请求主机数量上限
+const hostBatchCollectMaxHosts = 100
+
+// hostBatchCollectConcurrency 批量采集并发 worker 数量
+const hostBatchCollectConcurrency = 8
+
+// hostBatchCollectRequestMaxBytes 批量采集请求体大小上限（64 KiB）
+const hostBatchCollectRequestMaxBytes = 64 << 10
 
 // HostOpsPeer 单个控制节点的隧道请求能力，*tunnel.Peer 直接满足
 type HostOpsPeer interface {
@@ -58,20 +69,27 @@ type HostOpsStore interface {
 	NodePublicKey(ctx context.Context, nodeID uuid.UUID) (string, error)
 	GetHost(ctx context.Context, id uuid.UUID) (inventory.Host, error)
 	GetHostAccount(ctx context.Context, hostID uuid.UUID, alias string) (inventory.HostAccount, error)
+	ListHostAccounts(ctx context.Context, hostID uuid.UUID) ([]inventory.HostAccount, error)
 	ListGrantsForUser(ctx context.Context, userID uuid.UUID) ([]rbac.Grant, error)
 	CreateHostWithAccount(ctx context.Context, h inventory.Host, a inventory.HostAccount, auditFn func(ctx context.Context, tx pgx.Tx) error) (inventory.Host, error)
 }
 
+// HostOpsAssetStore CMDB 资产写入能力，*cmdb.Store 直接满足
+type HostOpsAssetStore interface {
+	ApplyAssetPatch(ctx context.Context, hostID uuid.UUID, patch cmdb.AssetPatch, actor *uuid.UUID, auditFn cmdb.AssetAuditFunc) error
+}
+
 // HostOps 主机扫描与采集等运维接口集合
 type HostOps struct {
-	store   HostOpsStore
-	peers   HostOpsPeers
-	auditor HostOpsAuditor
+	store     HostOpsStore
+	cmdbStore HostOpsAssetStore
+	peers     HostOpsPeers
+	auditor   HostOpsAuditor
 }
 
 // NewHostOps 构造主机运维接口
-func NewHostOps(store HostOpsStore, peers HostOpsPeers, auditor HostOpsAuditor) *HostOps {
-	return &HostOps{store: store, peers: peers, auditor: auditor}
+func NewHostOps(store HostOpsStore, cmdbStore HostOpsAssetStore, peers HostOpsPeers, auditor HostOpsAuditor) *HostOps {
+	return &HostOps{store: store, cmdbStore: cmdbStore, peers: peers, auditor: auditor}
 }
 
 // hostOpsHubPeers 把 *tunnel.Hub 适配为 HostOpsPeers，避免 httpapi 直接依赖具体 Peer 指针
@@ -103,6 +121,7 @@ func (h *HostOps) Register(mux *http.ServeMux, sessions *auth.Sessions) {
 	}
 	mux.Handle("POST /api/hosts/scan", require(h.scanHosts))
 	mux.Handle("POST /api/hosts/batch", require(h.batchCreateHosts))
+	mux.Handle("POST /api/hosts/batch-collect-info", require(h.batchCollectHostInfo))
 	mux.Handle("POST /api/hosts/{id}/collect-info", require(h.collectHostInfo))
 }
 
@@ -599,4 +618,267 @@ func (h *HostOps) batchCreateHosts(w http.ResponseWriter, r *http.Request) {
 		created = append(created, createdHost)
 	}
 	writeJSON(w, http.StatusOK, hostBatchCreateResponse{Created: created, Errors: errs})
+}
+
+// hostBatchCollectRequest 批量采集请求体
+type hostBatchCollectRequest struct {
+	HostIDs []string `json:"host_ids"`
+	Account string   `json:"account"`
+}
+
+// hostBatchCollectItem 批量采集中的单台主机结果
+type hostBatchCollectItem struct {
+	HostID string   `json:"host_id"`
+	Status string   `json:"status"` // updated / failed
+	Error  string   `json:"error,omitempty"`
+	Fields []string `json:"fields,omitempty"`
+}
+
+// hostBatchCollectResponse 批量采集响应体；results 始终为数组且与请求顺序一致
+type hostBatchCollectResponse struct {
+	Updated int                    `json:"updated"`
+	Failed  int                    `json:"failed"`
+	Results []hostBatchCollectItem `json:"results"`
+}
+
+// batchCollectHostInfo 处理 POST /api/hosts/batch-collect-info：校验入参后按 8 并发逐台采集并写入资产
+func (h *HostOps) batchCollectHostInfo(w http.ResponseWriter, r *http.Request) {
+	user, ok := UserFrom(r.Context())
+	if !ok {
+		http.Error(w, "unauthorized", http.StatusUnauthorized)
+		return
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, hostBatchCollectRequestMaxBytes)
+	var req hostBatchCollectRequest
+	if !decodeJSON(w, r, &req) {
+		return
+	}
+	if len(req.HostIDs) == 0 || len(req.HostIDs) > hostBatchCollectMaxHosts {
+		http.Error(w, "invalid host_ids", http.StatusBadRequest)
+		return
+	}
+	hostIDs := make([]uuid.UUID, 0, len(req.HostIDs))
+	seen := make(map[uuid.UUID]struct{}, len(req.HostIDs))
+	for _, raw := range req.HostIDs {
+		id, err := uuid.Parse(strings.TrimSpace(raw))
+		if err != nil {
+			http.Error(w, "invalid host_ids", http.StatusBadRequest)
+			return
+		}
+		if _, dup := seen[id]; dup {
+			http.Error(w, "invalid host_ids", http.StatusBadRequest)
+			return
+		}
+		seen[id] = struct{}{}
+		hostIDs = append(hostIDs, id)
+	}
+	account := strings.TrimSpace(req.Account)
+
+	// 非平台管理员一次性读取授权列表，后续逐台按主机范围判定
+	var grants []rbac.Grant
+	if !user.IsPlatformAdmin {
+		var err error
+		grants, err = h.store.ListGrantsForUser(r.Context(), user.ID)
+		if err != nil {
+			http.Error(w, "internal server error", http.StatusInternalServerError)
+			return
+		}
+	}
+
+	results := make([]hostBatchCollectItem, len(hostIDs))
+	workers := hostBatchCollectConcurrency
+	if len(hostIDs) < workers {
+		workers = len(hostIDs)
+	}
+	jobs := make(chan int)
+	var wg sync.WaitGroup
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for idx := range jobs {
+				results[idx] = h.collectAndUpdateHost(r.Context(), user, grants, hostIDs[idx], account)
+			}
+		}()
+	}
+	for i := range hostIDs {
+		jobs <- i
+	}
+	close(jobs)
+	wg.Wait()
+
+	updated := 0
+	for _, item := range results {
+		if item.Status == "updated" {
+			updated++
+		}
+	}
+	writeJSON(w, http.StatusOK, hostBatchCollectResponse{
+		Updated: updated,
+		Failed:  len(results) - updated,
+		Results: results,
+	})
+}
+
+// collectAndUpdateHost 对单台主机完成权限判定、账户解析、采集审计、发帧采集与资产写入
+func (h *HostOps) collectAndUpdateHost(ctx context.Context, user auth.User, grants []rbac.Grant, hostID uuid.UUID, requestedAccount string) hostBatchCollectItem {
+	item := hostBatchCollectItem{HostID: hostID.String(), Status: "failed"}
+	fail := func(msg string) hostBatchCollectItem {
+		item.Error = msg
+		return item
+	}
+
+	host, err := h.store.GetHost(ctx, hostID)
+	if err != nil {
+		if errors.Is(err, inventory.ErrNotFound) {
+			return fail("主机不存在")
+		}
+		return fail("读取主机失败")
+	}
+	if !user.IsPlatformAdmin {
+		req := rbac.Request{
+			UserID: user.ID,
+			Action: rbac.ActionCMDBManage,
+			HostID: host.ID,
+			Tags:   host.Tags,
+		}
+		if host.DomainID != nil {
+			req.DomainID = *host.DomainID
+		}
+		if !rbac.Decide(grants, req).Allowed {
+			return fail("无权限")
+		}
+	}
+	if host.ArchivedAt != nil {
+		return fail("主机已归档")
+	}
+	if strings.TrimSpace(host.SSHHostKey) == "" {
+		return fail("主机尚未固定 SSH 指纹，请先保存指纹或通过扫描创建主机")
+	}
+
+	// 未指定别名时仅能用列表接口取元信息，长度唯一时需再次读取含凭据密文的完整账户
+	var account inventory.HostAccount
+	alias := requestedAccount
+	if alias != "" {
+		account, err = h.store.GetHostAccount(ctx, host.ID, alias)
+		if err != nil {
+			if errors.Is(err, inventory.ErrNotFound) {
+				return fail("账户不存在")
+			}
+			return fail("读取账户失败")
+		}
+	} else {
+		accounts, err := h.store.ListHostAccounts(ctx, host.ID)
+		if err != nil {
+			return fail("读取账户失败")
+		}
+		if len(accounts) == 0 {
+			return fail("主机未配置账户")
+		}
+		if len(accounts) > 1 {
+			return fail("存在多个账户，请指定账户别名")
+		}
+		alias = accounts[0].Alias
+		account, err = h.store.GetHostAccount(ctx, host.ID, alias)
+		if err != nil {
+			if errors.Is(err, inventory.ErrNotFound) {
+				return fail("账户不存在")
+			}
+			return fail("读取账户失败")
+		}
+	}
+
+	peer, ok := h.peers.Peer(host.NodeID)
+	if !ok || peer == nil {
+		return fail("节点不在线")
+	}
+
+	// 先写审计后发帧：审计失败直接中止；detail 不含凭据密文与采集输出
+	if err := h.auditor.Log(ctx, audit.Entry{
+		ActorID:    &user.ID,
+		Action:     "cmdb.collect",
+		TargetType: "host",
+		TargetID:   host.ID.String(),
+		Detail: map[string]any{
+			"host_id":       host.ID.String(),
+			"account_alias": alias,
+		},
+	}); err != nil {
+		return fail("审计失败")
+	}
+
+	payload, err := json.Marshal(tunnel.HostCollectRequest{
+		Address:       host.Address,
+		Port:          host.Port,
+		Username:      account.Username,
+		CiphertextB64: base64.StdEncoding.EncodeToString(account.CredentialCiphertext),
+		HostKeyFP:     host.SSHHostKey,
+		TimeoutMS:     tunnel.HostCollectTimeoutMS,
+	})
+	if err != nil {
+		return fail("节点返回错误")
+	}
+	resp, err := peer.Request(ctx, tunnel.Envelope{Type: tunnel.TypeHostCollect, Payload: payload}, hostCollectWaitTimeout)
+	if err != nil {
+		if errors.Is(err, context.DeadlineExceeded) || errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			return fail("采集超时")
+		}
+		return fail("节点返回错误")
+	}
+	var result tunnel.HostCollectResult
+	if err := json.Unmarshal(resp.Payload, &result); err != nil {
+		return fail("节点返回错误")
+	}
+	if result.Status != "ok" {
+		msg := "采集主机信息失败"
+		if _, safe := hostCollectSafeErrors[result.Error]; safe {
+			msg = result.Error
+		}
+		return fail(msg)
+	}
+
+	// 只写非空的三个数值字段，其余资产字段保持不变
+	patch := cmdb.AssetPatch{
+		Text:   map[string]string{},
+		Int:    map[string]*int{},
+		Custom: map[string]any{},
+	}
+	if result.CPUCores != nil {
+		patch.Int["cpu_cores"] = result.CPUCores
+	}
+	if result.MemMB != nil {
+		patch.Int["mem_mb"] = result.MemMB
+	}
+	if result.DiskGB != nil {
+		patch.Int["disk_gb"] = result.DiskGB
+	}
+	if len(patch.Int) == 0 {
+		return fail("未采集到可写入字段")
+	}
+
+	changed := []string{}
+	if err := h.cmdbStore.ApplyAssetPatch(ctx, host.ID, patch, &user.ID, func(ctx context.Context, tx pgx.Tx, changedFields []string) error {
+		if changedFields == nil {
+			changedFields = []string{}
+		}
+		if err := h.auditor.LogTx(ctx, tx, audit.Entry{
+			ActorID:    &user.ID,
+			Action:     "cmdb.update",
+			TargetType: "host",
+			TargetID:   host.ID.String(),
+			Detail: map[string]any{
+				"host_id": host.ID.String(),
+				"fields":  changedFields,
+			},
+		}); err != nil {
+			return err
+		}
+		changed = changedFields
+		return nil
+	}); err != nil {
+		return fail("写入资产失败")
+	}
+	item.Status = "updated"
+	item.Fields = changed
+	return item
 }
