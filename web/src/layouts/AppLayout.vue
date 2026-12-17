@@ -1,7 +1,7 @@
 <!-- 文件名: AppLayout.vue 描述: 主框架，顶部展示当前用户并提供登出 作者: 江超欢 创建日期: 2026-12-11 -->
 <script setup lang="ts">
 import { onMounted, ref } from "vue"
-import { useRouter } from "vue-router"
+import { useRoute, useRouter } from "vue-router"
 
 import { api } from "../api/client"
 
@@ -12,6 +12,7 @@ interface MeResponse {
   is_platform_admin?: boolean
 }
 
+const route = useRoute()
 const router = useRouter()
 const me = ref<MeResponse | null>(null)
 
@@ -35,7 +36,12 @@ async function logout() {
     <el-header class="header">
       <span class="title">CoreOps</span>
       <nav class="nav">
-        <router-link to="/hosts">主机</router-link>
+        <details class="nav-cmdb">
+          <summary :class="{ active: route.path.startsWith('/hosts') }">CMDB</summary>
+          <div class="submenu">
+            <router-link to="/hosts">主机管理</router-link>
+          </div>
+        </details>
         <router-link to="/sites">站点管理</router-link>
         <router-link to="/sessions">会话录像</router-link>
         <router-link to="/tasks">批量任务</router-link>
@@ -76,13 +82,40 @@ async function logout() {
   flex: 1;
   margin-left: 32px;
 }
-.nav a {
+.nav a,
+.nav-cmdb summary {
   color: var(--el-text-color-regular);
   text-decoration: none;
+  cursor: pointer;
 }
-.nav a.router-link-active {
+.nav a.router-link-active,
+.nav-cmdb summary.active {
   color: var(--el-color-primary);
   font-weight: 600;
+}
+.nav-cmdb {
+  position: relative;
+}
+.nav-cmdb summary {
+  list-style: none;
+}
+.nav-cmdb summary::-webkit-details-marker {
+  display: none;
+}
+.nav-cmdb .submenu {
+  position: absolute;
+  top: 100%;
+  left: 0;
+  z-index: 10;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 120px;
+  padding: 8px 12px;
+  background: var(--el-bg-color);
+  border: 1px solid var(--el-border-color-light);
+  border-radius: 4px;
+  box-shadow: var(--el-box-shadow-light);
 }
 .user {
   display: flex;

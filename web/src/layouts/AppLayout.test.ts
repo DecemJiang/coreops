@@ -8,6 +8,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 
 vi.mock("vue-router", () => ({
   useRouter: () => ({ push: vi.fn() }),
+  useRoute: () => ({ path: "/hosts" }),
 }))
 
 vi.mock("../api/client", async (importOriginal) => {
@@ -44,6 +45,28 @@ afterEach(() => {
 })
 
 describe("AppLayout", () => {
+  it("renders CMDB menu with host management submenu", async () => {
+    vi.mocked(api.get).mockResolvedValue({
+      id: "u-3",
+      username: "bob",
+      display_name: "Bob",
+      is_platform_admin: false,
+    })
+    const wrapper = mount(AppLayout, {
+      global: {
+        plugins: [ElementPlus],
+        stubs: {
+          "router-link": RouterLinkStub,
+          "router-view": true,
+        },
+      },
+    })
+    await flushPromises()
+
+    expect(wrapper.find(".nav-cmdb summary").text()).toBe("CMDB")
+    expect(wrapper.find('.nav-cmdb a[href="/hosts"]').text()).toBe("主机管理")
+  })
+
   it("renders admin link for platform admin", async () => {
     vi.mocked(api.get).mockResolvedValue({
       id: "u-1",
