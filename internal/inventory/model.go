@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 
 	"github.com/coreops/coreops/internal/rbac"
 )
@@ -139,8 +140,12 @@ type Store interface {
 	PinHostKey(ctx context.Context, id uuid.UUID, fingerprint string) error
 	// UpsertHostAccount 写入或覆盖主机账户
 	UpsertHostAccount(ctx context.Context, a HostAccount) error
+	// GetHostAccount 按别名查询主机账户，返回含凭据密文，调用方不得记录密文
+	GetHostAccount(ctx context.Context, hostID uuid.UUID, alias string) (HostAccount, error)
 	// ListHostAccounts 列出主机账户；不返回凭据密文以外的敏感字段
 	ListHostAccounts(ctx context.Context, hostID uuid.UUID) ([]HostAccount, error)
+	// CreateHostWithAccount 在同一事务内创建主机（含 SSH 主机密钥）与账户，调用 auditFn 后提交；任一步失败回滚
+	CreateHostWithAccount(ctx context.Context, h Host, a HostAccount, auditFn func(ctx context.Context, tx pgx.Tx) error) (Host, error)
 	// ListDomains 列出全部业务域
 	ListDomains(ctx context.Context) ([]Domain, error)
 	// CreateDomain 创建业务域，siteID 可为空

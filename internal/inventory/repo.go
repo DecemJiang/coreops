@@ -452,6 +452,52 @@ func (s *PGStore) GetHostAccount(ctx context.Context, hostID uuid.UUID, alias st
 	return a, nil
 }
 
+// CreateHostWithAccount 在同一事务内创建主机（含 SSH 主机密钥）与账户，调用 auditFn 后提交；任一步失败回滚
+func (s *PGStore) CreateHostWithAccount(ctx context.Context, h Host, a HostAccount, auditFn func(ctx context.Context, tx pgx.Tx) error) (Host, error) {
+	tags, err := encodeTags(h.Tags)
+	if err != nil {
+		return Host{}, err
+	}
+	id := h.ID
+	if id == uuid.Nil {
+		id = uuid.New()
+	}
+	a.HostID = id
+
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return Host{}, fmt.Errorf("开启创建主机事务: %w", err)
+	}
+	defer tx.Rollback(ctx) // 已提交时为空操作
+
+	row := tx.QueryRow(ctx,
+		`insert into hosts (id, node_id, name, address, port, os, domain_id, tags, ssh_host_key)
+		 values ($1, $2, $3, $4, $5, $6, $7, $8::jsonb, $9)
+		 returning `+hostColumns,
+		id, h.NodeID, h.Name, h.Address, h.Port, h.OS, h.DomainID, tags, h.SSHHostKey,
+	)
+	host, err := scanHost(row)
+	if err != nil {
+		return Host{}, mapErr("创建主机", err)
+	}
+	if _, err := tx.Exec(ctx,
+		`insert into host_accounts (host_id, alias, username, auth_type, credential_ciphertext)
+		 values ($1, $2, $3, $4, $5)`,
+		a.HostID, a.Alias, a.Username, a.AuthType, a.CredentialCiphertext,
+	); err != nil {
+		return Host{}, mapErr("写入主机账户", err)
+	}
+	if auditFn != nil {
+		if err := auditFn(ctx, tx); err != nil {
+			return Host{}, err
+		}
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return Host{}, fmt.Errorf("提交创建主机事务: %w", err)
+	}
+	return host, nil
+}
+
 // ListHostAccounts 列出主机账户
 func (s *PGStore) ListHostAccounts(ctx context.Context, hostID uuid.UUID) ([]HostAccount, error) {
 	rows, err := s.pool.Query(ctx,

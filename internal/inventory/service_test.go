@@ -13,6 +13,7 @@ import (
 	"testing"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 
 	"github.com/coreops/coreops/internal/db"
 	"github.com/coreops/coreops/internal/rbac"
@@ -101,6 +102,16 @@ func (s *stubStore) UpsertHostAccount(context.Context, HostAccount) error { retu
 // ListHostAccounts 返回空账户列表
 func (s *stubStore) ListHostAccounts(context.Context, uuid.UUID) ([]HostAccount, error) {
 	return nil, nil
+}
+
+// GetHostAccount 桩实现固定返回未找到
+func (s *stubStore) GetHostAccount(context.Context, uuid.UUID, string) (HostAccount, error) {
+	return HostAccount{}, ErrNotFound
+}
+
+// CreateHostWithAccount 桩实现直接返回主机，不调用 auditFn
+func (s *stubStore) CreateHostWithAccount(_ context.Context, h Host, _ HostAccount, _ func(ctx context.Context, tx pgx.Tx) error) (Host, error) {
+	return h, nil
 }
 
 // ListDomains 返回空业务域列表

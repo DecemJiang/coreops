@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/coreops/coreops/internal/audit"
@@ -102,6 +103,16 @@ func (stubInventoryStore) UpsertHostAccount(context.Context, inventory.HostAccou
 // ListHostAccounts 返回空列表
 func (stubInventoryStore) ListHostAccounts(context.Context, uuid.UUID) ([]inventory.HostAccount, error) {
 	return nil, nil
+}
+
+// GetHostAccount 返回未找到
+func (stubInventoryStore) GetHostAccount(context.Context, uuid.UUID, string) (inventory.HostAccount, error) {
+	return inventory.HostAccount{}, inventory.ErrNotFound
+}
+
+// CreateHostWithAccount 返回主机，不调用 auditFn
+func (stubInventoryStore) CreateHostWithAccount(_ context.Context, h inventory.Host, _ inventory.HostAccount, _ func(ctx context.Context, tx pgx.Tx) error) (inventory.Host, error) {
+	return h, nil
 }
 
 // ListDomains 返回空列表
