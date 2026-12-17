@@ -140,6 +140,12 @@ PUT /api/hosts/{id}/accounts/web
 - 主机归档：`DELETE /api/hosts/{id}` 写 `archived_at` 并保留会话历史（审计沿用 `host.delete`，detail 含 `archived:true`）；`?include_archived=1` 可查已归档主机，`POST /api/hosts/{id}/restore` 恢复。已归档主机不可开终端、执行任务、写账户或写资产（资产写入返回 409）。
 - CSV 导入：在原有表头外可选 `idc,rack,purpose,owner,env,cpu_cores,mem_mb,disk_gb,asset_no,ssh_host_key` 列（支持中文别名，如机房、机柜、负责人、环境、资产编号、主机密钥指纹）；资产列导入写资产历史，`ssh_host_key` 须为 `SHA256:<43 位 base64>`（空值保留原指纹），导入不清除归档标记且指纹不写入资产历史。
 - 自定义字段目前只存储与展示，不参与检索。
+- 导航：顶部主菜单“CMDB → 主机管理”进入主机列表（路由仍为 `/hosts`，其余主机相关路由不变）。
+- 节点公钥：`GET /api/nodes/{id}/public-key` 返回 `{"pem":"..."}`，要求平台管理员或全局 `inventory:manage`；节点不存在或未注册公钥返回 404。
+- IP 范围扫描：`POST /api/hosts/scan`，请求体 `{node_id,range,port,username,ciphertext_b64}`；权限为平台管理员或全局 `inventory:manage`（范围授权返回 403）。范围仅支持 IPv4，格式支持单 IP、`a.b.c.d-e`（末段简写）、`a.b.c.d-x.y.z.w`（闭区间）与 CIDR（`/31`、`/32` 原样展开，其余排除网络与广播地址），展开后须为 1–1024 个地址，格式非法或超限返回 400。节点不存在 404、不在线 503；节点按单目标 3 秒、并发 32 执行 SSH 认证探测（仅密码认证、不执行远端命令），整体 90 秒截止，中心等待上限 120 秒（超时 504），节点整体错误映射为 502。响应 `{"results":[{"address","ok","ssh_host_key","error"}]}`，成功项带 `SHA256:...` 指纹，失败项只返回通用中文原因；不持久化扫描历史。写审计 `host.scan`（detail：`node_id`、`range`、`port`、`targets` 数量，不含用户名与凭据），审计失败中止。
+- 批量创建：`POST /api/hosts/batch`，请求体 `{node_id,port,username,auth_type,ciphertext_b64,hosts:[{address,ssh_host_key}]}`；权限同扫描。`auth_type` 仅支持 `password`，`hosts` 须为 1–1024 项、地址仅 IPv4 且请求内不重复，`ssh_host_key` 须匹配 `SHA256:<43 位 base64>`，非法返回 400；节点不存在返回 404，不要求节点在线。主机名取地址、OS 取 `linux`、账户别名取用户名，凭据密文原样写入账户。逐台独立事务创建主机与账户，并同事务写 `host.create`、`host_account.create` 审计（detail 不含密文）；响应 `{"created":[...],"errors":[{"address","error"}]}`（200），单台失败不影响其他地址，同一 `(node_id,address,port)` 已存在时该地址报“主机已存在”。
+- 主机信息采集：`POST /api/hosts/{id}/collect-info?account=<别名>`，按主机范围要求 `cmdb:manage`（或平台管理员）。已归档主机或主机尚未固定 `ssh_host_key` 返回 409，账户不存在 404，节点不在线 503，节点失败映射为 502，中心等待 20 秒超时 504（节点采集超时 15 秒，不做 TOFU）。先写审计 `cmdb.collect`（detail：`host_id`、`account_alias`，不含输出与凭据），审计失败中止。响应 `{hostname,os,cpu_cores,mem_mb,disk_gb}`：CPU 为核数、内存按 `MemTotal` 换算 MiB 四舍五入、磁盘按根分区 `df -Pk /` 总容量换算 GiB 四舍五入，缺失字段为 `null`；结果仅回填主机详情资产编辑表单，由人工保存走现有 `PUT /api/hosts/{id}/assets`，不自动写回主机名/OS。
+- 凭据安全：密码仅在浏览器内存中用节点公钥按 RSA-OAEP-SHA256 加密后以 `ciphertext_b64` 提交，由目标节点解密使用；中心不存明文，也不将密码明文写入日志或审计，审计 detail 与失败响应不回显密文或凭据。
 
 ### 控制节点升级
 
