@@ -257,6 +257,11 @@ func (a *Agent) session(ctx context.Context) (registered bool, err error) {
 			go a.handleHostScan(func(env tunnel.Envelope) error { return a.send(conn, env) }, env)
 			continue
 		}
+		if env.Type == tunnel.TypeHostCollect {
+			// 采集需 SSH 连接与脚本执行，放独立协程避免阻塞心跳与其他帧处理
+			go a.handleHostCollect(func(env tunnel.Envelope) error { return a.send(conn, env) }, env)
+			continue
+		}
 		if env.Type == tunnel.TypeRecordingAck {
 			a.handleRecordingAck(env.ID)
 			continue
