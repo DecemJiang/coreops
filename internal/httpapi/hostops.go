@@ -33,6 +33,9 @@ const hostScanWaitTimeout = 120 * time.Second
 // hostBatchRequestMaxBytes 批量创建主机请求体大小上限（128 KiB）
 const hostBatchRequestMaxBytes = 128 << 10
 
+// hostCollectWaitTimeout 中心等待节点采集结果的时长上限
+const hostCollectWaitTimeout = 20 * time.Second
+
 // HostOpsPeer 单个控制节点的隧道请求能力，*tunnel.Peer 直接满足
 type HostOpsPeer interface {
 	Request(ctx context.Context, env tunnel.Envelope, timeout time.Duration) (tunnel.Envelope, error)
@@ -99,6 +102,7 @@ func (h *HostOps) Register(mux *http.ServeMux, sessions *auth.Sessions) {
 	}
 	mux.Handle("POST /api/hosts/scan", require(h.scanHosts))
 	mux.Handle("POST /api/hosts/batch", require(h.batchCreateHosts))
+	mux.Handle("POST /api/hosts/{id}/collect-info", require(h.collectHostInfo))
 }
 
 // requireGlobal 校验当前用户对动作的全局授权；判定请求无资源上下文，因此范围授权不通过
@@ -121,6 +125,157 @@ func (h *HostOps) requireGlobal(w http.ResponseWriter, r *http.Request, action r
 		return auth.User{}, false
 	}
 	return user, true
+}
+
+// requireHostCMDBManage 校验当前用户对主机的 cmdb:manage 授权；平台管理员短路，否则按主机范围判定
+func (h *HostOps) requireHostCMDBManage(w http.ResponseWriter, r *http.Request, host inventory.Host) (auth.User, bool) {
+	user, ok := UserFrom(r.Context())
+	if !ok {
+		http.Error(w, "unauthorized", http.StatusUnauthorized)
+		return auth.User{}, false
+	}
+	if user.IsPlatformAdmin {
+		return user, true
+	}
+	grants, err := h.store.ListGrantsForUser(r.Context(), user.ID)
+	if err != nil {
+		http.Error(w, "internal server error", http.StatusInternalServerError)
+		return auth.User{}, false
+	}
+	req := rbac.Request{
+		UserID: user.ID,
+		Action: rbac.ActionCMDBManage,
+		HostID: host.ID,
+		Tags:   host.Tags,
+	}
+	if host.DomainID != nil {
+		req.DomainID = *host.DomainID
+	}
+	if !rbac.Decide(grants, req).Allowed {
+		http.Error(w, "forbidden", http.StatusForbidden)
+		return auth.User{}, false
+	}
+	return user, true
+}
+
+// hostCollectSafeErrors 节点采集失败的固定安全文案白名单，避免透传可能含敏感信息的任意错误
+var hostCollectSafeErrors = map[string]struct{}{
+	"采集载荷非法":      {},
+	"采集参数不完整":     {},
+	"凭据密文非法":      {},
+	"凭据解密失败":      {},
+	"主机密钥指纹不匹配":   {},
+	"采集超时":        {},
+	"连接主机失败":      {},
+	"创建 SSH 会话失败": {},
+	"采集失败":        {},
+	"未采集到主机信息":    {},
+	"编码采集结果失败":    {},
+}
+
+// hostCollectResponse 采集响应体：五字段固定输出，缺失字段为 null
+type hostCollectResponse struct {
+	Hostname string `json:"hostname"`
+	OS       string `json:"os"`
+	CPUCores *int   `json:"cpu_cores"`
+	MemMB    *int   `json:"mem_mb"`
+	DiskGB   *int   `json:"disk_gb"`
+}
+
+// collectHostInfo 处理 POST /api/hosts/{id}/collect-info：校验主机范围权限与指纹后先写审计再发 host_collect 帧
+func (h *HostOps) collectHostInfo(w http.ResponseWriter, r *http.Request) {
+	id, ok := pathUUID(w, r)
+	if !ok {
+		return
+	}
+	host, err := h.store.GetHost(r.Context(), id)
+	if err != nil {
+		writeInventoryErr(w, err)
+		return
+	}
+	if _, ok := h.requireHostCMDBManage(w, r, host); !ok {
+		return
+	}
+	if host.ArchivedAt != nil {
+		writeInventoryErr(w, inventory.ErrHostArchived)
+		return
+	}
+	alias := strings.TrimSpace(r.URL.Query().Get("account"))
+	if alias == "" {
+		http.Error(w, "invalid account", http.StatusBadRequest)
+		return
+	}
+	account, err := h.store.GetHostAccount(r.Context(), host.ID, alias)
+	if err != nil {
+		writeInventoryErr(w, err)
+		return
+	}
+	if strings.TrimSpace(host.SSHHostKey) == "" {
+		http.Error(w, "主机尚未固定 SSH 指纹，请先保存指纹或通过扫描创建主机", http.StatusConflict)
+		return
+	}
+	peer, ok := h.peers.Peer(host.NodeID)
+	if !ok || peer == nil {
+		http.Error(w, "节点不在线", http.StatusServiceUnavailable)
+		return
+	}
+
+	// 先写审计后发帧：审计失败直接中止；detail 不含凭据密文与采集输出
+	if err := h.auditor.Log(r.Context(), audit.Entry{
+		ActorID:    auditActor(r),
+		Action:     "cmdb.collect",
+		TargetType: "host",
+		TargetID:   host.ID.String(),
+		Detail: map[string]any{
+			"host_id":       host.ID.String(),
+			"account_alias": alias,
+		},
+	}); err != nil {
+		http.Error(w, "internal server error", http.StatusInternalServerError)
+		return
+	}
+
+	payload, err := json.Marshal(tunnel.HostCollectRequest{
+		Address:       host.Address,
+		Port:          host.Port,
+		Username:      account.Username,
+		CiphertextB64: base64.StdEncoding.EncodeToString(account.CredentialCiphertext),
+		HostKeyFP:     host.SSHHostKey,
+		TimeoutMS:     tunnel.HostCollectTimeoutMS,
+	})
+	if err != nil {
+		http.Error(w, "internal server error", http.StatusInternalServerError)
+		return
+	}
+	resp, err := peer.Request(r.Context(), tunnel.Envelope{Type: tunnel.TypeHostCollect, Payload: payload}, hostCollectWaitTimeout)
+	if err != nil {
+		if errors.Is(err, context.DeadlineExceeded) || errors.Is(r.Context().Err(), context.DeadlineExceeded) {
+			http.Error(w, "采集超时", http.StatusGatewayTimeout)
+			return
+		}
+		http.Error(w, "节点返回错误", http.StatusBadGateway)
+		return
+	}
+	var result tunnel.HostCollectResult
+	if err := json.Unmarshal(resp.Payload, &result); err != nil {
+		http.Error(w, "节点返回错误", http.StatusBadGateway)
+		return
+	}
+	if result.Status != "ok" {
+		msg := "节点返回错误"
+		if _, safe := hostCollectSafeErrors[result.Error]; safe {
+			msg = result.Error
+		}
+		http.Error(w, msg, http.StatusBadGateway)
+		return
+	}
+	writeJSON(w, http.StatusOK, hostCollectResponse{
+		Hostname: result.Hostname,
+		OS:       result.OS,
+		CPUCores: result.CPUCores,
+		MemMB:    result.MemMB,
+		DiskGB:   result.DiskGB,
+	})
 }
 
 // hostScanRequest 扫描请求体：凭据只接受浏览器加密后的密文

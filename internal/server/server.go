@@ -123,6 +123,8 @@ func New(cfg config.Config, deps Deps) (*http.Server, error) {
 		recStorage := recording.NewLocalStorage(cfg.DataDir)
 		hub.Recordings = recording.NewUploadSink(deps.Pool, recStorage, filepath.Join(cfg.DataDir, "rec-tmp"))
 		httpapi.NewNodeGateway(hub, registry).Register(mux)
+		// 主机扫描、批量创建与信息采集：扫描与批量要求全局 inventory:manage，采集按主机范围 cmdb:manage
+		httpapi.NewHostOps(invStore, httpapi.HostOpsHubPeers(hub), auditor).Register(mux, sessions)
 		// 节点升级包：平台管理员上传/列表，节点凭 mTLS 客户端证书下载
 		pkgStore := nodepkg.NewStore(deps.Pool, cfg.NodePackageDir)
 		httpapi.NewNodePackages(pkgStore, registry, auditor).Register(mux, sessions)

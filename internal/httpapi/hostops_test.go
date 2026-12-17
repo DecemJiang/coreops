@@ -801,3 +801,292 @@ func TestBatchCreateHostsIntegration(t *testing.T) {
 		t.Fatal("审计详情不应包含凭据密文")
 	}
 }
+
+// doHostOps 直接调用带路径 id 的主机运维 handler 并注入用户，绕过需数据库的会话中间件
+func doHostOps(h http.HandlerFunc, user auth.User, hostID, account string) *httptest.ResponseRecorder {
+	target := "/api/hosts/" + hostID + "/collect-info"
+	if account != "" {
+		target += "?account=" + account
+	}
+	req := httptest.NewRequest(http.MethodPost, target, nil)
+	req.SetPathValue("id", hostID)
+	if user.ID != uuid.Nil {
+		req = req.WithContext(withUser(req.Context(), user))
+	}
+	rec := httptest.NewRecorder()
+	h(rec, req)
+	return rec
+}
+
+// addCollectHost 在夹具 store 中预置一台已固定指纹的主机与 root 账户
+func addCollectHost(store *stubHostOpsStore, nodeID uuid.UUID) (inventory.Host, inventory.HostAccount) {
+	hostID := uuid.New()
+	host := inventory.Host{
+		ID:         hostID,
+		NodeID:     nodeID,
+		Name:       "web-01",
+		Address:    "192.168.70.10",
+		Port:       2222,
+		OS:         "linux",
+		SSHHostKey: batchTestFingerprint(),
+	}
+	account := inventory.HostAccount{
+		HostID:               hostID,
+		Alias:                "root",
+		Username:             "root",
+		AuthType:             "password",
+		CredentialCiphertext: []byte("stored-cipher-secret"),
+	}
+	store.hosts[hostID] = host
+	store.accounts[hostID.String()+"/root"] = account
+	return host, account
+}
+
+// collectOKResponse 构造节点返回的采集成功帧
+func collectOKResponse(hostname, osName string, cpu, mem, disk *int) tunnel.Envelope {
+	payload, _ := json.Marshal(tunnel.HostCollectResult{
+		Status:   "ok",
+		Hostname: hostname,
+		OS:       osName,
+		CPUCores: cpu,
+		MemMB:    mem,
+		DiskGB:   disk,
+	})
+	return tunnel.Envelope{Type: tunnel.TypeHostCollectResult, Payload: payload}
+}
+
+// TestCollectHostInfoPermission 验证主机范围 cmdb:manage 放行，无授权 403 且不发帧、不写审计
+func TestCollectHostInfoPermission(t *testing.T) {
+	nodeID, store, peer, auditor, h := newHostOpsFixture()
+	host, _ := addCollectHost(store, nodeID)
+	eight, mem, disk := 8, 16384, 200
+	peer.resp = collectOKResponse("web-01", "Ubuntu", &eight, &mem, &disk)
+	allowedUser := uuid.New()
+	store.grants[allowedUser] = []rbac.Grant{
+		newStubGrant(allowedUser, []rbac.Action{rbac.ActionCMDBManage}, "host", []uuid.UUID{host.ID}),
+	}
+	deniedUser := uuid.New()
+	store.grants[deniedUser] = []rbac.Grant{
+		newStubGrant(deniedUser, []rbac.Action{rbac.ActionCMDBManage}, "host", []uuid.UUID{uuid.New()}),
+	}
+
+	rec := doHostOps(h.collectHostInfo, auth.User{ID: deniedUser}, host.ID.String(), "root")
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("无主机范围授权状态码 = %d, 期望 403，响应 %s", rec.Code, rec.Body.String())
+	}
+	if peer.calls != 0 {
+		t.Fatalf("越权请求不应发帧，实际发帧 %d 次", peer.calls)
+	}
+	if len(auditor.entries) != 0 {
+		t.Fatalf("越权请求不应写审计，实际 %d 条", len(auditor.entries))
+	}
+
+	rec = doHostOps(h.collectHostInfo, auth.User{ID: allowedUser}, host.ID.String(), "root")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("主机范围授权状态码 = %d, 期望 200，响应 %s", rec.Code, rec.Body.String())
+	}
+	if peer.calls != 1 {
+		t.Fatalf("授权请求发帧次数 = %d, 期望 1", peer.calls)
+	}
+	if len(auditor.entries) != 1 {
+		t.Fatalf("授权请求审计条数 = %d, 期望 1", len(auditor.entries))
+	}
+}
+
+// TestCollectHostInfoValidation 验证主体/入参/账户/归档/指纹/节点离线校验均不发帧不写审计
+func TestCollectHostInfoValidation(t *testing.T) {
+	nodeID, store, peer, auditor, h := newHostOpsFixture()
+	host, _ := addCollectHost(store, nodeID)
+	admin := auth.User{ID: uuid.New(), IsPlatformAdmin: true}
+
+	// 主机不存在 404
+	rec := doHostOps(h.collectHostInfo, admin, uuid.New().String(), "root")
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("主机不存在状态码 = %d, 期望 404，响应 %s", rec.Code, rec.Body.String())
+	}
+
+	// 缺 account 400
+	rec = doHostOps(h.collectHostInfo, admin, host.ID.String(), "")
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("缺 account 状态码 = %d, 期望 400，响应 %s", rec.Code, rec.Body.String())
+	}
+
+	// 未知账户 404
+	rec = doHostOps(h.collectHostInfo, admin, host.ID.String(), "missing")
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("未知账户状态码 = %d, 期望 404，响应 %s", rec.Code, rec.Body.String())
+	}
+
+	// 已归档主机 409
+	archived := host
+	now := time.Now()
+	archived.ArchivedAt = &now
+	store.hosts[archived.ID] = archived
+	rec = doHostOps(h.collectHostInfo, admin, archived.ID.String(), "root")
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("已归档主机状态码 = %d, 期望 409，响应 %s", rec.Code, rec.Body.String())
+	}
+	store.hosts[archived.ID] = host
+
+	// 未固定 SSH 指纹 409，提示保存指纹或通过扫描创建主机
+	noKey := host
+	noKey.ID = uuid.New()
+	noKey.SSHHostKey = ""
+	store.hosts[noKey.ID] = noKey
+	account := store.accounts[host.ID.String()+"/root"]
+	account.HostID = noKey.ID
+	store.accounts[noKey.ID.String()+"/root"] = account
+	rec = doHostOps(h.collectHostInfo, admin, noKey.ID.String(), "root")
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("未固定指纹状态码 = %d, 期望 409，响应 %s", rec.Code, rec.Body.String())
+	}
+	if !strings.Contains(rec.Body.String(), "主机尚未固定 SSH 指纹") {
+		t.Fatalf("未固定指纹提示不符合预期: %s", rec.Body.String())
+	}
+
+	// 节点离线 503
+	offlineHost := host
+	offlineHost.ID = uuid.New()
+	offlineHost.NodeID = uuid.New()
+	store.hosts[offlineHost.ID] = offlineHost
+	account = store.accounts[host.ID.String()+"/root"]
+	account.HostID = offlineHost.ID
+	store.accounts[offlineHost.ID.String()+"/root"] = account
+	rec = doHostOps(h.collectHostInfo, admin, offlineHost.ID.String(), "root")
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("节点离线状态码 = %d, 期望 503，响应 %s", rec.Code, rec.Body.String())
+	}
+
+	if peer.calls != 0 {
+		t.Fatalf("校验失败不应发帧，实际发帧 %d 次", peer.calls)
+	}
+	if len(auditor.entries) != 0 {
+		t.Fatalf("校验失败不应写审计，实际 %d 条", len(auditor.entries))
+	}
+}
+
+// TestCollectHostInfoSuccess 验证采集帧载荷、响应五字段与 cmdb.collect 审计内容
+func TestCollectHostInfoSuccess(t *testing.T) {
+	nodeID, store, peer, auditor, h := newHostOpsFixture()
+	host, account := addCollectHost(store, nodeID)
+	admin := auth.User{ID: uuid.New(), IsPlatformAdmin: true}
+	eight, mem, disk := 8, 16384, 200
+	peer.resp = collectOKResponse("web-01", "Ubuntu", &eight, &mem, &disk)
+	ciphertextB64 := base64.StdEncoding.EncodeToString(account.CredentialCiphertext)
+
+	rec := doHostOps(h.collectHostInfo, admin, host.ID.String(), "root")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("采集状态码 = %d, 期望 200，响应 %s", rec.Code, rec.Body.String())
+	}
+	var body struct {
+		Hostname string `json:"hostname"`
+		OS       string `json:"os"`
+		CPUCores *int   `json:"cpu_cores"`
+		MemMB    *int   `json:"mem_mb"`
+		DiskGB   *int   `json:"disk_gb"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+		t.Fatalf("解析采集响应失败: %v，响应 %s", err, rec.Body.String())
+	}
+	if body.Hostname != "web-01" || body.OS != "Ubuntu" ||
+		body.CPUCores == nil || *body.CPUCores != 8 ||
+		body.MemMB == nil || *body.MemMB != 16384 ||
+		body.DiskGB == nil || *body.DiskGB != 200 {
+		t.Fatalf("采集响应字段不符合预期: %s", rec.Body.String())
+	}
+
+	// 校验帧类型、载荷与等待超时
+	if peer.gotEnv.Type != tunnel.TypeHostCollect {
+		t.Fatalf("帧类型 = %q, 期望 %q", peer.gotEnv.Type, tunnel.TypeHostCollect)
+	}
+	var payload tunnel.HostCollectRequest
+	if err := json.Unmarshal(peer.gotEnv.Payload, &payload); err != nil {
+		t.Fatalf("解析采集帧载荷失败: %v", err)
+	}
+	if payload.Address != host.Address || payload.Port != host.Port ||
+		payload.Username != account.Username || payload.CiphertextB64 != ciphertextB64 ||
+		payload.HostKeyFP != host.SSHHostKey || payload.TimeoutMS != tunnel.HostCollectTimeoutMS {
+		t.Fatalf("采集载荷字段不符合预期: %+v", payload)
+	}
+	if peer.lastTimeout != 20*time.Second {
+		t.Fatalf("等待超时 = %v, 期望 20s", peer.lastTimeout)
+	}
+
+	// 审计：cmdb.collect，TargetType host，detail 含 host_id 与 account_alias，不含密文与输出
+	if len(auditor.entries) != 1 {
+		t.Fatalf("审计条数 = %d, 期望 1", len(auditor.entries))
+	}
+	entry := auditor.entries[0]
+	if entry.Action != "cmdb.collect" || entry.TargetType != "host" || entry.TargetID != host.ID.String() {
+		t.Fatalf("审计入口字段不符合预期: %+v", entry)
+	}
+	if entry.ActorID == nil || *entry.ActorID != admin.ID {
+		t.Fatalf("审计 actor 不符合预期: %+v", entry.ActorID)
+	}
+	detailJSON, err := json.Marshal(entry.Detail)
+	if err != nil {
+		t.Fatalf("序列化审计 detail 失败: %v", err)
+	}
+	var detail map[string]any
+	if err := json.Unmarshal(detailJSON, &detail); err != nil {
+		t.Fatalf("解析审计 detail 失败: %v", err)
+	}
+	if detail["host_id"] != host.ID.String() || detail["account_alias"] != "root" {
+		t.Fatalf("审计 detail 不符合预期: %s", detailJSON)
+	}
+	detailText := string(detailJSON)
+	for _, forbidden := range []string{ciphertextB64, "stored-cipher-secret", "web-01", "Ubuntu"} {
+		if strings.Contains(detailText, forbidden) {
+			t.Fatalf("审计 detail 不应包含 %q: %s", forbidden, detailText)
+		}
+	}
+}
+
+// TestCollectHostInfoNodeFailure 验证节点失败/超时/审计失败的错误映射与 fail-closed
+func TestCollectHostInfoNodeFailure(t *testing.T) {
+	nodeID, store, peer, auditor, h := newHostOpsFixture()
+	host, _ := addCollectHost(store, nodeID)
+	admin := auth.User{ID: uuid.New(), IsPlatformAdmin: true}
+
+	// 节点返回 Status failed → 502，且不泄露节点回传中的密文
+	peer.resp = tunnel.Envelope{
+		Type:    tunnel.TypeHostCollectResult,
+		Payload: json.RawMessage(`{"status":"failed","error":"主机密钥指纹不匹配"}`),
+	}
+	rec := doHostOps(h.collectHostInfo, admin, host.ID.String(), "root")
+	if rec.Code != http.StatusBadGateway {
+		t.Fatalf("节点失败状态码 = %d, 期望 502，响应 %s", rec.Code, rec.Body.String())
+	}
+
+	// 节点返回非安全通用文案时不透传原文
+	peer.resp = tunnel.Envelope{
+		Type:    tunnel.TypeHostCollectResult,
+		Payload: json.RawMessage(`{"status":"failed","error":"secret-ciphertext-leak"}`),
+	}
+	rec = doHostOps(h.collectHostInfo, admin, host.ID.String(), "root")
+	if rec.Code != http.StatusBadGateway {
+		t.Fatalf("非安全文案状态码 = %d, 期望 502，响应 %s", rec.Code, rec.Body.String())
+	}
+	if strings.Contains(rec.Body.String(), "secret-ciphertext-leak") {
+		t.Fatalf("响应不应透传非安全错误文案: %s", rec.Body.String())
+	}
+
+	// 等待超时 → 504
+	peer.resp = tunnel.Envelope{}
+	peer.err = context.DeadlineExceeded
+	rec = doHostOps(h.collectHostInfo, admin, host.ID.String(), "root")
+	if rec.Code != http.StatusGatewayTimeout {
+		t.Fatalf("超时状态码 = %d, 期望 504，响应 %s", rec.Code, rec.Body.String())
+	}
+
+	// 审计失败 → 500 且不发帧
+	callsBefore := peer.calls
+	auditor.fail = errors.New("审计不可用")
+	rec = doHostOps(h.collectHostInfo, admin, host.ID.String(), "root")
+	if rec.Code != http.StatusInternalServerError {
+		t.Fatalf("审计失败状态码 = %d, 期望 500，响应 %s", rec.Code, rec.Body.String())
+	}
+	if peer.calls != callsBefore {
+		t.Fatalf("审计失败不应发帧，发帧次数从 %d 变为 %d", callsBefore, peer.calls)
+	}
+}
