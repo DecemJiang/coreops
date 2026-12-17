@@ -11,7 +11,17 @@ vi.mock("../crypto/credential", () => ({
 
 import { encryptCredential } from "../crypto/credential"
 
-import { addHostAccount, archiveHost, createHost, listHosts, updateHost } from "./hosts"
+import {
+  addHostAccount,
+  archiveHost,
+  batchCreateHosts,
+  collectHostInfo,
+  createHost,
+  encryptForNode,
+  listHosts,
+  scanHosts,
+  updateHost,
+} from "./hosts"
 
 afterEach(() => {
   vi.unstubAllGlobals()
@@ -114,5 +124,79 @@ describe("hosts api", () => {
     })
     expect(JSON.stringify(body)).not.toContain("s3cret")
     expect(encryptCredential).toHaveBeenCalledWith(pem, "s3cret")
+  })
+
+  it("encrypts for node after fetching its public key", async () => {
+    const pem = "-----BEGIN PUBLIC KEY-----\nabc\n-----END PUBLIC KEY-----"
+    const fetchMock = vi.fn().mockResolvedValue(jsonResponse({ pem }))
+    vi.stubGlobal("fetch", fetchMock)
+
+    const cipher = await encryptForNode("n-1", "s3cret")
+
+    expect(cipher).toBe("Q0lQSEVSVEVYVA==")
+    expect(fetchMock.mock.calls[0][0]).toBe("/api/nodes/n-1/public-key")
+    expect(fetchMock.mock.calls[0][1].method).toBe("GET")
+    expect(encryptCredential).toHaveBeenCalledWith(pem, "s3cret")
+  })
+
+  it("scans hosts with only scan fields in body", async () => {
+    const response = {
+      results: [{ address: "10.0.0.1", ok: true, ssh_host_key: "ssh-ed25519 AAAA" }],
+    }
+    const fetchMock = vi.fn().mockResolvedValue(jsonResponse(response))
+    vi.stubGlobal("fetch", fetchMock)
+
+    const result = await scanHosts({
+      node_id: "n-1",
+      range: "10.0.0.0/24",
+      port: 22,
+      username: "root",
+      ciphertext_b64: "Q0lQSEVSVEVYVA==",
+    })
+
+    expect(result).toEqual(response)
+    expect(fetchMock.mock.calls[0][0]).toBe("/api/hosts/scan")
+    expect(fetchMock.mock.calls[0][1].method).toBe("POST")
+    expect(JSON.parse(String(fetchMock.mock.calls[0][1].body))).toEqual({
+      node_id: "n-1",
+      range: "10.0.0.0/24",
+      port: 22,
+      username: "root",
+      ciphertext_b64: "Q0lQSEVSVEVYVA==",
+    })
+  })
+
+  it("batch creates hosts with hosts and ciphertext untouched", async () => {
+    const input = {
+      node_id: "n-1",
+      port: 22,
+      username: "root",
+      auth_type: "password",
+      ciphertext_b64: "Q0lQSEVSVEVYVA==",
+      hosts: [{ address: "10.0.0.1", ssh_host_key: "ssh-ed25519 AAAA" }],
+    }
+    const response = { created: [host], errors: [{ address: "10.0.0.2", error: "unreachable" }] }
+    const fetchMock = vi.fn().mockResolvedValue(jsonResponse(response))
+    vi.stubGlobal("fetch", fetchMock)
+
+    const result = await batchCreateHosts(input)
+
+    expect(result).toEqual(response)
+    expect(fetchMock.mock.calls[0][0]).toBe("/api/hosts/batch")
+    expect(fetchMock.mock.calls[0][1].method).toBe("POST")
+    expect(JSON.parse(String(fetchMock.mock.calls[0][1].body))).toEqual(input)
+  })
+
+  it("collects host info without body and encodes account", async () => {
+    const response = { hostname: "web-01", os: "linux", cpu_cores: 4, mem_mb: 8192, disk_gb: 100 }
+    const fetchMock = vi.fn().mockResolvedValue(jsonResponse(response))
+    vi.stubGlobal("fetch", fetchMock)
+
+    const result = await collectHostInfo("h-1", "root ops")
+
+    expect(result).toEqual(response)
+    expect(fetchMock.mock.calls[0][0]).toBe("/api/hosts/h-1/collect-info?account=root%20ops")
+    expect(fetchMock.mock.calls[0][1].method).toBe("POST")
+    expect(fetchMock.mock.calls[0][1].body).toBeUndefined()
   })
 })

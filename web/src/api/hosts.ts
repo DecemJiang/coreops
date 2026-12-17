@@ -1,5 +1,5 @@
 // 文件名: hosts.ts
-// 描述: 主机与账户接口封装：列表筛选、详情、节点公钥与凭据加密写入
+// 描述: 主机与账户接口封装：列表筛选、详情、节点公钥、凭据加密写入、扫描、批量创建与信息采集
 // 作者: 江超欢
 // 创建日期: 2026-12-11
 import { encryptCredential } from "../crypto/credential"
@@ -65,6 +65,44 @@ export interface HostInput {
   os: string
   domain_id: string | null
   tags: Record<string, string>
+}
+
+/** ScanHostItem 单台地址的扫描结果 */
+export interface ScanHostItem {
+  address: string
+  ok: boolean
+  ssh_host_key?: string
+  error?: string
+}
+
+/** ScanHostsResponse 主机扫描响应，按地址逐条返回结果 */
+export interface ScanHostsResponse {
+  results: ScanHostItem[]
+}
+
+/** BatchCreateHostsInput 批量创建主机的请求参数，密文由节点公钥加密得到 */
+export interface BatchCreateHostsInput {
+  node_id: string
+  port: number
+  username: string
+  auth_type: string
+  ciphertext_b64: string
+  hosts: { address: string; ssh_host_key: string }[]
+}
+
+/** BatchCreateHostsResponse 批量创建响应，分别返回成功主机与失败地址 */
+export interface BatchCreateHostsResponse {
+  created: Host[]
+  errors: { address: string; error: string }[]
+}
+
+/** CollectHostInfo 从主机采集到的基础信息 */
+export interface CollectHostInfo {
+  hostname?: string
+  os?: string
+  cpu_cores?: number | null
+  mem_mb?: number | null
+  disk_gb?: number | null
 }
 
 /** 新增主机 */
@@ -146,4 +184,45 @@ export function restoreHost(id: string): Promise<void> {
 /** 设置或清除（传空串）主机 SSH 密钥指纹 */
 export function setHostKey(id: string, fingerprint: string): Promise<void> {
   return api.put<void>(`/api/hosts/${id}/host-key`, { fingerprint })
+}
+
+/** 按节点 ID 取凭据加密公钥 PEM；无权限或节点无公钥时分别抛 403/404 */
+export async function getNodePublicKeyForNode(nodeId: string): Promise<string> {
+  const data = await api.get<{ pem: string }>(`/api/nodes/${nodeId}/public-key`)
+  return data.pem
+}
+
+/** 用指定节点的公钥加密密码，中心只收到密文 */
+export async function encryptForNode(nodeId: string, password: string): Promise<string> {
+  const pem = await getNodePublicKeyForNode(nodeId)
+  return encryptCredential(pem, password)
+}
+
+/** 扫描节点可达网段内的主机，探测 SSH 指纹 */
+export function scanHosts(input: {
+  node_id: string
+  range: string
+  port: number
+  username: string
+  ciphertext_b64: string
+}): Promise<ScanHostsResponse> {
+  return api.post<ScanHostsResponse>("/api/hosts/scan", {
+    node_id: input.node_id,
+    range: input.range,
+    port: input.port,
+    username: input.username,
+    ciphertext_b64: input.ciphertext_b64,
+  })
+}
+
+/** 批量创建主机，节点使用同一份加密凭据逐个创建 */
+export function batchCreateHosts(input: BatchCreateHostsInput): Promise<BatchCreateHostsResponse> {
+  return api.post<BatchCreateHostsResponse>("/api/hosts/batch", input)
+}
+
+/** 采集主机硬件与系统信息，account 为账户别名 */
+export function collectHostInfo(hostId: string, account: string): Promise<CollectHostInfo> {
+  return api.post<CollectHostInfo>(
+    `/api/hosts/${hostId}/collect-info?account=${encodeURIComponent(account)}`,
+  )
 }
