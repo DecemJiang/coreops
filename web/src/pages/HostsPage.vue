@@ -1,11 +1,22 @@
 <!-- 文件名: HostsPage.vue 描述: 主机列表页，支持新增/编辑/归档/恢复、关键字/标签/资产字段筛选与服务端分页 作者: 江超欢 创建日期: 2026-12-11 -->
 <script setup lang="ts">
 import { ElMessage, ElMessageBox } from "element-plus"
-import { onMounted, reactive, ref } from "vue"
+import { computed, onMounted, reactive, ref } from "vue"
 import { useRouter } from "vue-router"
 
 import { ApiError, api } from "../api/client"
-import { archiveHost, createHost, listHosts, restoreHost, updateHost, type Host } from "../api/hosts"
+import {
+  archiveHost,
+  batchCreateHosts,
+  createHost,
+  encryptForNode,
+  listHosts,
+  restoreHost,
+  scanHosts,
+  updateHost,
+  type Host,
+  type ScanHostItem,
+} from "../api/hosts"
 import { canManageInventory } from "../api/sites"
 
 // Named 节点/业务域的通用命名结构，仅用于把 ID 渲染成名称
@@ -49,6 +60,26 @@ const pageSize = 20
 const total = ref(0)
 // showMore 控制资产更多列展开，默认不挤占基础列
 const showMore = ref(false)
+
+// IP 范围扫描与批量创建弹窗状态
+const scanVisible = ref(false)
+const scanning = ref(false)
+const creatingScan = ref(false)
+const scanError = ref("")
+const scanResults = ref<ScanHostItem[]>([])
+const selectedScanHosts = ref<ScanHostItem[]>([])
+// scanCiphertext 保存加密后的密码密文，扫描与批量创建共用；明文密码仅在提交时短暂存在
+const scanCiphertext = ref("")
+const scanForm = reactive({
+  node_id: "",
+  range: "",
+  port: "22",
+  username: "",
+  password: "",
+})
+// scanOkHosts 只展示扫描成功的地址，失败地址仅以计数提示
+const scanOkHosts = computed(() => scanResults.value.filter((item) => item.ok))
+const scanFailedCount = computed(() => scanResults.value.filter((item) => !item.ok).length)
 
 // load 按当前筛选条件拉取当前页主机；多取一条用于判断是否还有下一页
 async function load() {
@@ -264,6 +295,126 @@ async function archive(host: Host) {
   }
 }
 
+// resetScanState 清空扫描弹窗内的敏感信息与结果状态，避免密码/密文残留
+function resetScanState() {
+  scanForm.password = ""
+  scanCiphertext.value = ""
+  scanResults.value = []
+  selectedScanHosts.value = []
+  scanError.value = ""
+}
+
+// openScanDialog 打开扫描弹窗并重置表单与状态
+function openScanDialog() {
+  scanForm.node_id = ""
+  scanForm.range = ""
+  scanForm.port = "22"
+  scanForm.username = ""
+  resetScanState()
+  scanVisible.value = true
+}
+
+// onScanSelectionChange 同步结果表格勾选的成功主机
+function onScanSelectionChange(rows: ScanHostItem[]) {
+  selectedScanHosts.value = rows
+}
+
+// scanErrorText 把扫描请求错误转为弹窗内中文提示
+function scanErrorText(err: unknown): string {
+  if (err instanceof ApiError) {
+    if (err.status === 403) return "无权限扫描主机"
+    if (err.status === 400) return "IP 范围或参数不合法"
+    if (err.status === 503) return "节点不在线"
+  }
+  return "扫描主机失败"
+}
+
+// submitScan 校验表单、加密密码并扫描 IP 范围
+async function submitScan() {
+  if (!scanForm.node_id) {
+    scanError.value = "请选择节点"
+    return
+  }
+  const range = scanForm.range.trim()
+  if (!range) {
+    scanError.value = "请输入 IP 范围"
+    return
+  }
+  const port = Number(scanForm.port)
+  if (!Number.isInteger(port) || port < 1 || port > 65535) {
+    scanError.value = "端口需为 1-65535 的整数"
+    return
+  }
+  const username = scanForm.username.trim()
+  if (!username) {
+    scanError.value = "请输入用户名"
+    return
+  }
+  if (!scanForm.password) {
+    scanError.value = "请输入密码"
+    return
+  }
+  scanning.value = true
+  scanError.value = ""
+  scanResults.value = []
+  selectedScanHosts.value = []
+  try {
+    const ciphertext = await encryptForNode(scanForm.node_id, scanForm.password)
+    // 加密完成后立即清空明文密码，后续流程只使用密文
+    scanForm.password = ""
+    scanCiphertext.value = ciphertext
+    const res = await scanHosts({
+      node_id: scanForm.node_id,
+      range,
+      port,
+      username,
+      ciphertext_b64: ciphertext,
+    })
+    scanResults.value = res.results
+  } catch (err) {
+    scanError.value = scanErrorText(err)
+  } finally {
+    scanning.value = false
+  }
+}
+
+// createScanned 把勾选的扫描结果批量创建为主机
+async function createScanned() {
+  if (!selectedScanHosts.value.length) {
+    return
+  }
+  creatingScan.value = true
+  scanError.value = ""
+  try {
+    const res = await batchCreateHosts({
+      node_id: scanForm.node_id,
+      port: Number(scanForm.port),
+      username: scanForm.username.trim(),
+      auth_type: "password",
+      ciphertext_b64: scanCiphertext.value,
+      hosts: selectedScanHosts.value.map((h) => ({
+        address: h.address,
+        ssh_host_key: h.ssh_host_key ?? "",
+      })),
+    })
+    if (res.errors.length) {
+      scanError.value = res.errors.map((e) => `${e.address}: ${e.error}`).join("；")
+      const createdAddresses = new Set(res.created.map((h) => h.address))
+      scanResults.value = scanResults.value.filter((item) => !createdAddresses.has(item.address))
+      selectedScanHosts.value = []
+      await load()
+      return
+    }
+    ElMessage.success(`已创建 ${res.created.length} 台主机`)
+    scanVisible.value = false
+    await load()
+  } catch (err) {
+    scanError.value = err instanceof ApiError && err.status === 403 ? "无权限创建主机" : "批量创建主机失败"
+  } finally {
+    creatingScan.value = false
+  }
+}
+
 onMounted(() => {
   void load()
   void loadNames()
@@ -326,6 +477,7 @@ onMounted(() => {
     <el-card class="table-card">
       <div class="table-toolbar">
         <el-button v-if="canManage" type="primary" class="add-host" @click="openCreateHost">新增主机</el-button>
+        <el-button v-if="canManage" class="scan-hosts" @click="openScanDialog">IP 范围扫描</el-button>
         <span class="toolbar-spacer" />
         <el-button link type="primary" class="toggle-more-columns" @click="showMore = !showMore">
           {{ showMore ? "收起更多列" : "更多列" }}
@@ -463,6 +615,65 @@ onMounted(() => {
         </el-button>
       </template>
     </el-dialog>
+
+    <el-dialog
+      v-model="scanVisible"
+      title="IP 范围扫描"
+      width="640px"
+      class="scan-dialog"
+      @closed="resetScanState"
+    >
+      <el-form label-width="90px">
+        <el-form-item label="节点" required>
+          <el-select v-model="scanForm.node_id" class="scan-node" placeholder="选择节点" filterable>
+            <el-option v-for="n in nodeOptions" :key="n.id" :label="n.name" :value="n.id" />
+          </el-select>
+        </el-form-item>
+        <el-form-item label="IP 范围" required>
+          <el-input v-model="scanForm.range" class="scan-range" placeholder="如 192.168.1.1-100" />
+        </el-form-item>
+        <el-form-item label="端口" required>
+          <el-input v-model="scanForm.port" class="scan-port" />
+        </el-form-item>
+        <el-form-item label="用户名" required>
+          <el-input v-model="scanForm.username" class="scan-username" />
+        </el-form-item>
+        <el-form-item label="密码" required>
+          <el-input v-model="scanForm.password" type="password" show-password class="scan-password" />
+        </el-form-item>
+        <div v-if="scanError" class="scan-error">{{ scanError }}</div>
+        <div v-if="scanOkHosts.length || scanFailedCount" class="scan-summary">
+          <span v-if="scanFailedCount" class="scan-failed">{{ scanFailedCount }} 个地址扫描失败</span>
+        </div>
+        <el-table
+          v-if="scanResults.length"
+          :data="scanOkHosts"
+          class="scan-results"
+          @selection-change="onScanSelectionChange"
+        >
+          <el-table-column type="selection" width="44" />
+          <el-table-column prop="address" label="地址" />
+          <el-table-column label="指纹">
+            <template #default="{ row }">{{ row.ssh_host_key || "-" }}</template>
+          </el-table-column>
+        </el-table>
+      </el-form>
+      <template #footer>
+        <el-button @click="scanVisible = false">取消</el-button>
+        <el-button type="primary" class="submit-scan" :loading="scanning" @click="submitScan">
+          扫描
+        </el-button>
+        <el-button
+          type="primary"
+          class="create-scanned"
+          :disabled="selectedScanHosts.length === 0"
+          :loading="creatingScan"
+          @click="createScanned"
+        >
+          创建所选主机
+        </el-button>
+      </template>
+    </el-dialog>
   </div>
 </template>
 
@@ -492,9 +703,16 @@ onMounted(() => {
 .host-domain {
   width: 100%;
 }
-.form-error {
+.form-error,
+.scan-error {
   color: var(--el-color-danger);
   margin-bottom: 8px;
+}
+.scan-summary {
+  margin-bottom: 8px;
+}
+.scan-failed {
+  color: var(--el-color-warning);
 }
 .clickable :deep(.el-table__row) {
   cursor: pointer;

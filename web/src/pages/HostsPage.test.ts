@@ -13,6 +13,10 @@ vi.mock("vue-router", () => ({
   useRouter: () => ({ push: pushMock }),
 }))
 
+vi.mock("../crypto/credential", () => ({
+  encryptCredential: vi.fn(async () => "Q0lQSEVSVEVYVA=="),
+}))
+
 vi.mock("../api/client", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../api/client")>()
   return {
@@ -27,7 +31,7 @@ vi.mock("../api/client", async (importOriginal) => {
   }
 })
 
-import { api } from "../api/client"
+import { ApiError, api } from "../api/client"
 
 import HostsPage from "./HostsPage.vue"
 
@@ -72,6 +76,7 @@ function mockGet(options: { hostList?: unknown[]; admin?: boolean } = {}) {
   vi.mocked(api.get).mockImplementation((path: string) => {
     if (path.startsWith("/api/hosts")) return Promise.resolve(hostList)
     if (path === "/api/nodes") return Promise.resolve([{ id: "node-1", name: "node-a" }])
+    if (path === "/api/nodes/node-1/public-key") return Promise.resolve({ pem: "PEM" })
     if (path === "/api/domains") return Promise.resolve([{ id: "dom-1", name: "生产域" }])
     if (path === "/api/me") return Promise.resolve({ is_platform_admin: admin })
     if (path === "/api/grants") return Promise.resolve([])
@@ -192,8 +197,96 @@ describe("HostsPage", () => {
     await flushPromises()
 
     expect(wrapper.find("button.add-host").exists()).toBe(false)
+    expect(wrapper.find("button.scan-hosts").exists()).toBe(false)
     expect(wrapper.find("button.edit-host").exists()).toBe(false)
     expect(wrapper.find("button.archive-host").exists()).toBe(false)
+  })
+
+  it("scans IP range and creates selected hosts", async () => {
+    mockGet()
+    const okItem = { address: "192.168.1.1", ok: true, ssh_host_key: "SHA256:AAA" }
+    vi.mocked(api.post)
+      .mockResolvedValueOnce({
+        results: [okItem, { address: "192.168.1.2", ok: false, error: "认证失败" }],
+      })
+      .mockResolvedValueOnce({ created: [host], errors: [] })
+    const wrapper = mount(HostsPage, { global: { plugins: [ElementPlus] } })
+    await flushPromises()
+    const listCallsBefore = vi
+      .mocked(api.get)
+      .mock.calls.filter((c) => String(c[0]).startsWith("/api/hosts"))
+      .length
+
+    await wrapper.find("button.scan-hosts").trigger("click")
+    await flushPromises()
+    const scanNode = wrapper
+      .findAllComponents({ name: "ElSelect" })
+      .find((c) => c.classes().includes("scan-node"))!
+    scanNode.vm.$emit("update:modelValue", "node-1")
+    await wrapper.find(".scan-range input").setValue("192.168.1.1-100")
+    await wrapper.find(".scan-port input").setValue("22")
+    await wrapper.find(".scan-username input").setValue("root")
+    await wrapper.find(".scan-password input").setValue("pw-secret")
+    await wrapper.find(".submit-scan").trigger("click")
+    await flushPromises()
+
+    expect(api.get).toHaveBeenCalledWith("/api/nodes/node-1/public-key")
+    expect(api.post).toHaveBeenNthCalledWith(1, "/api/hosts/scan", {
+      node_id: "node-1",
+      range: "192.168.1.1-100",
+      port: 22,
+      username: "root",
+      ciphertext_b64: "Q0lQSEVSVEVYVA==",
+    })
+    expect(JSON.stringify(vi.mocked(api.post).mock.calls[0])).not.toContain("pw-secret")
+    expect(wrapper.text()).toContain("1 个地址扫描失败")
+    expect(wrapper.find(".scan-results").text()).not.toContain("192.168.1.2")
+
+    const scanResults = wrapper
+      .findAllComponents({ name: "ElTable" })
+      .find((c) => c.classes().includes("scan-results"))!
+    scanResults.vm.$emit("selection-change", [okItem])
+    await flushPromises()
+    await wrapper.find(".create-scanned").trigger("click")
+    await flushPromises()
+
+    expect(api.post).toHaveBeenNthCalledWith(2, "/api/hosts/batch", {
+      node_id: "node-1",
+      port: 22,
+      username: "root",
+      auth_type: "password",
+      ciphertext_b64: "Q0lQSEVSVEVYVA==",
+      hosts: [{ address: "192.168.1.1", ssh_host_key: "SHA256:AAA" }],
+    })
+    const scanDialog = wrapper
+      .findAllComponents({ name: "ElDialog" })
+      .find((c) => c.props("title") === "IP 范围扫描")!
+    expect(scanDialog.props("modelValue")).toBe(false)
+    const listCallsAfter = vi
+      .mocked(api.get)
+      .mock.calls.filter((c) => String(c[0]).startsWith("/api/hosts")).length
+    expect(listCallsAfter).toBeGreaterThan(listCallsBefore)
+  })
+
+  it("shows permission error when scan forbidden", async () => {
+    mockGet()
+    vi.mocked(api.post).mockRejectedValueOnce(new ApiError(403))
+    const wrapper = mount(HostsPage, { global: { plugins: [ElementPlus] } })
+    await flushPromises()
+
+    await wrapper.find("button.scan-hosts").trigger("click")
+    await flushPromises()
+    const scanNode = wrapper
+      .findAllComponents({ name: "ElSelect" })
+      .find((c) => c.classes().includes("scan-node"))!
+    scanNode.vm.$emit("update:modelValue", "node-1")
+    await wrapper.find(".scan-range input").setValue("192.168.1.1-100")
+    await wrapper.find(".scan-username input").setValue("root")
+    await wrapper.find(".scan-password input").setValue("pw-secret")
+    await wrapper.find(".submit-scan").trigger("click")
+    await flushPromises()
+
+    expect(wrapper.find(".scan-error").text()).toContain("无权限扫描主机")
   })
 
   it("marks archived hosts and only offers restore", async () => {
