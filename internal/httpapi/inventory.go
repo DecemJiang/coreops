@@ -40,6 +40,7 @@ func (h *Inventory) Register(mux *http.ServeMux, sessions *auth.Sessions) {
 	mux.Handle("GET /api/sites", require(h.listSites))
 	mux.Handle("POST /api/sites", require(h.createSite))
 	mux.Handle("GET /api/nodes", require(h.listNodes))
+	mux.Handle("GET /api/nodes/{id}/public-key", require(h.getNodeEncryptionKey))
 	mux.Handle("GET /api/hosts", require(h.listHosts))
 	mux.Handle("POST /api/hosts", require(h.createHost))
 	mux.Handle("POST /api/hosts/import", require(h.importHosts))
@@ -158,6 +159,28 @@ func (h *Inventory) listNodes(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, nodes)
+}
+
+// getNodeEncryptionKey 处理 GET /api/nodes/{id}/public-key
+// 返回节点凭据加密公钥 PEM；要求平台管理员或全局 inventory:manage，节点不存在或未注册公钥时 404
+func (h *Inventory) getNodeEncryptionKey(w http.ResponseWriter, r *http.Request) {
+	if _, ok := requireManager(w, r, h.store, rbac.ActionInventoryManage); !ok {
+		return
+	}
+	id, ok := pathUUID(w, r)
+	if !ok {
+		return
+	}
+	pem, err := h.store.NodePublicKey(r.Context(), id)
+	if err != nil {
+		writeInventoryErr(w, err)
+		return
+	}
+	if pem == "" {
+		http.Error(w, "not found", http.StatusNotFound)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"pem": pem})
 }
 
 // listHosts 处理 GET /api/hosts，支持资产字段筛选与 limit/offset 分页（上限 500）

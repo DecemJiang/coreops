@@ -19,6 +19,7 @@ import (
 	"github.com/coreops/coreops/internal/audit"
 	"github.com/coreops/coreops/internal/auth"
 	"github.com/coreops/coreops/internal/inventory"
+	"github.com/coreops/coreops/internal/rbac"
 )
 
 // TestCredentialRoutesRequireAuth 校验未登录访问公钥与密文写入接口均返回 401
@@ -32,6 +33,7 @@ func TestCredentialRoutesRequireAuth(t *testing.T) {
 		path   string
 	}{
 		{http.MethodGet, "/api/hosts/" + hostID + "/node-public-key"},
+		{http.MethodGet, "/api/nodes/" + hostID + "/public-key"},
 		{http.MethodPut, "/api/hosts/" + hostID + "/accounts/app"},
 	}
 	for _, tc := range cases {
@@ -292,5 +294,62 @@ func TestNodePublicKeyNotFoundWithoutKey(t *testing.T) {
 
 	if rec := doJSON(mux, http.MethodGet, "/api/hosts/"+host.ID.String()+"/node-public-key", cookie, ""); rec.Code != http.StatusNotFound {
 		t.Fatalf("无公钥状态码 = %d, 期望 404，响应 %s", rec.Code, rec.Body.String())
+	}
+}
+
+// TestNodePublicKeyEndpoint 集成：
+// 节点公钥接口对平台管理员返回 PEM，仅持 host 范围 inventory:manage 返回 403，不存在的节点返回 404
+func TestNodePublicKeyEndpoint(t *testing.T) {
+	ctx, pool := integrationPool(t)
+	store := inventory.NewPGStore(pool)
+	suffix := fmt.Sprintf("%s", uuid.NewString())
+
+	site, err := store.CreateSite(ctx, "节点公钥站点-"+suffix, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	node, err := store.CreateNode(ctx, site.ID, "节点公钥节点-"+suffix)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		b := context.Background()
+		pool.Exec(b, `delete from nodes where id = $1`, node.ID)
+		pool.Exec(b, `delete from sites where id = $1`, site.ID)
+	})
+
+	publicKeyPEM := "-----BEGIN PUBLIC KEY-----\nZmFrZS1ub2RlLWtleQ==\n-----END PUBLIC KEY-----\n"
+	if _, err := pool.Exec(ctx, `update nodes set enc_public_key = $2 where id = $1`, node.ID, publicKeyPEM); err != nil {
+		t.Fatal(err)
+	}
+
+	sessions := auth.NewSessions(pool, time.Hour)
+	adminCookie := newTestSession(t, sessions, insertTestUser(t, pool, true))
+	mux := http.NewServeMux()
+	NewInventory(store, audit.New(pool)).Register(mux, sessions)
+
+	rec := doJSON(mux, http.MethodGet, "/api/nodes/"+node.ID.String()+"/public-key", adminCookie, "")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("平台管理员状态码 = %d, 期望 200，响应 %s", rec.Code, rec.Body.String())
+	}
+	var keyResp struct {
+		PEM string `json:"pem"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &keyResp); err != nil {
+		t.Fatalf("解析公钥响应: %v", err)
+	}
+	if keyResp.PEM != publicKeyPEM {
+		t.Fatalf("公钥 = %q, 期望 %q", keyResp.PEM, publicKeyPEM)
+	}
+
+	hostManagerID := insertTestUser(t, pool, false)
+	insertTestGrant(t, pool, hostManagerID, []rbac.Action{rbac.ActionInventoryManage}, "host", []uuid.UUID{uuid.New()})
+	hostManagerCookie := newTestSession(t, sessions, hostManagerID)
+	if rec := doJSON(mux, http.MethodGet, "/api/nodes/"+node.ID.String()+"/public-key", hostManagerCookie, ""); rec.Code != http.StatusForbidden {
+		t.Fatalf("host 范围授权状态码 = %d, 期望 403，响应 %s", rec.Code, rec.Body.String())
+	}
+
+	if rec := doJSON(mux, http.MethodGet, "/api/nodes/"+uuid.NewString()+"/public-key", adminCookie, ""); rec.Code != http.StatusNotFound {
+		t.Fatalf("不存在节点状态码 = %d, 期望 404，响应 %s", rec.Code, rec.Body.String())
 	}
 }
