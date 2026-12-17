@@ -9,14 +9,15 @@ import (
 	"net/netip"
 	"strconv"
 	"strings"
-
-	"github.com/coreops/coreops/internal/tunnel"
 )
+
+// maxScanTargets 单次扫描的目标 IP 数量上限，与 tunnel.HostScanMaxTargets 保持一致（测试中校验防漂移）
+const maxScanTargets = 1024
 
 // ExpandIPv4Range 将扫描范围规范展开为 IPv4 地址列表。
 // 支持单 IP、末段简写（如 192.168.1.1-100）、完整起止闭区间与 CIDR；
 // CIDR 前缀小于 /31 时排除网络与广播地址，/31 与 /32 原样展开；
-// 数量超过 tunnel.HostScanMaxTargets 或格式非法时返回包装 ErrInvalid 的错误。
+// 数量超过 maxScanTargets 或格式非法时返回包装 ErrInvalid 的错误。
 func ExpandIPv4Range(spec string) ([]string, error) {
 	// shortcut: 仅支持 IPv4 扫描范围，需要 IPv6 时扩展解析
 	spec = strings.TrimSpace(spec)
@@ -77,8 +78,8 @@ func ExpandIPv4Range(spec string) ([]string, error) {
 	}
 
 	count := end - start + 1
-	if count > tunnel.HostScanMaxTargets {
-		return nil, fmt.Errorf("%w: 范围包含 %d 个地址，超过上限 %d", ErrInvalid, count, tunnel.HostScanMaxTargets)
+	if count > maxScanTargets {
+		return nil, fmt.Errorf("%w: 范围包含 %d 个地址，超过上限 %d", ErrInvalid, count, maxScanTargets)
 	}
 	addrs := make([]string, 0, count)
 	for v := start; v <= end; v++ {

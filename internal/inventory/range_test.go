@@ -8,7 +8,16 @@ import (
 	"errors"
 	"fmt"
 	"testing"
+
+	"github.com/coreops/coreops/internal/tunnel"
 )
+
+// TestMaxScanTargetsMatchesTunnel 校验本地上限常量与隧道协议上限一致，防止漂移
+func TestMaxScanTargetsMatchesTunnel(t *testing.T) {
+	if maxScanTargets != tunnel.HostScanMaxTargets {
+		t.Fatalf("maxScanTargets = %d, tunnel.HostScanMaxTargets = %d", maxScanTargets, tunnel.HostScanMaxTargets)
+	}
+}
 
 // TestExpandIPv4Range 表驱动校验单 IP、末段简写、闭区间与 CIDR 的展开结果
 func TestExpandIPv4Range(t *testing.T) {
