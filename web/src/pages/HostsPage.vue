@@ -5,8 +5,10 @@ import { computed, onMounted, onUnmounted, reactive, ref } from "vue"
 import { useRouter } from "vue-router"
 
 import { ApiError, api } from "../api/client"
+import { canManageCmdb } from "../api/cmdb"
 import {
   archiveHost,
+  batchCollectHostInfo,
   batchCreateHosts,
   createHost,
   encryptForNode,
@@ -33,6 +35,16 @@ const nodeOptions = ref<Named[]>([])
 const domainOptions = ref<Named[]>([])
 // canManage 仅控制界面入口显示，最终权限仍由后端 rbac 判定
 const canManage = ref(false)
+// canCollect 控制批量采集入口显示，同样仅影响界面，权限仍由后端判定
+const canCollect = ref(false)
+
+// 批量获取主机信息弹窗状态
+const selectedHosts = ref<Host[]>([])
+const batchCollectVisible = ref(false)
+const batchCollecting = ref(false)
+const batchCollectAccount = ref("")
+const batchCollectError = ref("")
+const batchCollectErrors = ref<{ host: string; error: string }[]>([])
 
 // 新增/编辑主机弹窗状态
 const hostDialogVisible = ref(false)
@@ -423,12 +435,74 @@ async function createScanned() {
   }
 }
 
+// isHostSelectable 归档主机不允许勾选参与批量采集
+function isHostSelectable(row: Host): boolean {
+  return !row.archived_at
+}
+
+// onHostSelectionChange 同步主表格勾选的主机
+function onHostSelectionChange(rows: Host[]) {
+  selectedHosts.value = rows
+}
+
+// openBatchCollect 打开批量采集弹窗并重置输入与错误
+function openBatchCollect() {
+  batchCollectAccount.value = ""
+  batchCollectError.value = ""
+  batchCollectErrors.value = []
+  batchCollectVisible.value = true
+}
+
+// confirmBatchCollect 批量采集所选主机信息并写入资产字段
+async function confirmBatchCollect() {
+  if (batchCollecting.value || selectedHosts.value.length === 0) {
+    return
+  }
+  batchCollecting.value = true
+  batchCollectError.value = ""
+  batchCollectErrors.value = []
+  try {
+    const hostsById = new Map(selectedHosts.value.map((h) => [h.id, h]))
+    const res = await batchCollectHostInfo(
+      selectedHosts.value.map((h) => h.id),
+      batchCollectAccount.value.trim() || undefined,
+    )
+    if (res.updated > 0) {
+      ElMessage.success(`已更新 ${res.updated} 台主机资产`)
+    }
+    batchCollectErrors.value = res.results
+      .filter((r) => r.status === "failed")
+      .map((r) => {
+        const h = hostsById.get(r.host_id)
+        const host = h ? (h.name ? `${h.name}（${h.address}）` : h.address) : r.host_id
+        return { host, error: r.error || "采集失败" }
+      })
+    await load()
+    selectedHosts.value = []
+    if (res.failed === 0) {
+      batchCollectVisible.value = false
+    }
+  } catch (err) {
+    batchCollectError.value =
+      err instanceof ApiError && err.status === 403 ? "无权限" : "批量获取主机信息失败"
+  } finally {
+    batchCollecting.value = false
+  }
+}
+
 onMounted(() => {
   void load()
   void loadNames()
   void canManageInventory().then((ok) => {
     canManage.value = ok
   })
+  void canManageCmdb()
+    .then((ok) => {
+      canCollect.value = ok
+    })
+    .catch(() => {
+      canCollect.value = false
+    })
 })
 
 onUnmounted(resetScanState)
@@ -488,12 +562,28 @@ onUnmounted(resetScanState)
       <div class="table-toolbar">
         <el-button v-if="canManage" type="primary" class="add-host" @click="openCreateHost">新增主机</el-button>
         <el-button v-if="canManage" class="scan-hosts" @click="openScanDialog">IP 范围扫描</el-button>
+        <el-button
+          v-if="canCollect"
+          class="batch-collect"
+          :disabled="selectedHosts.length === 0"
+          @click="openBatchCollect"
+        >
+          批量获取主机信息
+        </el-button>
         <span class="toolbar-spacer" />
         <el-button link type="primary" class="toggle-more-columns" @click="showMore = !showMore">
           {{ showMore ? "收起更多列" : "更多列" }}
         </el-button>
       </div>
-      <el-table v-loading="loading" :data="hosts" row-key="id" class="clickable" @row-click="open">
+      <el-table
+        v-loading="loading"
+        :data="hosts"
+        row-key="id"
+        class="clickable hosts-table"
+        @row-click="open"
+        @selection-change="onHostSelectionChange"
+      >
+        <el-table-column type="selection" width="44" :selectable="isHostSelectable" />
         <el-table-column label="名称">
           <template #default="{ row }">
             {{ row.name }}
@@ -627,6 +717,41 @@ onUnmounted(resetScanState)
     </el-dialog>
 
     <el-dialog
+      v-model="batchCollectVisible"
+      title="批量获取主机信息"
+      width="560px"
+      class="batch-collect-dialog"
+    >
+      <p class="batch-collect-count">已选择 {{ selectedHosts.length }} 台主机</p>
+      <p class="batch-collect-hint">采集成功后将直接写入所选主机的 CPU 核数/内存/磁盘资产字段</p>
+      <el-form label-width="90px">
+        <el-form-item label="账户别名">
+          <el-input
+            v-model="batchCollectAccount"
+            class="batch-collect-account"
+            placeholder="可选，留空使用主机默认账户"
+          />
+        </el-form-item>
+      </el-form>
+      <div v-if="batchCollectError" class="batch-collect-error">{{ batchCollectError }}</div>
+      <ul v-if="batchCollectErrors.length" class="batch-collect-errors">
+        <li v-for="item in batchCollectErrors" :key="item.host">{{ item.host }}：{{ item.error }}</li>
+      </ul>
+      <template #footer>
+        <el-button @click="batchCollectVisible = false">取消</el-button>
+        <el-button
+          type="primary"
+          class="confirm-batch-collect"
+          :loading="batchCollecting"
+          :disabled="batchCollecting"
+          @click="confirmBatchCollect"
+        >
+          开始采集
+        </el-button>
+      </template>
+    </el-dialog>
+
+    <el-dialog
       v-model="scanVisible"
       title="IP 范围扫描"
       width="640px"
@@ -714,8 +839,18 @@ onUnmounted(resetScanState)
   width: 100%;
 }
 .form-error,
-.scan-error {
+.scan-error,
+.batch-collect-error {
   color: var(--el-color-danger);
+  margin-bottom: 8px;
+}
+.batch-collect-hint {
+  color: var(--el-text-color-secondary);
+  margin-bottom: 12px;
+}
+.batch-collect-errors {
+  color: var(--el-color-danger);
+  padding-left: 20px;
   margin-bottom: 8px;
 }
 .scan-summary {

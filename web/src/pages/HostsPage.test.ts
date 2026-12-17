@@ -71,8 +71,8 @@ function stubResizeObserver() {
 }
 
 // mockGet 按路径分发主机、节点、业务域与权限探测请求
-function mockGet(options: { hostList?: unknown[]; admin?: boolean } = {}) {
-  const { hostList = [host], admin = true } = options
+function mockGet(options: { hostList?: unknown[]; admin?: boolean; grants?: unknown[] } = {}) {
+  const { hostList = [host], admin = true, grants = [] } = options
   vi.mocked(api.get).mockImplementation((path: string) => {
     if (path.startsWith("/api/hosts")) return Promise.resolve(hostList)
     if (path === "/api/nodes")
@@ -83,7 +83,7 @@ function mockGet(options: { hostList?: unknown[]; admin?: boolean } = {}) {
     if (path === "/api/nodes/node-1/public-key") return Promise.resolve({ pem: "PEM" })
     if (path === "/api/domains") return Promise.resolve([{ id: "dom-1", name: "生产域" }])
     if (path === "/api/me") return Promise.resolve({ is_platform_admin: admin })
-    if (path === "/api/grants") return Promise.resolve([])
+    if (path === "/api/grants") return Promise.resolve(grants)
     return Promise.resolve([])
   })
 }
@@ -204,6 +204,149 @@ describe("HostsPage", () => {
     expect(wrapper.find("button.scan-hosts").exists()).toBe(false)
     expect(wrapper.find("button.edit-host").exists()).toBe(false)
     expect(wrapper.find("button.archive-host").exists()).toBe(false)
+    expect(wrapper.find("button.batch-collect").exists()).toBe(false)
+  })
+
+  it("shows batch collect for cmdb:manage without inventory:manage", async () => {
+    mockGet({ admin: false, grants: [{ actions: ["cmdb:manage"], effect: "allow" }] })
+    const wrapper = mount(HostsPage, { global: { plugins: [ElementPlus] } })
+    await flushPromises()
+
+    const batchBtn = wrapper.find("button.batch-collect")
+    expect(batchBtn.exists()).toBe(true)
+    expect((batchBtn.element as HTMLButtonElement).disabled).toBe(true)
+    expect(wrapper.find("button.add-host").exists()).toBe(false)
+    expect(wrapper.find("button.scan-hosts").exists()).toBe(false)
+  })
+
+  it("selects hosts and batch collects into assets", async () => {
+    const host2 = { ...host, id: "h-2", name: "web-02", address: "10.0.0.2" }
+    mockGet({ hostList: [host, host2] })
+    vi.mocked(api.post).mockResolvedValue({
+      updated: 2,
+      failed: 0,
+      results: [
+        { host_id: "h-1", status: "updated", fields: ["cpu_cores"] },
+        { host_id: "h-2", status: "updated", fields: ["mem_mb"] },
+      ],
+    })
+    const wrapper = mount(HostsPage, { global: { plugins: [ElementPlus] } })
+    await flushPromises()
+    const listCallsBefore = vi
+      .mocked(api.get)
+      .mock.calls.filter((c) => String(c[0]).startsWith("/api/hosts"))
+      .length
+
+    const hostsTable = wrapper
+      .findAllComponents({ name: "ElTable" })
+      .find((c) => c.classes().includes("hosts-table"))!
+    hostsTable.vm.$emit("selection-change", [host, host2])
+    await flushPromises()
+    const batchBtn = wrapper.find("button.batch-collect")
+    expect((batchBtn.element as HTMLButtonElement).disabled).toBe(false)
+
+    await batchBtn.trigger("click")
+    await flushPromises()
+    expect(wrapper.text()).toContain("已选择 2 台主机")
+    await wrapper.find(".batch-collect-account input").setValue(" root ")
+    await wrapper.find(".confirm-batch-collect").trigger("click")
+    await flushPromises()
+
+    expect(api.post).toHaveBeenCalledWith("/api/hosts/batch-collect-info", {
+      host_ids: ["h-1", "h-2"],
+      account: "root",
+    })
+    const dialog = wrapper
+      .findAllComponents({ name: "ElDialog" })
+      .find((c) => c.props("title") === "批量获取主机信息")!
+    expect(dialog.props("modelValue")).toBe(false)
+    const listCallsAfter = vi
+      .mocked(api.get)
+      .mock.calls.filter((c) => String(c[0]).startsWith("/api/hosts")).length
+    expect(listCallsAfter).toBeGreaterThan(listCallsBefore)
+  })
+
+  it("omits empty batch collect account", async () => {
+    mockGet()
+    vi.mocked(api.post).mockResolvedValue({
+      updated: 1,
+      failed: 0,
+      results: [{ host_id: "h-1", status: "updated", fields: ["cpu_cores"] }],
+    })
+    const wrapper = mount(HostsPage, { global: { plugins: [ElementPlus] } })
+    await flushPromises()
+
+    const hostsTable = wrapper
+      .findAllComponents({ name: "ElTable" })
+      .find((c) => c.classes().includes("hosts-table"))!
+    hostsTable.vm.$emit("selection-change", [host])
+    await flushPromises()
+    await wrapper.find("button.batch-collect").trigger("click")
+    await flushPromises()
+    await wrapper.find(".batch-collect-account input").setValue("")
+    await wrapper.find(".confirm-batch-collect").trigger("click")
+    await flushPromises()
+
+    expect(api.post).toHaveBeenCalledWith("/api/hosts/batch-collect-info", { host_ids: ["h-1"] })
+  })
+
+  it("shows partial batch collect failures and keeps dialog open", async () => {
+    const host2 = { ...host, id: "h-2", name: "web-02", address: "10.0.0.2" }
+    mockGet({ hostList: [host, host2] })
+    vi.mocked(api.post).mockResolvedValue({
+      updated: 1,
+      failed: 1,
+      results: [
+        { host_id: "h-1", status: "updated" },
+        { host_id: "h-2", status: "failed", error: "无权限" },
+      ],
+    })
+    const wrapper = mount(HostsPage, { global: { plugins: [ElementPlus] } })
+    await flushPromises()
+    const listCallsBefore = vi
+      .mocked(api.get)
+      .mock.calls.filter((c) => String(c[0]).startsWith("/api/hosts"))
+      .length
+
+    const hostsTable = wrapper
+      .findAllComponents({ name: "ElTable" })
+      .find((c) => c.classes().includes("hosts-table"))!
+    hostsTable.vm.$emit("selection-change", [host, host2])
+    await flushPromises()
+    await wrapper.find("button.batch-collect").trigger("click")
+    await flushPromises()
+    await wrapper.find(".confirm-batch-collect").trigger("click")
+    await flushPromises()
+
+    const errors = wrapper.find(".batch-collect-errors")
+    expect(errors.text()).toContain("web-02")
+    expect(errors.text()).toContain("10.0.0.2")
+    expect(errors.text()).toContain("无权限")
+    const dialog = wrapper
+      .findAllComponents({ name: "ElDialog" })
+      .find((c) => c.props("title") === "批量获取主机信息")!
+    expect(dialog.props("modelValue")).toBe(true)
+    const listCallsAfter = vi
+      .mocked(api.get)
+      .mock.calls.filter((c) => String(c[0]).startsWith("/api/hosts")).length
+    expect(listCallsAfter).toBeGreaterThan(listCallsBefore)
+  })
+
+  it("disables selection for archived hosts", async () => {
+    const archived = { ...host, id: "h-2", archived_at: "2026-12-14T00:00:00Z" }
+    mockGet({ hostList: [host, archived] })
+    const wrapper = mount(HostsPage, { global: { plugins: [ElementPlus] } })
+    await flushPromises()
+
+    const hostsTable = wrapper
+      .findAllComponents({ name: "ElTable" })
+      .find((c) => c.classes().includes("hosts-table"))!
+    const selectionColumn = hostsTable
+      .findAllComponents({ name: "ElTableColumn" })
+      .find((c) => c.props("type") === "selection")!
+    const selectable = selectionColumn.props("selectable") as (row: unknown) => boolean
+    expect(selectable(archived)).toBe(false)
+    expect(selectable(host)).toBe(true)
   })
 
   it("scans IP range and creates selected hosts", async () => {
