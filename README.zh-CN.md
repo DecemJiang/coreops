@@ -135,6 +135,7 @@ docs/                 设计文档、实现计划与使用说明
 
 - [整体设计文档](docs/superpowers/specs/2026-12-11-coreops-design.md)
 - [详细使用说明](docs/operations-zh.md)
+- [未来开发路线图与目标清单](docs/future-development-zh.md)
 - 阶段设计：[M2](docs/superpowers/specs/2026-12-14-coreops-m2-design.md) · [M3](docs/superpowers/specs/2026-12-15-coreops-m3-design.md) · [M4a](docs/superpowers/specs/2026-12-15-coreops-m4a-design.md) · [RBAC 管理](docs/superpowers/specs/2026-12-15-rbac-admin-design.md) · [站点管理](docs/superpowers/specs/2026-12-15-site-management-design.md)
 
 ## 开发

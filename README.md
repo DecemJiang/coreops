@@ -135,6 +135,7 @@ docs/                 Design documents, plans, and operations guide
 
 - [Design Document (Chinese)](docs/superpowers/specs/2026-12-11-coreops-design.md)
 - [Operations Guide (Chinese)](docs/operations-zh.md)
+- [Future Development Roadmap & Checklist (Chinese)](docs/future-development-zh.md)
 - Milestone designs: [M2](docs/superpowers/specs/2026-12-14-coreops-m2-design.md) · [M3](docs/superpowers/specs/2026-12-15-coreops-m3-design.md) · [M4a](docs/superpowers/specs/2026-12-15-coreops-m4a-design.md) · [RBAC Admin](docs/superpowers/specs/2026-12-15-rbac-admin-design.md) · [Site Management](docs/superpowers/specs/2026-12-15-site-management-design.md)
 
 ## Development
