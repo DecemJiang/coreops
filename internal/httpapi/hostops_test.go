@@ -5,7 +5,9 @@
 package httpapi
 
 import (
+	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -27,11 +29,13 @@ import (
 
 // stubHostOpsStore 内存版 HostOps 存储，覆盖扫描、批量创建与采集所需全部接口
 type stubHostOpsStore struct {
-	nodes    []inventory.Node
-	hosts    map[uuid.UUID]inventory.Host
-	accounts map[string]inventory.HostAccount
-	grants   map[uuid.UUID][]rbac.Grant
-	created  []inventory.Host
+	nodes           []inventory.Node
+	hosts           map[uuid.UUID]inventory.Host
+	accounts        map[string]inventory.HostAccount
+	grants          map[uuid.UUID][]rbac.Grant
+	created         []inventory.Host
+	createdAccounts []inventory.HostAccount
+	conflictAddrs   map[string]bool
 }
 
 // ListNodes 返回预置节点；siteID 非空时按站点过滤
@@ -71,14 +75,18 @@ func (s *stubHostOpsStore) ListGrantsForUser(_ context.Context, userID uuid.UUID
 	return s.grants[userID], nil
 }
 
-// CreateHostWithAccount 记录创建的主机并在提供回调时调用审计回调
-func (s *stubHostOpsStore) CreateHostWithAccount(ctx context.Context, h inventory.Host, _ inventory.HostAccount, auditFn func(ctx context.Context, tx pgx.Tx) error) (inventory.Host, error) {
+// CreateHostWithAccount 记录创建的主机与账户；命中冲突地址直接返回 ErrConflict，审计失败时不保存
+func (s *stubHostOpsStore) CreateHostWithAccount(ctx context.Context, h inventory.Host, a inventory.HostAccount, auditFn func(ctx context.Context, tx pgx.Tx) error) (inventory.Host, error) {
+	if s.conflictAddrs[h.Address] {
+		return inventory.Host{}, inventory.ErrConflict
+	}
 	if auditFn != nil {
 		if err := auditFn(ctx, nil); err != nil {
 			return inventory.Host{}, err
 		}
 	}
 	s.created = append(s.created, h)
+	s.createdAccounts = append(s.createdAccounts, a)
 	return h, nil
 }
 
@@ -418,5 +426,378 @@ func TestHostScanErrors(t *testing.T) {
 	rec = doHostScan(h.scanHosts, admin, bodyUser(nodeID))
 	if rec.Code != http.StatusBadGateway {
 		t.Fatalf("节点顶层错误状态码 = %d, 期望 502，响应 %s", rec.Code, rec.Body.String())
+	}
+}
+
+// batchTestFingerprint 生成合法的 SHA256 主机密钥指纹
+func batchTestFingerprint() string {
+	return "SHA256:" + strings.Repeat("A", 43)
+}
+
+// batchTestPayload 返回默认合法的批量创建请求体字段，调用方可覆盖或修改 hosts
+func batchTestPayload(nodeID uuid.UUID, hosts []map[string]any) map[string]any {
+	return map[string]any{
+		"node_id":        nodeID.String(),
+		"port":           22,
+		"username":       "root",
+		"auth_type":      "password",
+		"ciphertext_b64": base64.StdEncoding.EncodeToString([]byte("cipher-secret")),
+		"hosts":          hosts,
+	}
+}
+
+// batchJSON 序列化批量创建请求体，失败直接终止测试
+func batchJSON(t *testing.T, payload map[string]any) string {
+	t.Helper()
+	b, err := json.Marshal(payload)
+	if err != nil {
+		t.Fatalf("序列化批量创建请求体失败: %v", err)
+	}
+	return string(b)
+}
+
+// doHostBatch 直接调用批量创建 handler 并注入用户，绕过需数据库的会话中间件
+func doHostBatch(h http.HandlerFunc, user auth.User, body string) *httptest.ResponseRecorder {
+	req := httptest.NewRequest(http.MethodPost, "/api/hosts/batch", strings.NewReader(body))
+	if user.ID != uuid.Nil {
+		req = req.WithContext(withUser(req.Context(), user))
+	}
+	rec := httptest.NewRecorder()
+	h(rec, req)
+	return rec
+}
+
+// TestBatchCreateHostsRequiresGlobalManage 验证仅 host 范围授权批量创建返回 403 且不落库不写审计
+func TestBatchCreateHostsRequiresGlobalManage(t *testing.T) {
+	nodeID, store, _, auditor, h := newHostOpsFixture()
+	userID := uuid.New()
+	store.grants[userID] = []rbac.Grant{
+		newStubGrant(userID, []rbac.Action{rbac.ActionInventoryManage}, "host", []uuid.UUID{uuid.New()}),
+	}
+	payload := batchTestPayload(nodeID, []map[string]any{
+		{"address": "192.168.30.1", "ssh_host_key": batchTestFingerprint()},
+	})
+	rec := doHostBatch(h.batchCreateHosts, auth.User{ID: userID}, batchJSON(t, payload))
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("host 范围授权状态码 = %d, 期望 403，响应 %s", rec.Code, rec.Body.String())
+	}
+	if len(store.created) != 0 || len(store.createdAccounts) != 0 {
+		t.Fatalf("越权请求不应创建主机或账户，实际主机 %d、账户 %d", len(store.created), len(store.createdAccounts))
+	}
+	if len(auditor.entries) != 0 {
+		t.Fatalf("越权请求不应写审计，实际 %d 条", len(auditor.entries))
+	}
+}
+
+// TestBatchCreateHostsValidation 验证节点不存在 404，各类非法入参 400 且不创建任何主机
+func TestBatchCreateHostsValidation(t *testing.T) {
+	nodeID, store, _, auditor, h := newHostOpsFixture()
+	admin := auth.User{ID: uuid.New(), IsPlatformAdmin: true}
+	key := batchTestFingerprint()
+	oneHost := func(addr, sshKey string) []map[string]any {
+		return []map[string]any{{"address": addr, "ssh_host_key": sshKey}}
+	}
+
+	// 节点不存在返回 404
+	rec := doHostBatch(h.batchCreateHosts, admin,
+		batchJSON(t, batchTestPayload(uuid.New(), oneHost("192.168.40.1", key))))
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("节点不存在状态码 = %d, 期望 404，响应 %s", rec.Code, rec.Body.String())
+	}
+
+	tooMany := make([]map[string]any, tunnel.HostScanMaxTargets+1)
+	for i := range tooMany {
+		tooMany[i] = map[string]any{
+			"address":      fmt.Sprintf("10.0.%d.%d", i/256, i%256),
+			"ssh_host_key": key,
+		}
+	}
+	withField := func(field string, value any) string {
+		p := batchTestPayload(nodeID, oneHost("192.168.40.1", key))
+		p[field] = value
+		return batchJSON(t, p)
+	}
+	badBodies := map[string]string{
+		"空 hosts": batchJSON(t, batchTestPayload(nodeID, []map[string]any{})),
+		"超出上限":    batchJSON(t, batchTestPayload(nodeID, tooMany)),
+		"地址重复": batchJSON(t, batchTestPayload(nodeID, []map[string]any{
+			{"address": "192.168.40.1", "ssh_host_key": key},
+			{"address": "192.168.40.1", "ssh_host_key": key},
+		})),
+		"非法地址":      batchJSON(t, batchTestPayload(nodeID, oneHost("not-an-ip", key))),
+		"非法指纹":      batchJSON(t, batchTestPayload(nodeID, oneHost("192.168.40.1", "bad"))),
+		"空指纹":       batchJSON(t, batchTestPayload(nodeID, oneHost("192.168.40.1", ""))),
+		"非法认证类型":    withField("auth_type", "key"),
+		"非法 base64": withField("ciphertext_b64", "!!!not-base64"),
+		"端口 0":      withField("port", 0),
+		"端口超上限":     withField("port", 65536),
+		"空用户名":      withField("username", "  "),
+		"空密文":       withField("ciphertext_b64", ""),
+	}
+	for name, body := range badBodies {
+		rec := doHostBatch(h.batchCreateHosts, admin, body)
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("%s 状态码 = %d, 期望 400，响应 %s", name, rec.Code, rec.Body.String())
+		}
+	}
+	if len(store.created) != 0 || len(store.createdAccounts) != 0 {
+		t.Fatalf("非法请求不应创建任何主机或账户，实际主机 %d、账户 %d", len(store.created), len(store.createdAccounts))
+	}
+	if len(auditor.entries) != 0 {
+		t.Fatalf("非法请求不应写审计，实际 %d 条", len(auditor.entries))
+	}
+}
+
+// TestBatchCreateHostsSuccess 验证批量创建字段、账户密文原样、事务内两条审计以及审计失败不落库
+func TestBatchCreateHostsSuccess(t *testing.T) {
+	nodeID, store, _, auditor, h := newHostOpsFixture()
+	admin := auth.User{ID: uuid.New(), IsPlatformAdmin: true}
+	key := batchTestFingerprint()
+	plaintext := "super-secret-密码"
+	ciphertext := []byte{0x00, 0x01, 0xfe, 0xff, 'c', 't'}
+	ciphertextB64 := base64.StdEncoding.EncodeToString(ciphertext)
+	wantAddrs := []string{"192.168.50.1", "192.168.50.2"}
+	payload := batchTestPayload(nodeID, []map[string]any{
+		{"address": wantAddrs[0], "ssh_host_key": key},
+		{"address": wantAddrs[1], "ssh_host_key": key},
+	})
+	payload["ciphertext_b64"] = ciphertextB64
+
+	rec := doHostBatch(h.batchCreateHosts, admin, batchJSON(t, payload))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("批量创建状态码 = %d, 期望 200，响应 %s", rec.Code, rec.Body.String())
+	}
+	bodyText := rec.Body.String()
+	for _, forbidden := range []string{plaintext, ciphertextB64} {
+		if strings.Contains(bodyText, forbidden) {
+			t.Fatalf("响应体不应包含 %q: %s", forbidden, bodyText)
+		}
+	}
+	var resp hostBatchCreateResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("解析批量创建响应失败: %v，响应 %s", err, bodyText)
+	}
+	if len(resp.Created) != 2 {
+		t.Fatalf("created 长度 = %d, 期望 2，响应 %s", len(resp.Created), bodyText)
+	}
+	if resp.Errors == nil || len(resp.Errors) != 0 {
+		t.Fatalf("errors 期望非 nil 空切片，实际 %#v", resp.Errors)
+	}
+	if !strings.Contains(bodyText, `"errors":[]`) {
+		t.Fatalf("空 errors 应输出为数组: %s", bodyText)
+	}
+	for i, addr := range wantAddrs {
+		host := resp.Created[i]
+		if host.ID == uuid.Nil {
+			t.Fatalf("created[%d] 缺少 ID", i)
+		}
+		if host.Name != addr || host.Address != addr || host.NodeID != nodeID ||
+			host.Port != 22 || host.OS != "linux" || host.SSHHostKey != key {
+			t.Fatalf("created[%d] 字段不符合预期: %+v", i, host)
+		}
+	}
+	if len(store.created) != 2 || len(store.createdAccounts) != 2 {
+		t.Fatalf("桩 store 记录主机 %d、账户 %d，期望各 2", len(store.created), len(store.createdAccounts))
+	}
+	for i, addr := range wantAddrs {
+		if store.created[i].Address != addr {
+			t.Fatalf("store.created[%d] 地址 = %q, 期望 %q", i, store.created[i].Address, addr)
+		}
+		account := store.createdAccounts[i]
+		if account.HostID != resp.Created[i].ID {
+			t.Fatalf("账户 HostID = %s, 期望与主机 %s 对齐", account.HostID, resp.Created[i].ID)
+		}
+		if account.Alias != "root" || account.Username != "root" || account.AuthType != "password" {
+			t.Fatalf("账户字段不符合预期: %+v", account)
+		}
+		if !bytes.Equal(account.CredentialCiphertext, ciphertext) {
+			t.Fatalf("账户密文 = %x, 期望 %x", account.CredentialCiphertext, ciphertext)
+		}
+	}
+	if len(auditor.entries) != 4 {
+		t.Fatalf("审计条数 = %d, 期望 4", len(auditor.entries))
+	}
+	counts := map[string]int{}
+	for _, entry := range auditor.entries {
+		counts[entry.Action]++
+		if entry.ActorID == nil || *entry.ActorID != admin.ID {
+			t.Fatalf("审计 actor 不符合预期: %+v", entry.ActorID)
+		}
+		detailJSON, err := json.Marshal(entry.Detail)
+		if err != nil {
+			t.Fatalf("序列化审计 detail 失败: %v", err)
+		}
+		detailText := string(detailJSON)
+		for _, forbidden := range []string{plaintext, ciphertextB64, "ciphertext"} {
+			if strings.Contains(detailText, forbidden) {
+				t.Fatalf("审计 detail 不应包含 %q: %s", forbidden, detailText)
+			}
+		}
+	}
+	if counts["host.create"] != 2 || counts["host_account.create"] != 2 {
+		t.Fatalf("审计动作统计不符合预期: %+v", counts)
+	}
+
+	// 审计失败时桩 store 回滚不保存该主机，该地址进入 errors
+	auditor.fail = errors.New("审计不可用")
+	auditor.entries = nil
+	failAddr := "192.168.50.3"
+	failPayload := batchTestPayload(nodeID, []map[string]any{
+		{"address": failAddr, "ssh_host_key": key},
+	})
+	failPayload["ciphertext_b64"] = ciphertextB64
+	rec = doHostBatch(h.batchCreateHosts, admin, batchJSON(t, failPayload))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("审计失败状态码 = %d, 期望 200，响应 %s", rec.Code, rec.Body.String())
+	}
+	var failResp hostBatchCreateResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &failResp); err != nil {
+		t.Fatalf("解析审计失败响应失败: %v，响应 %s", err, rec.Body.String())
+	}
+	if failResp.Created == nil || len(failResp.Created) != 0 {
+		t.Fatalf("审计失败时 created 期望空数组，实际 %#v", failResp.Created)
+	}
+	if len(failResp.Errors) != 1 || failResp.Errors[0].Address != failAddr || failResp.Errors[0].Error != "创建失败" {
+		t.Fatalf("审计失败 errors 不符合预期: %+v", failResp.Errors)
+	}
+	if len(store.created) != 2 || len(store.createdAccounts) != 2 {
+		t.Fatalf("审计失败不应保存主机与账户，实际主机 %d、账户 %d", len(store.created), len(store.createdAccounts))
+	}
+}
+
+// TestBatchCreateHostsPartialFailure 验证冲突地址记为“主机已存在”且其余地址继续创建
+func TestBatchCreateHostsPartialFailure(t *testing.T) {
+	nodeID, store, _, auditor, h := newHostOpsFixture()
+	admin := auth.User{ID: uuid.New(), IsPlatformAdmin: true}
+	key := batchTestFingerprint()
+	conflictAddr := "192.168.60.1"
+	okAddr := "192.168.60.2"
+	store.conflictAddrs = map[string]bool{conflictAddr: true}
+	payload := batchTestPayload(nodeID, []map[string]any{
+		{"address": conflictAddr, "ssh_host_key": key},
+		{"address": okAddr, "ssh_host_key": key},
+	})
+
+	rec := doHostBatch(h.batchCreateHosts, admin, batchJSON(t, payload))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("部分失败状态码 = %d, 期望 200，响应 %s", rec.Code, rec.Body.String())
+	}
+	var resp hostBatchCreateResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("解析响应失败: %v，响应 %s", err, rec.Body.String())
+	}
+	if len(resp.Created) != 1 || resp.Created[0].Address != okAddr {
+		t.Fatalf("created 不符合预期: %+v", resp.Created)
+	}
+	if len(resp.Errors) != 1 || resp.Errors[0].Address != conflictAddr || resp.Errors[0].Error != "主机已存在" {
+		t.Fatalf("errors 不符合预期: %+v", resp.Errors)
+	}
+	if len(store.created) != 1 || store.created[0].Address != okAddr {
+		t.Fatalf("store 记录不符合预期: %+v", store.created)
+	}
+	if len(auditor.entries) != 2 {
+		t.Fatalf("仅成功主机应写 2 条审计，实际 %d 条", len(auditor.entries))
+	}
+}
+
+// TestBatchCreateHostsIntegration 集成：重复地址记错、新地址落库并写两条审计
+func TestBatchCreateHostsIntegration(t *testing.T) {
+	ctx, pool := integrationPool(t)
+	store := inventory.NewPGStore(pool)
+	suffix := uuid.NewString()
+
+	site, err := store.CreateSite(ctx, "批量创建站点-"+suffix, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	node, err := store.CreateNode(ctx, site.ID, "批量创建节点-"+suffix)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		b := context.Background()
+		pool.Exec(b, `delete from host_accounts where host_id in (select id from hosts where node_id = $1)`, node.ID)
+		pool.Exec(b, `delete from hosts where node_id = $1`, node.ID)
+		pool.Exec(b, `delete from nodes where id = $1`, node.ID)
+		pool.Exec(b, `delete from sites where id = $1`, site.ID)
+	})
+	existingAddr := "10.20.0.1"
+	newAddr := "10.20.0.2"
+	if _, err := store.CreateHost(ctx, inventory.Host{
+		NodeID: node.ID, Name: "占用-" + suffix, Address: existingAddr, Port: 22, OS: "linux",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	sessions := auth.NewSessions(pool, time.Hour)
+	adminID := insertTestUser(t, pool, true)
+	cookie := newTestSession(t, sessions, adminID)
+	mux := http.NewServeMux()
+	NewHostOps(store, HostOpsHubPeers(nil), audit.New(pool)).Register(mux, sessions)
+
+	key := batchTestFingerprint()
+	ciphertext := []byte{0x00, 0x01, 0xfe, 0xff, 'c', 't'}
+	ciphertextB64 := base64.StdEncoding.EncodeToString(ciphertext)
+	payload := batchTestPayload(node.ID, []map[string]any{
+		{"address": existingAddr, "ssh_host_key": key},
+		{"address": newAddr, "ssh_host_key": key},
+	})
+	payload["ciphertext_b64"] = ciphertextB64
+	rec := doJSON(mux, http.MethodPost, "/api/hosts/batch", cookie, batchJSON(t, payload))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("集成批量创建状态码 = %d, 期望 200，响应 %s", rec.Code, rec.Body.String())
+	}
+	if strings.Contains(rec.Body.String(), ciphertextB64) {
+		t.Fatal("集成响应不应泄露凭据密文")
+	}
+	var resp hostBatchCreateResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("解析集成响应失败: %v，响应 %s", err, rec.Body.String())
+	}
+	if len(resp.Created) != 1 || len(resp.Errors) != 1 {
+		t.Fatalf("created=%d errors=%d, 期望各 1: %s", len(resp.Created), len(resp.Errors), rec.Body.String())
+	}
+	if resp.Errors[0].Address != existingAddr || resp.Errors[0].Error != "主机已存在" {
+		t.Fatalf("errors 不符合预期: %+v", resp.Errors)
+	}
+	created := resp.Created[0]
+	if created.ID == uuid.Nil || created.Name != newAddr || created.Address != newAddr ||
+		created.NodeID != node.ID || created.Port != 22 || created.OS != "linux" || created.SSHHostKey != key {
+		t.Fatalf("created 字段不符合预期: %+v", created)
+	}
+	gotHost, err := store.GetHost(ctx, created.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gotHost.SSHHostKey != key {
+		t.Fatalf("落库 SSHHostKey = %q, 期望 %q", gotHost.SSHHostKey, key)
+	}
+	gotAccount, err := store.GetHostAccount(ctx, created.ID, "root")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gotAccount.Username != "root" || gotAccount.AuthType != "password" ||
+		!bytes.Equal(gotAccount.CredentialCiphertext, ciphertext) {
+		t.Fatalf("账户落库不符合预期: %+v", gotAccount)
+	}
+	for _, action := range []string{"host.create", "host_account.create"} {
+		var count int
+		if err := pool.QueryRow(ctx,
+			`select count(*) from audit_logs where action = $1 and target_id = $2`,
+			action, created.ID.String()).Scan(&count); err != nil {
+			t.Fatal(err)
+		}
+		if count != 1 {
+			t.Fatalf("%s 审计条数 = %d, 期望 1", action, count)
+		}
+	}
+	var leaked int
+	if err := pool.QueryRow(ctx,
+		`select count(*) from audit_logs where target_id = $1 and detail::text like '%' || $2 || '%'`,
+		created.ID.String(), ciphertextB64).Scan(&leaked); err != nil {
+		t.Fatal(err)
+	}
+	if leaked != 0 {
+		t.Fatal("审计详情不应包含凭据密文")
 	}
 }

@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"net/netip"
 	"strings"
 	"time"
 
@@ -28,6 +29,9 @@ const hostScanRequestMaxBytes = 64 << 10
 
 // hostScanWaitTimeout 中心等待节点扫描结果的时长上限
 const hostScanWaitTimeout = 120 * time.Second
+
+// hostBatchRequestMaxBytes 批量创建主机请求体大小上限（128 KiB）
+const hostBatchRequestMaxBytes = 128 << 10
 
 // HostOpsPeer 单个控制节点的隧道请求能力，*tunnel.Peer 直接满足
 type HostOpsPeer interface {
@@ -94,6 +98,7 @@ func (h *HostOps) Register(mux *http.ServeMux, sessions *auth.Sessions) {
 		return RequireUser(sessions)(fn)
 	}
 	mux.Handle("POST /api/hosts/scan", require(h.scanHosts))
+	mux.Handle("POST /api/hosts/batch", require(h.batchCreateHosts))
 }
 
 // requireGlobal 校验当前用户对动作的全局授权；判定请求无资源上下文，因此范围授权不通过
@@ -240,4 +245,194 @@ func (h *HostOps) scanHosts(w http.ResponseWriter, r *http.Request) {
 		result.Results = []tunnel.HostScanItem{}
 	}
 	writeJSON(w, http.StatusOK, hostScanResponse{Results: result.Results})
+}
+
+// hostBatchCreateItem 批量创建中的单台主机条目
+type hostBatchCreateItem struct {
+	Address    string `json:"address"`
+	SSHHostKey string `json:"ssh_host_key"`
+}
+
+// hostBatchCreateRequest 批量创建主机请求体；凭据只接受浏览器加密后的密文
+type hostBatchCreateRequest struct {
+	NodeID        string                `json:"node_id"`
+	Port          int                   `json:"port"`
+	Username      string                `json:"username"`
+	AuthType      string                `json:"auth_type"`
+	CiphertextB64 string                `json:"ciphertext_b64"`
+	Hosts         []hostBatchCreateItem `json:"hosts"`
+}
+
+// hostBatchCreateError 单台主机创建失败信息，仅含地址与固定错误描述
+type hostBatchCreateError struct {
+	Address string `json:"address"`
+	Error   string `json:"error"`
+}
+
+// hostBatchCreateResponse 批量创建响应体；created 与 errors 始终输出为数组
+type hostBatchCreateResponse struct {
+	Created []inventory.Host       `json:"created"`
+	Errors  []hostBatchCreateError `json:"errors"`
+}
+
+// preparedBatchHost 预校验并预生成 ID 后的主机与账户组合
+type preparedBatchHost struct {
+	host    inventory.Host
+	account inventory.HostAccount
+}
+
+// batchCreateHosts 处理 POST /api/hosts/batch：全部入参预校验后逐台事务创建主机与账户
+func (h *HostOps) batchCreateHosts(w http.ResponseWriter, r *http.Request) {
+	if _, ok := h.requireGlobal(w, r, rbac.ActionInventoryManage); !ok {
+		return
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, hostBatchRequestMaxBytes)
+	var req hostBatchCreateRequest
+	if !decodeJSON(w, r, &req) {
+		return
+	}
+	nodeID, err := uuid.Parse(strings.TrimSpace(req.NodeID))
+	if err != nil {
+		http.Error(w, "invalid node_id", http.StatusBadRequest)
+		return
+	}
+	if len(req.Hosts) == 0 || len(req.Hosts) > tunnel.HostScanMaxTargets {
+		http.Error(w, "invalid hosts", http.StatusBadRequest)
+		return
+	}
+	if req.Port < 1 || req.Port > 65535 {
+		http.Error(w, "invalid port", http.StatusBadRequest)
+		return
+	}
+	if strings.TrimSpace(req.Username) == "" {
+		http.Error(w, "invalid username", http.StatusBadRequest)
+		return
+	}
+	if req.AuthType != "password" {
+		http.Error(w, "invalid auth_type", http.StatusBadRequest)
+		return
+	}
+	if strings.TrimSpace(req.CiphertextB64) == "" {
+		http.Error(w, "invalid ciphertext", http.StatusBadRequest)
+		return
+	}
+	ciphertext, err := base64.StdEncoding.DecodeString(req.CiphertextB64)
+	if err != nil || len(ciphertext) == 0 {
+		http.Error(w, "invalid ciphertext", http.StatusBadRequest)
+		return
+	}
+
+	// 先完成地址、指纹与领域模型全部校验并预生成 ID，任何一项非法都不创建任何主机
+	seen := make(map[string]struct{}, len(req.Hosts))
+	prepared := make([]preparedBatchHost, 0, len(req.Hosts))
+	for _, item := range req.Hosts {
+		address := strings.TrimSpace(item.Address)
+		addr, err := netip.ParseAddr(address)
+		if err != nil || !addr.Is4() {
+			http.Error(w, "invalid address", http.StatusBadRequest)
+			return
+		}
+		if _, dup := seen[address]; dup {
+			http.Error(w, "duplicate address", http.StatusBadRequest)
+			return
+		}
+		seen[address] = struct{}{}
+		if strings.TrimSpace(item.SSHHostKey) == "" {
+			http.Error(w, "invalid ssh_host_key", http.StatusBadRequest)
+			return
+		}
+		if err := inventory.ValidateHostKeyFingerprint(item.SSHHostKey); err != nil {
+			http.Error(w, "invalid ssh_host_key", http.StatusBadRequest)
+			return
+		}
+		hostID := uuid.New()
+		host := inventory.Host{
+			ID:         hostID,
+			NodeID:     nodeID,
+			Name:       address,
+			Address:    address,
+			Port:       req.Port,
+			OS:         "linux",
+			SSHHostKey: item.SSHHostKey,
+		}
+		account := inventory.HostAccount{
+			HostID:               hostID,
+			Alias:                req.Username,
+			Username:             req.Username,
+			AuthType:             "password",
+			CredentialCiphertext: ciphertext,
+		}
+		if err := inventory.ValidateHost(host); err != nil {
+			writeInventoryErr(w, err)
+			return
+		}
+		if err := inventory.ValidateHostAccount(account); err != nil {
+			writeInventoryErr(w, err)
+			return
+		}
+		prepared = append(prepared, preparedBatchHost{host: host, account: account})
+	}
+
+	// 节点必须存在，校验失败时不落库
+	nodes, err := h.store.ListNodes(r.Context(), uuid.Nil)
+	if err != nil {
+		http.Error(w, "internal server error", http.StatusInternalServerError)
+		return
+	}
+	found := false
+	for _, n := range nodes {
+		if n.ID == nodeID {
+			found = true
+			break
+		}
+	}
+	if !found {
+		http.Error(w, "not found", http.StatusNotFound)
+		return
+	}
+
+	actorID := auditActor(r)
+	created := make([]inventory.Host, 0, len(prepared))
+	errs := make([]hostBatchCreateError, 0)
+	for _, item := range prepared {
+		host := item.host
+		account := item.account
+		createdHost, err := h.store.CreateHostWithAccount(r.Context(), host, account, func(ctx context.Context, tx pgx.Tx) error {
+			// 同一事务内写主机与账户两条审计，detail 不含密码明文与凭据密文
+			if err := h.auditor.LogTx(ctx, tx, audit.Entry{
+				ActorID:    actorID,
+				Action:     "host.create",
+				TargetType: "host",
+				TargetID:   host.ID.String(),
+				Detail: map[string]any{
+					"name":    host.Name,
+					"address": host.Address,
+					"port":    host.Port,
+				},
+			}); err != nil {
+				return err
+			}
+			return h.auditor.LogTx(ctx, tx, audit.Entry{
+				ActorID:    actorID,
+				Action:     "host_account.create",
+				TargetType: "host",
+				TargetID:   host.ID.String(),
+				Detail: map[string]any{
+					"alias":     account.Alias,
+					"username":  account.Username,
+					"auth_type": account.AuthType,
+				},
+			})
+		})
+		if err != nil {
+			msg := "创建失败"
+			if errors.Is(err, inventory.ErrConflict) {
+				msg = "主机已存在"
+			}
+			errs = append(errs, hostBatchCreateError{Address: host.Address, Error: msg})
+			continue
+		}
+		created = append(created, createdHost)
+	}
+	writeJSON(w, http.StatusOK, hostBatchCreateResponse{Created: created, Errors: errs})
 }
