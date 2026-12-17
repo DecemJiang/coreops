@@ -3,7 +3,7 @@
 // 作者: 江超欢
 // 创建日期: 2026-12-15
 import { flushPromises, mount } from "@vue/test-utils"
-import ElementPlus from "element-plus"
+import ElementPlus, { ElMessage } from "element-plus"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 
 vi.mock("vue-router", () => ({
@@ -149,13 +149,13 @@ const monitorDegraded = {
   ],
 }
 
-// mockApi 按路径分发详情页所需的 GET 请求；monitor 参数可传入监控响应或需要 reject 的错误
-function mockApi(isAdmin: boolean, grants: unknown[] = [], monitor: unknown = { sources: [] }) {
+// mockApi 按路径分发详情页所需的 GET 请求；monitor 参数可传入监控响应或需要 reject 的错误，accounts 参数可传入账户列表
+function mockApi(isAdmin: boolean, grants: unknown[] = [], monitor: unknown = { sources: [] }, accounts: unknown[] = []) {
   vi.mocked(api.get).mockImplementation((path: string) => {
     if (path === "/api/me") return Promise.resolve({ id: "u-1", username: "u", display_name: "U", is_platform_admin: isAdmin })
     if (path === "/api/grants") return Promise.resolve(grants)
     if (path === "/api/hosts/h-1") return Promise.resolve(host)
-    if (path === "/api/hosts/h-1/accounts") return Promise.resolve([])
+    if (path === "/api/hosts/h-1/accounts") return Promise.resolve(accounts)
     if (path === "/api/hosts/h-1/assets") return Promise.resolve(assets)
     if (path === "/api/hosts/h-1/node-public-key") return Promise.reject(new ApiError(403))
     if (path === "/api/hosts/h-1/monitor") {
@@ -175,6 +175,7 @@ beforeEach(() => {
 })
 
 afterEach(() => {
+  vi.restoreAllMocks()
   vi.unstubAllGlobals()
 })
 
@@ -304,5 +305,99 @@ describe("HostDetailPage", () => {
     await flushPromises()
 
     expect(wrapper.text()).toContain("暂无映射的监控源")
+  })
+
+  // 测试用账户：单账户 root
+  const singleAccount = [{ host_id: "h-1", alias: "root", username: "root", auth_type: "password", updated_at: "" }]
+  // 测试用账户：双账户 root 与 ops
+  const twoAccounts = [
+    singleAccount[0],
+    { host_id: "h-1", alias: "ops", username: "ops", auth_type: "password", updated_at: "" },
+  ]
+
+  it("collects host info and fills asset form without auto-save", async () => {
+    mockApi(true, [], { sources: [] }, singleAccount)
+    vi.mocked(api.post).mockResolvedValue({
+      hostname: "web-01",
+      os: "Ubuntu 24.04",
+      cpu_cores: 8,
+      mem_mb: 16384,
+      disk_gb: 200,
+    })
+    vi.mocked(api.put).mockResolvedValue(assets)
+    const wrapper = mount(HostDetailPage, { global: { plugins: [ElementPlus] } })
+    await flushPromises()
+
+    await wrapper.find("button.asset-edit").trigger("click")
+    await flushPromises()
+    await wrapper.find("button.collect-info").trigger("click")
+    await flushPromises()
+
+    expect(api.post).toHaveBeenCalledWith("/api/hosts/h-1/collect-info?account=root")
+    expect((wrapper.find(".field-cpu_cores input").element as HTMLInputElement).value).toBe("8")
+    expect((wrapper.find(".field-mem_mb input").element as HTMLInputElement).value).toBe("16384")
+    expect((wrapper.find(".field-disk_gb input").element as HTMLInputElement).value).toBe("200")
+    const hint = wrapper.find(".collect-hint").text()
+    expect(hint).toContain("web-01")
+    expect(hint).toContain("Ubuntu 24.04")
+    expect(api.put).not.toHaveBeenCalled()
+
+    await wrapper.find("button.save-assets").trigger("click")
+    await flushPromises()
+    expect(api.put).toHaveBeenCalledWith("/api/hosts/h-1/assets", {
+      cpu_cores: 8,
+      mem_mb: 16384,
+      disk_gb: 200,
+    })
+  })
+
+  it("disables collect button when host has no accounts", async () => {
+    mockApi(true)
+    const wrapper = mount(HostDetailPage, { global: { plugins: [ElementPlus] } })
+    await flushPromises()
+
+    await wrapper.find("button.asset-edit").trigger("click")
+    await flushPromises()
+    expect(wrapper.find("button.collect-info").attributes("disabled")).toBeDefined()
+  })
+
+  it("prompts account selection for multiple accounts", async () => {
+    mockApi(true, [], { sources: [] }, twoAccounts)
+    vi.mocked(api.post).mockResolvedValue({ hostname: "web-01", os: "Ubuntu 24.04", cpu_cores: 4, mem_mb: 8192, disk_gb: 100 })
+    const wrapper = mount(HostDetailPage, { global: { plugins: [ElementPlus] } })
+    await flushPromises()
+
+    await wrapper.find("button.asset-edit").trigger("click")
+    await flushPromises()
+    await wrapper.find("button.collect-info").trigger("click")
+    await flushPromises()
+    expect(wrapper.find("button.confirm-collect").exists()).toBe(true)
+
+    const select = wrapper
+      .findAllComponents({ name: "ElSelect" })
+      .find((c) => c.classes().includes("collect-account"))
+    if (!select) throw new Error("未找到账户选择下拉")
+    select.vm.$emit("update:modelValue", "ops")
+    await flushPromises()
+    await wrapper.find("button.confirm-collect").trigger("click")
+    await flushPromises()
+
+    expect(api.post).toHaveBeenCalledWith("/api/hosts/h-1/collect-info?account=ops")
+  })
+
+  it("handles missing fingerprint 409", async () => {
+    mockApi(true, [], { sources: [] }, singleAccount)
+    vi.mocked(api.post).mockRejectedValue(new ApiError(409))
+    const errorSpy = vi.spyOn(ElMessage, "error").mockImplementation((() => undefined) as never)
+    const wrapper = mount(HostDetailPage, { global: { plugins: [ElementPlus] } })
+    await flushPromises()
+
+    await wrapper.find("button.asset-edit").trigger("click")
+    await flushPromises()
+    await wrapper.find("button.collect-info").trigger("click")
+    await flushPromises()
+
+    expect(errorSpy).toHaveBeenCalled()
+    expect(String(errorSpy.mock.calls[0]?.[0])).toContain("尚未固定 SSH 指纹")
   })
 })

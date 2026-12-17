@@ -16,6 +16,7 @@ import {
 import { ApiError, api } from "../api/client"
 import {
   addHostAccount,
+  collectHostInfo,
   getHost,
   getNodePublicKey,
   listHostAccounts,
@@ -99,6 +100,11 @@ const fixedForm = reactive<FixedForm>({
 })
 const customForm = reactive<Record<string, string>>({})
 const hostKeyInput = ref("")
+// 获取主机信息状态：采集进行中、多账户选择弹窗、选中账户与成功提示
+const collecting = ref(false)
+const collectAccountVisible = ref(false)
+const collectAccount = ref("")
+const collectHint = ref("")
 
 // 监控区块状态：独立于主机/资产/账户加载，失败不影响其他区块
 const monitor = ref<HostMonitor | null>(null)
@@ -273,12 +279,76 @@ function startEdit() {
     return
   }
   fillForms()
+  collectHint.value = ""
   editing.value = true
 }
 
 // cancelEdit 放弃修改退出编辑态
 function cancelEdit() {
   editing.value = false
+  collectHint.value = ""
+}
+
+// openCollect 获取主机信息入口：单账户直接采集，多账户先弹选择
+function openCollect() {
+  if (accounts.value.length === 0) {
+    ElMessage.error("暂无可用账户")
+    return
+  }
+  if (accounts.value.length === 1) {
+    void doCollect(accounts.value[0].alias)
+    return
+  }
+  collectAccount.value = ""
+  collectAccountVisible.value = true
+}
+
+// confirmCollect 校验账户选择后关闭弹窗并开始采集
+function confirmCollect() {
+  if (!collectAccount.value) {
+    ElMessage.error("请选择账户")
+    return
+  }
+  collectAccountVisible.value = false
+  void doCollect(collectAccount.value)
+}
+
+// doCollect 调采集接口并仅回填非空资产数值字段，不自动保存；主机名与 OS 仅用于提示
+async function doCollect(alias: string) {
+  collecting.value = true
+  try {
+    const info = await collectHostInfo(hostId, alias)
+    const missing: string[] = []
+    for (const f of intFields) {
+      const v = info[f.key]
+      if (v != null) {
+        fixedForm[f.key] = String(v)
+      } else {
+        missing.push(f.label)
+      }
+    }
+    const base = `已获取：主机名 ${info.hostname || "-"}，OS ${info.os || "-"}`
+    collectHint.value = missing.length > 0 ? `${base}；缺失字段：${missing.join("、")}` : base
+    ElMessage.success("主机信息已获取")
+  } catch (err) {
+    if (err instanceof ApiError) {
+      if (err.status === 403) {
+        ElMessage.error("无权限获取主机信息")
+      } else if (err.status === 404) {
+        ElMessage.error("账户不存在")
+      } else if (err.status === 409) {
+        ElMessage.error("主机尚未固定 SSH 指纹，请先保存指纹或通过扫描创建主机")
+      } else if (err.status === 503) {
+        ElMessage.error("节点不在线")
+      } else {
+        ElMessage.error("获取主机信息失败")
+      }
+    } else {
+      ElMessage.error("获取主机信息失败")
+    }
+  } finally {
+    collecting.value = false
+  }
 }
 
 // saveAssets 只把与当前资产不同的字段提交到 PUT /api/hosts/{id}/assets
@@ -556,6 +626,14 @@ onMounted(async () => {
             编辑
           </el-button>
           <template v-else>
+            <el-button
+              class="collect-info"
+              :disabled="accounts.length === 0"
+              :loading="collecting"
+              @click="openCollect"
+            >
+              获取主机信息
+            </el-button>
             <el-button class="cancel-assets" @click="cancelEdit">取消</el-button>
             <el-button type="primary" class="save-assets" :loading="savingAsset" @click="saveAssets">保存</el-button>
           </template>
@@ -575,6 +653,7 @@ onMounted(async () => {
           </el-descriptions-item>
         </el-descriptions>
         <el-form v-else label-width="100px" class="asset-form" @submit.prevent="saveAssets">
+          <div v-if="collectHint" class="collect-hint">{{ collectHint }}</div>
           <el-form-item v-for="f in textFields" :key="f.key" :label="f.label">
             <el-input v-model="fixedForm[f.key]" :class="`field-${f.key}`" />
           </el-form-item>
@@ -672,6 +751,21 @@ onMounted(async () => {
       </template>
     </el-dialog>
 
+    <el-dialog v-model="collectAccountVisible" title="选择采集账户" width="360px">
+      <el-select v-model="collectAccount" class="collect-account" placeholder="选择账户" style="width: 100%">
+        <el-option
+          v-for="item in accounts"
+          :key="item.alias"
+          :label="`${item.alias}（${item.username}）`"
+          :value="item.alias"
+        />
+      </el-select>
+      <template #footer>
+        <el-button @click="collectAccountVisible = false">取消</el-button>
+        <el-button type="primary" class="confirm-collect" :loading="collecting" @click="confirmCollect">获取</el-button>
+      </template>
+    </el-dialog>
+
     <el-dialog v-model="targetVisible" title="选择账户" width="360px">
       <el-select v-model="targetAccount" placeholder="选择登录账户" style="width: 100%">
         <el-option
@@ -720,6 +814,10 @@ onMounted(async () => {
 }
 .asset-form {
   max-width: 640px;
+}
+.collect-hint {
+  margin-bottom: 12px;
+  color: var(--el-text-color-secondary);
 }
 .empty {
   color: var(--el-text-color-secondary);
