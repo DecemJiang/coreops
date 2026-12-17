@@ -30,10 +30,10 @@ if [ -r /etc/os-release ]; then
   os=$( . /etc/os-release 2>/dev/null; printf '%s' "$PRETTY_NAME" )
 fi
 if [ -z "$os" ]; then
-  os=$(uname -sr 2>/dev/null)
+  os=$(uname -s 2>/dev/null)
 fi
 printf 'OS=%s\n' "$os"
-cpu=$(getconf _NPROCESSORS_ONLN 2>/dev/null || nproc 2>/dev/null || grep -c '^processor' /proc/cpuinfo 2>/dev/null)
+cpu=$(nproc 2>/dev/null || getconf _NPROCESSORS_ONLN 2>/dev/null || grep -c '^processor' /proc/cpuinfo 2>/dev/null)
 printf 'CPU=%s\n' "$cpu"
 mem=$(awk '/^MemTotal:/{print $2}' /proc/meminfo 2>/dev/null)
 printf 'MEM=%s\n' "$mem"
@@ -98,10 +98,16 @@ func (a *Agent) collectHost(raw json.RawMessage) tunnel.HostCollectResult {
 		}
 	}
 	defer client.Close()
+	// ctx 取消或超时时主动关闭连接，保证 NewSession 与 Run 等阻塞调用及时返回
+	stopClose := context.AfterFunc(ctx, func() { _ = client.Close() })
+	defer stopClose()
 
 	session, err := client.NewSession()
 	if err != nil {
 		log.Printf("节点主机信息采集创建 SSH 会话失败: %v", err)
+		if ctx.Err() != nil {
+			return tunnel.HostCollectResult{Status: "failed", Error: "采集超时"}
+		}
 		return tunnel.HostCollectResult{Status: "failed", Error: "创建 SSH 会话失败"}
 	}
 	defer session.Close()
@@ -126,6 +132,9 @@ func (a *Agent) collectHost(raw json.RawMessage) tunnel.HostCollectResult {
 	}
 	if runErr != nil {
 		log.Printf("节点主机信息采集执行失败: %v", runErr)
+		if ctx.Err() != nil {
+			return tunnel.HostCollectResult{Status: "failed", Error: "采集超时"}
+		}
 		return tunnel.HostCollectResult{Status: "failed", Error: "采集失败"}
 	}
 

@@ -11,6 +11,7 @@ import (
 	"errors"
 	"net"
 	"testing"
+	"time"
 
 	gliderssh "github.com/gliderlabs/ssh"
 	"golang.org/x/crypto/ssh"
@@ -84,4 +85,55 @@ func TestDialEmptyFingerprintReportsObserved(t *testing.T) {
 	if observed != wantFP {
 		t.Fatalf("observed = %q, 期望 %q", observed, wantFP)
 	}
+}
+
+// TestDialHandshakeDeadline 验证目标只接受 TCP 不发 SSH banner 时按 ctx 期限返回错误
+func TestDialHandshakeDeadline(t *testing.T) {
+	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("监听静默端口: %v", err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			_ = conn
+		}
+	}()
+	addr := ln.Addr().(*net.TCPAddr)
+	ctx, cancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
+	defer cancel()
+
+	start := time.Now()
+	client, _, err := Dial(ctx, addr.IP.String(), addr.Port, "tester", testPassword, "SHA256:abc")
+	elapsed := time.Since(start)
+	if err == nil {
+		_ = client.Close()
+		t.Fatal("静默目标握手应超时失败")
+	}
+	if elapsed > 2*time.Second {
+		t.Fatalf("握手超时耗时 %v，期望 2s 内返回", elapsed)
+	}
+}
+
+// TestDialClearsDeadlineAfterHandshake 验证握手成功后清除 deadline，长连接不受建链超时影响
+func TestDialClearsDeadlineAfterHandshake(t *testing.T) {
+	host, port, _ := startKeyedServer(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+	defer cancel()
+	client, _, err := Dial(ctx, host, port, "tester", testPassword, "")
+	if err != nil {
+		t.Fatalf("Dial: %v", err)
+	}
+	defer client.Close()
+	time.Sleep(500 * time.Millisecond)
+
+	session, err := client.NewSession()
+	if err != nil {
+		t.Fatalf("握手后连接不应受建链 deadline 影响: %v", err)
+	}
+	_ = session.Close()
 }

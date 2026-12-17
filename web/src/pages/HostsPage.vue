@@ -1,7 +1,7 @@
 <!-- 文件名: HostsPage.vue 描述: 主机列表页，支持新增/编辑/归档/恢复、关键字/标签/资产字段筛选与服务端分页 作者: 江超欢 创建日期: 2026-12-11 -->
 <script setup lang="ts">
 import { ElMessage, ElMessageBox } from "element-plus"
-import { computed, onMounted, reactive, ref } from "vue"
+import { computed, onMounted, onUnmounted, reactive, ref } from "vue"
 import { useRouter } from "vue-router"
 
 import { ApiError, api } from "../api/client"
@@ -68,6 +68,8 @@ const creatingScan = ref(false)
 const scanError = ref("")
 const scanResults = ref<ScanHostItem[]>([])
 const selectedScanHosts = ref<ScanHostItem[]>([])
+// scanSnapshot 保存扫描时的节点/端口/用户名快照，创建主机只使用该快照与同一份密文
+const scanSnapshot = ref<{ node_id: string; port: number; username: string } | null>(null)
 // scanCiphertext 保存加密后的密码密文，扫描与批量创建共用；明文密码仅在提交时短暂存在
 const scanCiphertext = ref("")
 const scanForm = reactive({
@@ -298,6 +300,7 @@ async function archive(host: Host) {
 // resetScanState 清空扫描弹窗内的敏感信息与结果状态，避免密码/密文残留
 function resetScanState() {
   scanForm.password = ""
+  scanSnapshot.value = null
   scanCiphertext.value = ""
   scanResults.value = []
   selectedScanHosts.value = []
@@ -358,16 +361,20 @@ async function submitScan() {
   scanError.value = ""
   scanResults.value = []
   selectedScanHosts.value = []
+  // 固定本次扫描参数快照，后续创建主机不受弹窗内表单修改影响
+  const snapshot = { node_id: scanForm.node_id, port, username }
+  scanSnapshot.value = snapshot
+  scanCiphertext.value = ""
   try {
-    const ciphertext = await encryptForNode(scanForm.node_id, scanForm.password)
+    const ciphertext = await encryptForNode(snapshot.node_id, scanForm.password)
     // 加密完成后立即清空明文密码，后续流程只使用密文
     scanForm.password = ""
     scanCiphertext.value = ciphertext
     const res = await scanHosts({
-      node_id: scanForm.node_id,
+      node_id: snapshot.node_id,
       range,
-      port,
-      username,
+      port: snapshot.port,
+      username: snapshot.username,
       ciphertext_b64: ciphertext,
     })
     scanResults.value = res.results
@@ -380,16 +387,17 @@ async function submitScan() {
 
 // createScanned 把勾选的扫描结果批量创建为主机
 async function createScanned() {
-  if (!selectedScanHosts.value.length) {
+  const snapshot = scanSnapshot.value
+  if (!selectedScanHosts.value.length || !snapshot) {
     return
   }
   creatingScan.value = true
   scanError.value = ""
   try {
     const res = await batchCreateHosts({
-      node_id: scanForm.node_id,
-      port: Number(scanForm.port),
-      username: scanForm.username.trim(),
+      node_id: snapshot.node_id,
+      port: snapshot.port,
+      username: snapshot.username,
       auth_type: "password",
       ciphertext_b64: scanCiphertext.value,
       hosts: selectedScanHosts.value.map((h) => ({
@@ -422,6 +430,8 @@ onMounted(() => {
     canManage.value = ok
   })
 })
+
+onUnmounted(resetScanState)
 </script>
 
 <template>

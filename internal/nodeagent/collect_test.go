@@ -272,6 +272,51 @@ func TestHostCollectRejectsHostKeyMismatch(t *testing.T) {
 	}
 }
 
+// TestHostCollectHandshakeTimeout 验证目标只接受 TCP 不发 SSH banner 时按 TimeoutMS 及时失败且不挂起
+func TestHostCollectHandshakeTimeout(t *testing.T) {
+	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("监听静默端口: %v", err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+	var accepted atomic.Int32
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			accepted.Add(1)
+			_ = conn
+		}
+	}()
+	addr := ln.Addr().(*net.TCPAddr)
+	agent, pub := newScanAgent(t)
+
+	req := tunnel.HostCollectRequest{
+		Address:   addr.IP.String(),
+		Port:      addr.Port,
+		Username:  "tester",
+		HostKeyFP: "SHA256:expected",
+		TimeoutMS: 150,
+	}
+	start := time.Now()
+	res := runHostCollect(t, agent, encodeHostCollectRequest(t, pub, "collect-handshake-timeout", req, "collect-secret"))
+	elapsed := time.Since(start)
+	if res.Status != "failed" {
+		t.Fatalf("status = %q，期望 failed", res.Status)
+	}
+	if res.Error == "" {
+		t.Fatal("超时应返回非空安全错误文案")
+	}
+	if elapsed > 2*time.Second {
+		t.Fatalf("采集耗时 %v，期望 2s 内返回", elapsed)
+	}
+	if accepted.Load() == 0 {
+		t.Fatal("目标应已接受 TCP 连接")
+	}
+}
+
 // TestHostCollectScriptFailure 验证脚本非零退出时返回 failed
 func TestHostCollectScriptFailure(t *testing.T) {
 	const password = "collect-secret"

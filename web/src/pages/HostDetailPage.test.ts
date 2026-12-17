@@ -400,4 +400,24 @@ describe("HostDetailPage", () => {
     expect(errorSpy).toHaveBeenCalled()
     expect(String(errorSpy.mock.calls[0]?.[0])).toContain("尚未固定 SSH 指纹")
   })
+
+  it("shows safe backend detail for collect 502 and falls back when empty", async () => {
+    mockApi(true, [], { sources: [] }, singleAccount)
+    const errorSpy = vi.spyOn(ElMessage, "error").mockImplementation((() => undefined) as never)
+    const wrapper = mount(HostDetailPage, { global: { plugins: [ElementPlus] } })
+    await flushPromises()
+
+    await wrapper.find("button.asset-edit").trigger("click")
+    await flushPromises()
+    vi.mocked(api.post).mockRejectedValueOnce(new ApiError(502, "主机密钥指纹不匹配"))
+    await wrapper.find("button.collect-info").trigger("click")
+    await flushPromises()
+    expect(errorSpy).toHaveBeenLastCalledWith("主机密钥指纹不匹配")
+
+    errorSpy.mockClear()
+    vi.mocked(api.post).mockRejectedValueOnce(new ApiError(502))
+    await wrapper.find("button.collect-info").trigger("click")
+    await flushPromises()
+    expect(errorSpy).toHaveBeenLastCalledWith("获取主机信息失败")
+  })
 })

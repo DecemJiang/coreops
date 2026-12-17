@@ -30,6 +30,7 @@ import (
 // stubHostOpsStore 内存版 HostOps 存储，覆盖扫描、批量创建与采集所需全部接口
 type stubHostOpsStore struct {
 	nodes           []inventory.Node
+	publicKeys      map[uuid.UUID]string
 	hosts           map[uuid.UUID]inventory.Host
 	accounts        map[string]inventory.HostAccount
 	grants          map[uuid.UUID][]rbac.Grant
@@ -50,6 +51,18 @@ func (s *stubHostOpsStore) ListNodes(_ context.Context, siteID uuid.UUID) ([]inv
 		}
 	}
 	return out, nil
+}
+
+// NodePublicKey 返回节点公钥；未配置映射时返回默认非空 PEM，配置后按节点查表
+func (s *stubHostOpsStore) NodePublicKey(_ context.Context, nodeID uuid.UUID) (string, error) {
+	if s.publicKeys != nil {
+		pem, ok := s.publicKeys[nodeID]
+		if !ok {
+			return "", inventory.ErrNotFound
+		}
+		return pem, nil
+	}
+	return "-----BEGIN PUBLIC KEY-----\nTEST\n-----END PUBLIC KEY-----", nil
 }
 
 // GetHost 返回预置主机，不存在时返回未找到
@@ -296,7 +309,7 @@ func TestHostScanSuccess(t *testing.T) {
 	}
 	peer.resp = scanOKResponse(results)
 
-	rec := doHostScan(h.scanHosts, admin, scanTestBody(nodeID, "192.168.1.1-2", 2222, "root", ciphertext))
+	rec := doHostScan(h.scanHosts, admin, scanTestBody(nodeID, "192.168.1.1-2", 2222, "  root  ", ciphertext))
 	if rec.Code != http.StatusOK {
 		t.Fatalf("扫描状态码 = %d, 期望 200，响应 %s", rec.Code, rec.Body.String())
 	}
@@ -377,6 +390,35 @@ func TestHostScanSuccess(t *testing.T) {
 	}
 	if !strings.Contains(rec.Body.String(), `"results":[]`) {
 		t.Fatalf("空结果响应应为空数组: %s", rec.Body.String())
+	}
+}
+
+// TestHostScanRequiresNodePublicKey 验证节点缺少公钥时返回 404 且不写审计不发帧
+func TestHostScanRequiresNodePublicKey(t *testing.T) {
+	nodeID, store, peer, auditor, h := newHostOpsFixture()
+	admin := auth.User{ID: uuid.New(), IsPlatformAdmin: true}
+	body := scanTestBody(nodeID, "192.168.1.1", 22, "root", "Q0lQSEVSVEVYVA==")
+
+	// 公钥为空串或空白时返回 404
+	for _, pem := range []string{"", "   "} {
+		store.publicKeys = map[uuid.UUID]string{nodeID: pem}
+		rec := doHostScan(h.scanHosts, admin, body)
+		if rec.Code != http.StatusNotFound {
+			t.Fatalf("公钥 %q 状态码 = %d, 期望 404，响应 %s", pem, rec.Code, rec.Body.String())
+		}
+	}
+
+	// 节点公钥查询报错（未找到）同样返回 404
+	store.publicKeys = map[uuid.UUID]string{}
+	rec := doHostScan(h.scanHosts, admin, body)
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("公钥查询失败状态码 = %d, 期望 404，响应 %s", rec.Code, rec.Body.String())
+	}
+	if peer.calls != 0 {
+		t.Fatalf("缺少公钥不应发帧，实际发帧 %d 次", peer.calls)
+	}
+	if len(auditor.entries) != 0 {
+		t.Fatalf("缺少公钥不应写审计，实际 %d 条", len(auditor.entries))
 	}
 }
 
@@ -562,6 +604,7 @@ func TestBatchCreateHostsSuccess(t *testing.T) {
 		{"address": wantAddrs[1], "ssh_host_key": key},
 	})
 	payload["ciphertext_b64"] = ciphertextB64
+	payload["username"] = "  root  "
 
 	rec := doHostBatch(h.batchCreateHosts, admin, batchJSON(t, payload))
 	if rec.Code != http.StatusOK {

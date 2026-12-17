@@ -93,6 +93,7 @@ async function logout() {
   color: var(--el-color-primary);
   font-weight: 600;
 }
+/* shortcut: 原生 details 点击外部不自动收起，需要浮层交互时改用 Element Plus 下拉菜单 */
 .nav-cmdb {
   position: relative;
 }

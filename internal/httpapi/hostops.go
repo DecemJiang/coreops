@@ -55,6 +55,7 @@ type HostOpsAuditor interface {
 // HostOpsStore 主机运维接口所需存储能力，inventory.PGStore 直接满足
 type HostOpsStore interface {
 	ListNodes(ctx context.Context, siteID uuid.UUID) ([]inventory.Node, error)
+	NodePublicKey(ctx context.Context, nodeID uuid.UUID) (string, error)
 	GetHost(ctx context.Context, id uuid.UUID) (inventory.Host, error)
 	GetHostAccount(ctx context.Context, hostID uuid.UUID, alias string) (inventory.HostAccount, error)
 	ListGrantsForUser(ctx context.Context, userID uuid.UUID) ([]rbac.Grant, error)
@@ -317,7 +318,8 @@ func (h *HostOps) scanHosts(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "invalid port", http.StatusBadRequest)
 		return
 	}
-	if strings.TrimSpace(req.Username) == "" {
+	username := strings.TrimSpace(req.Username)
+	if username == "" {
 		http.Error(w, "invalid username", http.StatusBadRequest)
 		return
 	}
@@ -353,6 +355,12 @@ func (h *HostOps) scanHosts(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "节点不在线", http.StatusServiceUnavailable)
 		return
 	}
+	// 节点缺少凭据公钥时前端无法加密，提前 404 且不写审计不发帧
+	pem, err := h.store.NodePublicKey(r.Context(), nodeID)
+	if err != nil || strings.TrimSpace(pem) == "" {
+		http.Error(w, "not found", http.StatusNotFound)
+		return
+	}
 
 	// 先写审计后发帧：审计失败直接中止；detail 不含用户名与凭据密文
 	if err := h.auditor.Log(r.Context(), audit.Entry{
@@ -374,7 +382,7 @@ func (h *HostOps) scanHosts(w http.ResponseWriter, r *http.Request) {
 	payload, err := json.Marshal(tunnel.HostScanRequest{
 		Targets:       targets,
 		Port:          req.Port,
-		Username:      req.Username,
+		Username:      username,
 		CiphertextB64: req.CiphertextB64,
 		TimeoutMS:     tunnel.HostScanDefaultTimeoutMS,
 	})
@@ -459,7 +467,8 @@ func (h *HostOps) batchCreateHosts(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "invalid port", http.StatusBadRequest)
 		return
 	}
-	if strings.TrimSpace(req.Username) == "" {
+	username := strings.TrimSpace(req.Username)
+	if username == "" {
 		http.Error(w, "invalid username", http.StatusBadRequest)
 		return
 	}
@@ -512,8 +521,8 @@ func (h *HostOps) batchCreateHosts(w http.ResponseWriter, r *http.Request) {
 		}
 		account := inventory.HostAccount{
 			HostID:               hostID,
-			Alias:                req.Username,
-			Username:             req.Username,
+			Alias:                username,
+			Username:             username,
 			AuthType:             "password",
 			CredentialCiphertext: ciphertext,
 		}

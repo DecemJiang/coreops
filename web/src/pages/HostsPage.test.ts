@@ -75,7 +75,11 @@ function mockGet(options: { hostList?: unknown[]; admin?: boolean } = {}) {
   const { hostList = [host], admin = true } = options
   vi.mocked(api.get).mockImplementation((path: string) => {
     if (path.startsWith("/api/hosts")) return Promise.resolve(hostList)
-    if (path === "/api/nodes") return Promise.resolve([{ id: "node-1", name: "node-a" }])
+    if (path === "/api/nodes")
+      return Promise.resolve([
+        { id: "node-1", name: "node-a" },
+        { id: "node-2", name: "node-b" },
+      ])
     if (path === "/api/nodes/node-1/public-key") return Promise.resolve({ pem: "PEM" })
     if (path === "/api/domains") return Promise.resolve([{ id: "dom-1", name: "生产域" }])
     if (path === "/api/me") return Promise.resolve({ is_platform_admin: admin })
@@ -266,6 +270,51 @@ describe("HostsPage", () => {
       .mocked(api.get)
       .mock.calls.filter((c) => String(c[0]).startsWith("/api/hosts")).length
     expect(listCallsAfter).toBeGreaterThan(listCallsBefore)
+  })
+
+  it("creates scanned hosts with scan snapshot even after form edits", async () => {
+    mockGet()
+    const okItem = { address: "192.168.1.1", ok: true, ssh_host_key: "SHA256:AAA" }
+    vi.mocked(api.post)
+      .mockResolvedValueOnce({ results: [okItem] })
+      .mockResolvedValueOnce({ created: [host], errors: [] })
+    const wrapper = mount(HostsPage, { global: { plugins: [ElementPlus] } })
+    await flushPromises()
+
+    await wrapper.find("button.scan-hosts").trigger("click")
+    await flushPromises()
+    const scanNode = wrapper
+      .findAllComponents({ name: "ElSelect" })
+      .find((c) => c.classes().includes("scan-node"))!
+    scanNode.vm.$emit("update:modelValue", "node-1")
+    await wrapper.find(".scan-range input").setValue("192.168.1.1")
+    await wrapper.find(".scan-port input").setValue("22")
+    await wrapper.find(".scan-username input").setValue("root")
+    await wrapper.find(".scan-password input").setValue("pw-secret")
+    await wrapper.find(".submit-scan").trigger("click")
+    await flushPromises()
+
+    // 扫描后修改节点/端口/用户名，再点击创建
+    scanNode.vm.$emit("update:modelValue", "node-2")
+    await wrapper.find(".scan-port input").setValue("2200")
+    await wrapper.find(".scan-username input").setValue("other")
+    await flushPromises()
+    const scanResults = wrapper
+      .findAllComponents({ name: "ElTable" })
+      .find((c) => c.classes().includes("scan-results"))!
+    scanResults.vm.$emit("selection-change", [okItem])
+    await flushPromises()
+    await wrapper.find(".create-scanned").trigger("click")
+    await flushPromises()
+
+    expect(api.post).toHaveBeenNthCalledWith(2, "/api/hosts/batch", {
+      node_id: "node-1",
+      port: 22,
+      username: "root",
+      auth_type: "password",
+      ciphertext_b64: "Q0lQSEVSVEVYVA==",
+      hosts: [{ address: "192.168.1.1", ssh_host_key: "SHA256:AAA" }],
+    })
   })
 
   it("shows permission error when scan forbidden", async () => {

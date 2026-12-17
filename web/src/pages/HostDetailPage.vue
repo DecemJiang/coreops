@@ -340,6 +340,9 @@ async function doCollect(alias: string) {
         ElMessage.error("主机尚未固定 SSH 指纹，请先保存指纹或通过扫描创建主机")
       } else if (err.status === 503) {
         ElMessage.error("节点不在线")
+      } else if (err.status === 502) {
+        // 后端 502 文案已按白名单过滤，可安全展示具体原因
+        ElMessage.error(err.detail || "获取主机信息失败")
       } else {
         ElMessage.error("获取主机信息失败")
       }

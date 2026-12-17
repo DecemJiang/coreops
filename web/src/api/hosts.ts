@@ -98,8 +98,8 @@ export interface BatchCreateHostsResponse {
 
 /** CollectHostInfo 从主机采集到的基础信息 */
 export interface CollectHostInfo {
-  hostname?: string
-  os?: string
+  hostname: string
+  os: string
   cpu_cores?: number | null
   mem_mb?: number | null
   disk_gb?: number | null

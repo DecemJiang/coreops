@@ -50,6 +50,16 @@ func Dial(ctx context.Context, address string, port int, username, secret, wantF
 	if err != nil {
 		return nil, "", fmt.Errorf("连接 SSH %s: %w", addr, err)
 	}
+	// ssh.ClientConfig.Timeout 不约束 NewClientConn 握手读，改用连接 deadline 兜底；
+	// 取 ctx deadline 与 dialTimeout 中较早者，避免无 banner 目标永久挂起
+	deadline := time.Now().Add(dialTimeout)
+	if d, ok := ctx.Deadline(); ok && d.Before(deadline) {
+		deadline = d
+	}
+	if err := conn.SetDeadline(deadline); err != nil {
+		_ = conn.Close()
+		return nil, "", fmt.Errorf("设置 SSH %s 握手超时: %w", addr, err)
+	}
 	clientConn, chans, reqs, err := ssh.NewClientConn(conn, addr, cfg)
 	if err != nil {
 		_ = conn.Close()
@@ -58,6 +68,11 @@ func Dial(ctx context.Context, address string, port int, username, secret, wantF
 			return nil, observed, fmt.Errorf("SSH 握手 %s: %w", addr, ErrHostKeyMismatch)
 		}
 		return nil, observed, fmt.Errorf("SSH 握手 %s: %w", addr, err)
+	}
+	// 握手完成后清除 deadline，保证终端/SFTP 等长连接不受建链超时影响
+	if err := conn.SetDeadline(time.Time{}); err != nil {
+		_ = clientConn.Close()
+		return nil, observed, fmt.Errorf("清除 SSH %s 握手超时: %w", addr, err)
 	}
 	return ssh.NewClient(clientConn, chans, reqs), observed, nil
 }
